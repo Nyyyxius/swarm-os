@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import type { Config } from '../../config.js';
 import { shellQuote } from '../orchestrator/agent-process.js';
-import { buildSshBaseArgs } from '../orchestrator/ssh-exec.js';
+import { buildRemoteCommand, buildSshBaseArgs } from '../orchestrator/ssh-exec.js';
 import { CLAUDE_PROVIDER } from '../providers/claude.js';
 import { withModule } from '../../logger.js';
 
@@ -50,10 +50,13 @@ function buildSshArgs(config: Config): string[] {
   const model = CLAUDE_PROVIDER.defaults().model;
   // Shared connection-option prefix (ControlMaster mux, key, port, target),
   // then this path's own remote command. No PTY (plain exec channel).
-  return [
-    ...buildSshBaseArgs(config),
-    `bash -lc ${shellQuote(`claude -p --model ${model} --output-format text`)}`,
-  ];
+  // A Windows host has no bash: the shared builder emits its PowerShell
+  // launcher, which passes the prompt on stdin straight through to claude.
+  const remote =
+    config.hostOs === 'windows'
+      ? buildRemoteCommand(config, ['claude', '-p', '--model', model, '--output-format', 'text'])
+      : `bash -lc ${shellQuote(`claude -p --model ${model} --output-format text`)}`;
+  return [...buildSshBaseArgs(config), remote];
 }
 
 function stripOuterFence(text: string): string {

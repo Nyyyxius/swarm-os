@@ -258,3 +258,61 @@ describe('loadConfig', () => {
     expect(() => loadConfig()).toThrow(/SWARM_OS_LOG_LEVEL/);
   });
 });
+
+describe('SWARM_OS_HOST_OS — the ssh host operating system', () => {
+  function sshEnv(paths: { data: string; workspace: string; claude?: string }): void {
+    process.env.SWARM_OS_AGENT_TRANSPORT = 'ssh';
+    process.env.SWARM_OS_SSH_TARGET = 'me@host.docker.internal';
+    process.env.SWARM_OS_HOST_DATA_DIR = paths.data;
+    process.env.SWARM_OS_HOST_WORKSPACE_ROOT = paths.workspace;
+    if (paths.claude !== undefined) process.env.SWARM_OS_HOST_CLAUDE_DIR = paths.claude;
+  }
+
+  it('defaults to posix and keeps path.resolve for POSIX host paths', () => {
+    sshEnv({ data: '/home/u/data/', workspace: '/home/u/ws', claude: '/home/u/.claude' });
+    const cfg = loadConfig();
+    expect(cfg.hostOs).toBe('posix');
+    expect(cfg.hostDataDir).toBe('/home/u/data');
+  });
+
+  it('infers windows from drive-letter host paths and keeps them as C:/… (never resolved against the container cwd)', () => {
+    sshEnv({
+      data: 'C:\\Users\\me\\.swarm-os\\r-c\\',
+      workspace: 'c:/r-c',
+      claude: 'C:/Users/me/.claude-rc/.claude',
+    });
+    const cfg = loadConfig();
+    expect(cfg.hostOs).toBe('windows');
+    expect(cfg.hostDataDir).toBe('C:/Users/me/.swarm-os/r-c');
+    expect(cfg.hostWorkspaceRoot).toBe('C:/r-c');
+    expect(cfg.hostClaudeDir).toBe('C:/Users/me/.claude-rc/.claude');
+  });
+
+  it('honours an explicit value', () => {
+    sshEnv({ data: 'C:/d', workspace: 'C:/w', claude: 'C:/c' });
+    process.env.SWARM_OS_HOST_OS = 'windows';
+    expect(loadConfig().hostOs).toBe('windows');
+  });
+
+  it('rejects an unknown value', () => {
+    process.env.SWARM_OS_HOST_OS = 'macos';
+    expect(() => loadConfig()).toThrow(/SWARM_OS_HOST_OS must be one of posix\|windows/);
+  });
+
+  it('requires SWARM_OS_HOST_CLAUDE_DIR on a Windows host (the container home means nothing there)', () => {
+    sshEnv({ data: 'C:/d', workspace: 'C:/w' });
+    expect(() => loadConfig()).toThrow(/requires SWARM_OS_HOST_CLAUDE_DIR/);
+  });
+
+  it('rejects a POSIX path on a Windows host', () => {
+    sshEnv({ data: 'C:/d', workspace: '/mnt/c/w', claude: 'C:/c' });
+    process.env.SWARM_OS_HOST_OS = 'windows';
+    expect(() => loadConfig()).toThrow(/SWARM_OS_HOST_WORKSPACE_ROOT to be a drive-letter path/);
+  });
+
+  it('rejects a Windows path forced onto a POSIX host', () => {
+    sshEnv({ data: 'C:/d', workspace: '/w', claude: '/c' });
+    process.env.SWARM_OS_HOST_OS = 'posix';
+    expect(() => loadConfig()).toThrow(/SWARM_OS_HOST_DATA_DIR is a Windows path/);
+  });
+});

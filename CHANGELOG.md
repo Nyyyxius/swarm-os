@@ -18,6 +18,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `ssh` transport to a Windows host: agents run on the host's own
+  `claude.exe` and profile through Win32-OpenSSH, started by a PowerShell
+  launcher instead of `bash -lc`. Host paths are drive paths
+  (`C:/Users/...`). Claude only for now; codex, gemini and opencode report
+  themselves unavailable on a Windows host.
+- `SWARM_OS_HOST_OS` (`posix` or `windows`, inferred from the host paths when
+  unset) and `SWARM_OS_HOOK_URL` (where the agents' hooks post back; defaults
+  to the host-mapped UI port).
+- `install.ps1` offers the `ssh` transport: it generates a dedicated key and
+  sets up sshd (loopback only) through `scripts/windows-host-sshd.ps1`, behind
+  a UAC prompt.
+
+### Changed
+
+- One-click updates report `HOST IS WINDOWS` on a Windows ssh host (the
+  updater is a bash script); update with `install.ps1` instead.
+
+### Fixed
+
+- Vitest configs resolve their root with `fileURLToPath`, so the test suites
+  run on Windows too.
+
 ## [0.11.0] - 2026-11-13
 
 ### Added

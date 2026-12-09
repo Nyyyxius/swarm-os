@@ -34,6 +34,15 @@ import { randomUUID } from 'node:crypto';
 import type { Config } from '../../config.js';
 import { shellQuote } from './agent-process.js';
 import { toHostPath } from './path-translate.js';
+import {
+  buildWindowsProcessScript,
+  windowsCommandLine,
+  encodePowerShell,
+  powershellEncodedCommand,
+  powershellFileCommand,
+  psLiteral,
+  WINDOWS_REMOTE_COMMAND_MAX,
+} from './host-shell.js';
 
 /** Default per-call wall-clock timeout when the caller omits `timeoutMs`. */
 export const HOST_EXEC_DEFAULT_TIMEOUT_MS = 30_000;
@@ -53,6 +62,14 @@ export const HOST_EXEC_KILL_GRACE_S = 5;
 export interface HostExecInput {
   /** Program + args. Non-empty; element 0 is the binary (resolved on the host PATH). */
   argv: string[];
+  /**
+   * Windows hosts only: an inline PowerShell script run INSTEAD of `argv`, for
+   * a caller whose `argv` is a POSIX tool (`tail`, `cat`, `sh -c`) with no
+   * Windows equivalent on PATH. Ignored on a POSIX host, so one input object
+   * serves both. Runs in the launcher itself: `timeoutMs` is enforced by the
+   * local backstop only, so keep it to short, bounded work (file reads).
+   */
+  windowsScript?: string;
   /** Working directory ON THE HOST. Container `/workspace` + `/data` paths are translated. */
   cwd?: string;
   /** Wall-clock timeout in ms. Default 30 000, capped at 120 000. */
@@ -168,6 +185,9 @@ export function buildRemoteCommand(
   argv: readonly string[],
   opts: RemoteCommandOptions = {},
 ): string {
+  if (config.hostOs === 'windows') {
+    return powershellEncodedCommand(buildWindowsExecScript(config, argv, opts));
+  }
   const remoteArgv = argv.map((a) => shellQuote(a)).join(' ');
   const inner =
     opts.cwd !== undefined
@@ -177,6 +197,33 @@ export function buildRemoteCommand(
   if (opts.timeoutMs === undefined) return bashCmd;
   const durationS = Math.max(1, Math.ceil(opts.timeoutMs / 1000));
   return `timeout --kill-after=${HOST_EXEC_KILL_GRACE_S}s ${durationS}s ${bashCmd}`;
+}
+
+/**
+ * Windows host: the PowerShell script behind `buildRemoteCommand`. Same
+ * contract as the POSIX path — the program resolves on the host PATH, runs in
+ * the translated cwd with stdio passed straight through, and with `timeoutMs`
+ * the HOST kills its whole process tree and exits 124 (what `timeout(1)` does).
+ * With `windowsScript` that inline script runs instead (see `HostExecInput`).
+ */
+export function buildWindowsExecScript(
+  config: Config,
+  argv: readonly string[],
+  opts: RemoteCommandOptions & { windowsScript?: string | undefined } = {},
+): string {
+  const cwd = opts.cwd !== undefined ? translateCwdForHost(config, opts.cwd) : undefined;
+  if (opts.windowsScript !== undefined) {
+    const head = [
+      "$ErrorActionPreference = 'Stop'",
+      "$ProgressPreference = 'SilentlyContinue'",
+    ];
+    if (cwd !== undefined) head.push(`Set-Location -LiteralPath ${psLiteral(cwd)}`);
+    return `${head.join('\n')}\n${opts.windowsScript}\n`;
+  }
+  // Whole seconds, rounded up — the duration the POSIX path hands `timeout(1)`.
+  const hostTimeoutMs =
+    opts.timeoutMs !== undefined ? Math.max(1, Math.ceil(opts.timeoutMs / 1000)) * 1000 : undefined;
+  return buildWindowsProcessScript({ argv, cwd, timeoutMs: hostTimeoutMs });
 }
 
 function clampTimeout(ms: number | undefined): number {
@@ -245,11 +292,69 @@ export async function hostExec(
   const maxOutputBytes = clampMaxOutput(input.maxOutputBytes);
   const spawnImpl = deps.spawnImpl ?? spawn;
 
-  const sshArgs = [
-    ...buildSshBaseArgs(config),
-    buildRemoteCommand(config, input.argv, { cwd: input.cwd, timeoutMs }),
-  ];
+  const remote = prepareRemoteCommand(config, input, timeoutMs);
+  const sshArgs = [...buildSshBaseArgs(config), remote.command];
+  try {
+    return await runSsh(spawnImpl, sshArgs, timeoutMs, maxOutputBytes);
+  } finally {
+    remote.cleanup();
+  }
+}
 
+/**
+ * The remote command for one `hostExec`, plus what to delete afterwards.
+ *
+ * Windows host: the encoded launcher is inline when it fits cmd.exe's line,
+ * otherwise it is spilled to a 0600 script under `<dataDir>/host-exec/` (on the
+ * bind mount, so the host can read it) and run with `-File`.
+ */
+function prepareRemoteCommand(
+  config: Config,
+  input: HostExecInput,
+  timeoutMs: number,
+): { command: string; cleanup: () => void } {
+  const noop = (): void => undefined;
+  if (config.hostOs !== 'windows') {
+    return {
+      command: buildRemoteCommand(config, input.argv, { cwd: input.cwd, timeoutMs }),
+      cleanup: noop,
+    };
+  }
+  const script = buildWindowsExecScript(config, input.argv, {
+    cwd: input.cwd,
+    timeoutMs,
+    windowsScript: input.windowsScript,
+  });
+  const inline = powershellEncodedCommand(script);
+  if (inline.length <= WINDOWS_REMOTE_COMMAND_MAX) return { command: inline, cleanup: noop };
+  if (!config.hostDataDir) {
+    throw new Error('host-exec: command too long for a Windows host and no host data dir to spill it to');
+  }
+  const dir = path.join(config.dataDir, HOST_EXEC_SPILL_SUBDIR);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, `${randomUUID()}.ps1`);
+  fs.writeFileSync(file, script, { mode: 0o600 });
+  return {
+    command: powershellFileCommand(translateCwdForHost(config, file)),
+    cleanup: () => {
+      try {
+        fs.rmSync(file, { force: true });
+      } catch {
+        /* best-effort */
+      }
+    },
+  };
+}
+
+/** Subdir of `<dataDir>` holding Windows host-exec scripts too long to inline. */
+export const HOST_EXEC_SPILL_SUBDIR = 'host-exec';
+
+async function runSsh(
+  spawnImpl: typeof spawn,
+  sshArgs: string[],
+  timeoutMs: number,
+  maxOutputBytes: number,
+): Promise<HostExecResult> {
   return await new Promise<HostExecResult>((resolve, reject) => {
     let proc: ChildProcess;
     try {
@@ -411,6 +516,69 @@ export function buildHostJobLauncher(
   return `setsid bash -c ${shellQuote(inner)} </dev/null >/dev/null 2>&1 & echo $!`;
 }
 
+/**
+ * Windows host twin of `buildHostJobLauncher`: an inline PowerShell script (run
+ * through `hostExec`'s `windowsScript`) that starts the job DETACHED and
+ * returns at once.
+ *
+ * Detached means outside the SSH session: Win32-OpenSSH ties the processes of a
+ * session to it, so a plain `Start-Process` would die with the channel. The job
+ * is created through WMI (`Win32_Process.Create`), whose processes belong to no
+ * session job. The job script then mirrors the POSIX template: it records its
+ * own PID to `pid` FIRST, runs the program with stdout/stderr redirected to
+ * files, and records the exit code to `exit` (127 when the program cannot be
+ * started — POSIX "command not found"). `killHostJob` reaches grandchildren
+ * through `taskkill /T` on that PID, the equivalent of the POSIX pgid.
+ */
+export function buildWindowsHostJobLauncher(
+  hostJobDir: string,
+  argv: readonly string[],
+  cwd?: string,
+): string {
+  if (argv.length === 0) throw new Error('argv must be non-empty');
+  const [program, ...args] = argv;
+  const file = (name: string): string => psLiteral(path.posix.join(hostJobDir, name));
+  const job = [
+    "$ErrorActionPreference = 'Stop'",
+    "$ProgressPreference = 'SilentlyContinue'",
+    `[System.IO.File]::WriteAllText(${file('pid')}, [string]$PID)`,
+    '$code = 127',
+    'try {',
+    `  $cmd = Get-Command -Name ${psLiteral(program!)} -CommandType Application,ExternalScript | Select-Object -First 1`,
+    `  $sp = @{ FilePath = $cmd.Source; NoNewWindow = $true; PassThru = $true; RedirectStandardOutput = ${file('stdout')}; RedirectStandardError = ${file('stderr')} }`,
+    `  $argLine = ${psLiteral(windowsCommandLine(args))}`,
+    '  if ($argLine.Length -gt 0) { $sp.ArgumentList = $argLine }',
+    ...(cwd !== undefined ? [`  $sp.WorkingDirectory = ${psLiteral(cwd)}`] : []),
+    '  $p = Start-Process @sp',
+    // Touching Handle before the wait is what makes ExitCode readable on
+    // Windows PowerShell 5.1 (it is $null otherwise).
+    '  $null = $p.Handle',
+    '  $p.WaitForExit()',
+    '  $code = $p.ExitCode',
+    '} catch {',
+    `  [System.IO.File]::AppendAllText(${file('stderr')}, $_.ToString())`,
+    '}',
+    `[System.IO.File]::WriteAllText(${file('exit')}, [string]$code)`,
+  ].join('\n');
+  const jobCommand =
+    'powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass ' +
+    `-WindowStyle Hidden -EncodedCommand ${encodePowerShell(job)}`;
+  if (jobCommand.length > WINDOWS_CREATE_PROCESS_MAX) {
+    throw new Error('spawnJob: command too long for a Windows host');
+  }
+  const create = [`CommandLine = ${psLiteral(jobCommand)}`];
+  if (cwd !== undefined) create.push(`CurrentDirectory = ${psLiteral(cwd)}`);
+  return [
+    `New-Item -ItemType Directory -Force -Path ${psLiteral(hostJobDir)} | Out-Null`,
+    `$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ ${create.join('; ')} }`,
+    'if ($r.ReturnValue -ne 0) { [Console]::Error.WriteLine("Win32_Process.Create failed: $($r.ReturnValue)"); exit 1 }',
+    '[Console]::Out.WriteLine($r.ProcessId)',
+  ].join('\n');
+}
+
+/** `CreateProcess` refuses a command line of 32 767 characters or more. */
+const WINDOWS_CREATE_PROCESS_MAX = 32_000;
+
 /** Container-side jobdir (on the `/data` bind mount) for a plugin's job. */
 function containerJobDir(config: Config, pluginName: string, jobId: string): string {
   return path.join(config.dataDir, HOST_JOBS_SUBDIR, pluginName, jobId);
@@ -498,11 +666,18 @@ export async function spawnHostJob(
   fs.mkdirSync(dir, { recursive: true });
   const hostDir = translateCwdForHost(config, dir);
   const hostCwd = input.cwd !== undefined ? translateCwdForHost(config, input.cwd) : undefined;
-  const launcher = buildHostJobLauncher(hostDir, input.argv, hostCwd);
-
   const res = await hostExec(
     config,
-    { argv: ['bash', '-c', launcher], timeoutMs: HOST_JOB_CONTROL_TIMEOUT_MS },
+    config.hostOs === 'windows'
+      ? {
+          argv: ['powershell.exe'],
+          windowsScript: buildWindowsHostJobLauncher(hostDir, input.argv, hostCwd),
+          timeoutMs: HOST_JOB_CONTROL_TIMEOUT_MS,
+        }
+      : {
+          argv: ['bash', '-c', buildHostJobLauncher(hostDir, input.argv, hostCwd)],
+          timeoutMs: HOST_JOB_CONTROL_TIMEOUT_MS,
+        },
     deps,
   );
   if (res.timedOut) {
@@ -551,7 +726,15 @@ export async function hostJobStatus(
   // `kill -0` as a bash builtin (no dependency on a standalone /bin/kill).
   const probe = await hostExec(
     config,
-    { argv: ['bash', '-c', `kill -0 ${pid}`], timeoutMs: HOST_JOB_CONTROL_TIMEOUT_MS },
+    {
+      argv: ['bash', '-c', `kill -0 ${pid}`],
+      ...(config.hostOs === 'windows'
+        ? {
+            windowsScript: `if (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }`,
+          }
+        : {}),
+      timeoutMs: HOST_JOB_CONTROL_TIMEOUT_MS,
+    },
     deps,
   );
   const running = !probe.timedOut && probe.code === 0;
@@ -580,7 +763,15 @@ export async function killHostJob(
     `kill -KILL -${pid} 2>/dev/null; true`;
   await hostExec(
     config,
-    { argv: ['bash', '-c', cmd], timeoutMs: HOST_JOB_CONTROL_TIMEOUT_MS },
+    {
+      argv: ['bash', '-c', cmd],
+      // No SIGTERM on Windows: `taskkill /T /F` ends the job's whole tree at
+      // once. Output to nul inside cmd (see host-shell.ts on native stderr).
+      ...(config.hostOs === 'windows'
+        ? { windowsScript: `& cmd.exe /d /c "taskkill /T /F /PID ${pid} >nul 2>&1"\nexit 0` }
+        : {}),
+      timeoutMs: HOST_JOB_CONTROL_TIMEOUT_MS,
+    },
     deps,
   );
 }

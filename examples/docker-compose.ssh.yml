@@ -48,6 +48,15 @@ services:
       # Path INSIDE the container, i.e. under /host-ssh.
       SWARM_OS_SSH_KEY: ${SWARM_OS_SSH_KEY:-/host-ssh/id_ed25519}
       SWARM_OS_SSH_PORT: ${SWARM_OS_SSH_PORT:-22}
+      # The host's operating system: posix (Linux, macOS, WSL) or windows
+      # (Win32-OpenSSH; agents start through PowerShell, the host paths below
+      # are drive paths such as C:/Users/me/.claude). Left empty, it is
+      # inferred: windows as soon as one host path below is a drive path.
+      SWARM_OS_HOST_OS: ${SWARM_OS_HOST_OS:-}
+      # Where the agents' hooks (run ON THE HOST) post back to this server: the
+      # host-mapped UI port, NOT the container's 8787 — under several instances
+      # the host's 127.0.0.1:8787 is someone else's server.
+      SWARM_OS_HOOK_URL: ${SWARM_OS_HOOK_URL:-http://127.0.0.1:${SWARM_OS_PORT:-8787}}
       # Host-side twins of the bind mounts. The agent resolves paths in the
       # HOST's filesystem namespace, so /data and /workspace mean nothing to it;
       # these are how a container path is translated back into a host one.

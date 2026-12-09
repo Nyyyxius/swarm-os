@@ -1105,6 +1105,7 @@ export interface SystemUpdateState {
 export type SelfUpdateStatus =
   | 'ok'
   | 'transport_not_ssh'
+  | 'host_not_posix'
   | 'image_not_registry'
   | 'image_not_interpolated'
   | 'env_file_not_found'

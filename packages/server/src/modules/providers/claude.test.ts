@@ -151,6 +151,24 @@ function sshBundle(): SessionSshTransport {
   };
 }
 
+const WIN_DATA_DIR = 'C:/Users/me/.swarm-os/r-c';
+const WIN_WORKSPACE_ROOT = 'C:/r-c';
+const WIN_CLAUDE_DIR = 'C:/Users/me/.claude-rc/.claude';
+
+function windowsBundle(): SessionSshTransport {
+  return {
+    sshTarget: 'me@host.docker.internal',
+    sshKey: '/keys/id_ed25519',
+    sshPort: 22,
+    dataDir,
+    hostDataDir: WIN_DATA_DIR,
+    hostClaudeDir: WIN_CLAUDE_DIR,
+    workspaceRoot,
+    hostWorkspaceRoot: WIN_WORKSPACE_ROOT,
+    hostOs: 'windows',
+  };
+}
+
 beforeEach(() => {
   captured.pty.length = 0;
   captured.ssh.length = 0;
@@ -186,6 +204,8 @@ afterEach(async () => {
 interface MakeOpts {
   id?: string;
   ssh?: boolean;
+  /** ssh transport to a Windows host (implies `ssh`). */
+  windows?: boolean;
   skipSpawn?: boolean;
   preamble?: string | null;
   initialPrompt?: string | null;
@@ -220,7 +240,7 @@ function makeSession(opts: MakeOpts = {}): Session {
     runtimeRoot: claudeRuntimeDir,
     sourceDir: opts.claudeSourceDir,
     siblingSource: opts.claudeJsonSource,
-    sshTransport: opts.ssh ? sshBundle() : null,
+    sshTransport: opts.windows ? windowsBundle() : opts.ssh ? sshBundle() : null,
   });
   openSessions.push(s);
   return s;
@@ -416,6 +436,76 @@ describe('claude adapter — spawn (ssh transport)', () => {
   it('skips the reverse tunnel when mcp is not wired (port 0)', () => {
     makeSession({ ssh: true, mcpPort: 0 });
     expect(captured.ssh[0]!.reverseTunnelPort).toBe(0);
+  });
+});
+
+describe('claude adapter — spawn (ssh transport, Windows host)', () => {
+  it('runs a PowerShell launcher file instead of bash -lc', () => {
+    const s = makeSession({ windows: true });
+    const opts = captured.ssh[0]!;
+    const cfgDir = s.claudeConfigDir!;
+    expect(opts.remoteCommandLine).toBe(
+      `powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${WIN_DATA_DIR}/.claude-runtime/sessions/sess-0000/launch.ps1"`,
+    );
+    const launcher = fs.readFileSync(path.join(cfgDir, 'launch.ps1'), 'utf8');
+    expect(launcher).toContain(`$swarmPsi.WorkingDirectory = '${WIN_WORKSPACE_ROOT}/proj'`);
+    expect(launcher).toContain(
+      `SetEnvironmentVariable('CLAUDE_CONFIG_DIR', '${WIN_DATA_DIR}/.claude-runtime/sessions/sess-0000', 'Process')`,
+    );
+    expect(launcher).toContain(
+      `$swarmManifest = '${WIN_DATA_DIR}/.claude-runtime/sessions/sess-0000/.swarm-os-links.json'`,
+    );
+    expect(opts.reverseTunnelPort).toBe(8788);
+  });
+
+  it('writes the launcher as UTF-8 with a BOM (PowerShell 5.1 reads a BOM-less script as ANSI)', () => {
+    const s = makeSession({ windows: true });
+    const bytes = fs.readFileSync(path.join(s.claudeConfigDir!, 'launch.ps1'));
+    expect([...bytes.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+    // Exactly one BOM: the script itself starts right after it.
+    expect(bytes.subarray(3, 6).toString('utf8')).not.toBe('\uFEFF');
+  });
+
+  it('hands the preamble over as a file (Windows command lines stop at 32 767 chars)', () => {
+    const s = makeSession({ windows: true, preamble: 'ROLE "quoted" PREAMBLE' });
+    const cfgDir = s.claudeConfigDir!;
+    expect(fs.readFileSync(path.join(cfgDir, 'append-system-prompt.md'), 'utf8')).toBe(
+      'ROLE "quoted" PREAMBLE',
+    );
+    const args = captured.ssh[0]!.args as string[];
+    expect(args).not.toContain('--append-system-prompt');
+    const i = args.indexOf('--append-system-prompt-file');
+    expect(args[i + 1]).toBe(`${WIN_DATA_DIR}/.claude-runtime/sessions/sess-0000/append-system-prompt.md`);
+    expect(args).toContain(
+      `--mcp-config=${WIN_DATA_DIR}/mcp-runtime/orch-orch-1111/session-sess-0000/mcp.json`,
+    );
+  });
+
+  it('records the shared-state links in a manifest instead of making container symlinks', () => {
+    const s = makeSession({ skipSpawn: true, windows: true });
+    const cfgDir = s.claudeConfigDir!;
+    for (const name of SHARED_ENTRIES) {
+      expect(fs.existsSync(path.join(cfgDir, name))).toBe(false);
+    }
+    const manifest = JSON.parse(fs.readFileSync(path.join(cfgDir, '.swarm-os-links.json'), 'utf8')) as {
+      links: Array<{ name: string; target: string }>;
+    };
+    expect(manifest.links.map((l) => l.name)).toEqual([...SHARED_ENTRIES]);
+    for (const l of manifest.links) expect(l.target).toBe(`${WIN_CLAUDE_DIR}/${l.name}`);
+  });
+
+  it('keys the trust seed by the Windows project path claude will see', () => {
+    const s = makeSession({ skipSpawn: true, windows: true });
+    const seed = JSON.parse(fs.readFileSync(path.join(s.claudeConfigDir!, '.claude.json'), 'utf8')) as {
+      projects: Record<string, { hasTrustDialogAccepted: boolean }>;
+    };
+    expect(seed.projects[`${WIN_WORKSPACE_ROOT}/proj`]?.hasTrustDialogAccepted).toBe(true);
+  });
+
+  it('writes no preamble file for a POSIX host', () => {
+    const s = makeSession({ ssh: true });
+    expect(fs.existsSync(path.join(s.claudeConfigDir!, 'append-system-prompt.md'))).toBe(false);
+    expect(fs.existsSync(path.join(s.claudeConfigDir!, 'launch.ps1'))).toBe(false);
   });
 });
 

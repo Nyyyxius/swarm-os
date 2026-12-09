@@ -393,6 +393,12 @@ describe('evaluateSelfUpdate', () => {
     expect(r.detail.length).toBeGreaterThan(0);
   });
 
+  it('a Windows ssh host disqualifies before the image checks — the updater is bash', () => {
+    const r = evaluateSelfUpdate({ ...CONFIG, hostOs: 'windows' });
+    expect(r.status).toBe('host_not_posix');
+    expect(r.detail).toMatch(/install\.ps1/);
+  });
+
   it('an absent SWARM_OS_IMAGE means the compose hardcodes its tag', () => {
     expect(evaluateSelfUpdate({ ...CONFIG, image: null }).status).toBe('image_not_interpolated');
   });
