@@ -1,5 +1,6 @@
 import { defineConfig } from 'vitest/config';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 /**
  * Example plugins — third Vitest project.
@@ -27,7 +28,7 @@ import * as path from 'node:path';
 export default defineConfig({
   test: {
     name: 'examples',
-    root: path.dirname(new URL(import.meta.url).pathname),
+    root: path.dirname(fileURLToPath(import.meta.url)),
     environment: 'node',
     globals: false,
     include: ['plugins/*/test/*.test.js'],
