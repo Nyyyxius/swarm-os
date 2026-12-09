@@ -767,6 +767,14 @@ export class UpdateRunner {
       );
       return;
     }
+    if (this.config.hostOs === 'windows') {
+      this.conclude(
+        runId,
+        'refused',
+        'The ssh host is Windows (SWARM_OS_HOST_OS=windows) and the updater is a bash script. Update from the host with install.ps1. Nothing was touched.',
+      );
+      return;
+    }
 
     let script: InstalledHostScript;
     try {
@@ -1018,7 +1026,7 @@ export class UpdateRunner {
     envLineBefore: string,
     timeoutMs = RESTORE_TIMEOUT_MS,
   ): Promise<boolean> {
-    if (this.config.agentTransport !== 'ssh') return false;
+    if (this.config.agentTransport !== 'ssh' || this.config.hostOs === 'windows') return false;
     let script: InstalledHostScript;
     try {
       script = this.scriptInfo ?? this.installScript(this.config.dataDir);

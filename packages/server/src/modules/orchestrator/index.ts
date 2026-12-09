@@ -594,6 +594,7 @@ export class Orchestrator {
       hostClaudeDir: this.config.hostClaudeDir,
       workspaceRoot: this.config.workspaceRoot,
       hostWorkspaceRoot: this.config.hostWorkspaceRoot,
+      hostOs: this.config.hostOs,
     };
   }
 

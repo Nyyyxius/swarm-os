@@ -17,6 +17,7 @@ import {
   translateCwdForHost,
   hostExec,
   buildHostJobLauncher,
+  buildWindowsHostJobLauncher,
   spawnHostJob,
   hostJobStatus,
   killHostJob,
@@ -484,6 +485,148 @@ describe('host jobs (round-trip against a real local shell)', () => {
       expect(st).toEqual({ running: false, code: null, stdoutTail: '', stderrTail: '' });
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Windows host (SWARM_OS_HOST_OS=windows)
+// ---------------------------------------------------------------------------
+
+function winConfig(over: Partial<Config> = {}): Config {
+  return sshConfig({
+    hostOs: 'windows',
+    sshTarget: 'me@host.docker.internal',
+    hostWorkspaceRoot: 'C:/r-c',
+    hostDataDir: 'C:/Users/me/.swarm-os/r-c',
+    ...over,
+  });
+}
+
+/** The PowerShell behind a `powershell.exe … -EncodedCommand <b64>` line. */
+function decodePs(cmd: string): string {
+  expect(cmd).toMatch(/^powershell\.exe .*-EncodedCommand [A-Za-z0-9+/=]+$/);
+  return Buffer.from(cmd.split(' -EncodedCommand ')[1]!, 'base64').toString('utf16le');
+}
+
+describe('Windows host — buildRemoteCommand', () => {
+  it('emits a PowerShell launcher instead of bash -lc', () => {
+    const cmd = buildRemoteCommand(winConfig(), ['git', 'status']);
+    expect(cmd).not.toMatch(/bash/);
+    const script = decodePs(cmd);
+    expect(script).toContain("$swarmProgram = 'git'");
+    expect(script).toContain("$swarmArgs = 'status'");
+  });
+
+  it('translates a container cwd to the Windows host path', () => {
+    const script = decodePs(buildRemoteCommand(winConfig(), ['git', 'log'], { cwd: '/workspace/repo' }));
+    expect(script).toContain("$swarmPsi.WorkingDirectory = 'C:/r-c/repo'");
+  });
+
+  it('bounds the run on the host in whole seconds, like timeout(1)', () => {
+    const script = decodePs(buildRemoteCommand(winConfig(), ['sleep', '99'], { timeoutMs: 4500 }));
+    expect(script).toContain('WaitForExit(5000)');
+    expect(script).toContain('exit 124');
+  });
+});
+
+describe('Windows host — hostExec', () => {
+  it('runs windowsScript instead of argv when the caller supplies one', async () => {
+    const { spawnImpl, calls, getChild } = makeSpawn();
+    const p = hostExec(
+      winConfig(),
+      { argv: ['tail', '-c', '10', 'C:/t'], windowsScript: 'Write-Output 42', cwd: '/workspace/a' },
+      { spawnImpl },
+    );
+    getChild().emit('close', 0);
+    await p;
+    const script = decodePs(calls[0]!.args[calls[0]!.args.length - 1]!);
+    expect(script).toContain('Write-Output 42');
+    expect(script).toContain("Set-Location -LiteralPath 'C:/r-c/a'");
+    expect(script).not.toContain('tail');
+  });
+
+  it('ignores windowsScript on a POSIX host', async () => {
+    const { spawnImpl, calls, getChild } = makeSpawn();
+    const p = hostExec(sshConfig(), { argv: ['echo', 'hi'], windowsScript: 'nope' }, { spawnImpl });
+    getChild().emit('close', 0);
+    await p;
+    expect(calls[0]!.args[calls[0]!.args.length - 1]).toMatch(/bash -lc /);
+  });
+
+  it('spills a command too long for cmd.exe to a script file under <dataDir>/host-exec, removed afterwards', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-winexec-'));
+    try {
+      const cfg = winConfig({ dataDir });
+      const { spawnImpl, calls, getChild } = makeSpawn();
+      const big = 'x'.repeat(20_000);
+      const p = hostExec(cfg, { argv: ['echo', big] }, { spawnImpl });
+      const remote = calls[0]!.args[calls[0]!.args.length - 1]!;
+      const m = /-File "C:\/Users\/me\/\.swarm-os\/r-c\/host-exec\/([0-9a-f-]+\.ps1)"$/.exec(remote);
+      expect(m).not.toBeNull();
+      const local = path.join(dataDir, 'host-exec', m![1]!);
+      expect(fs.readFileSync(local, 'utf8')).toContain(big);
+      getChild().emit('close', 0);
+      await p;
+      expect(fs.existsSync(local)).toBe(false);
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Windows host — host jobs', () => {
+  it('detaches the job through WMI so it outlives the SSH session', () => {
+    const script = buildWindowsHostJobLauncher('C:/d/host-jobs/p/j1', ['npm', 'install', 'a b'], 'C:/r-c/x');
+    expect(script).toContain('Invoke-CimMethod -ClassName Win32_Process -MethodName Create');
+    expect(script).toContain("CurrentDirectory = 'C:/r-c/x'");
+    const job = Buffer.from(/-EncodedCommand ([A-Za-z0-9+/=]+)/.exec(script)![1]!, 'base64').toString('utf16le');
+    // pid FIRST, then the program, then the exit code — the POSIX template's order.
+    const pidAt = job.indexOf("'C:/d/host-jobs/p/j1/pid'");
+    const startAt = job.indexOf('Start-Process @sp');
+    const exitAt = job.indexOf("'C:/d/host-jobs/p/j1/exit'");
+    expect(pidAt).toBeGreaterThan(0);
+    expect(startAt).toBeGreaterThan(pidAt);
+    expect(exitAt).toBeGreaterThan(startAt);
+    expect(job).toContain("-Name 'npm'");
+    expect(job).toContain(`$argLine = 'install "a b"'`);
+    expect(job).toContain("RedirectStandardOutput = 'C:/d/host-jobs/p/j1/stdout'");
+  });
+
+  it('killJob ends the whole tree with taskkill', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-winjob-'));
+    try {
+      const cfg = winConfig({ dataDir });
+      const dir = path.join(dataDir, HOST_JOBS_SUBDIR, 'plug', 'j1');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'pid'), '4321');
+      const { spawnImpl, calls, getChild } = makeSpawn();
+      const p = killHostJob(cfg, 'plug', { jobId: 'j1' }, { spawnImpl });
+      getChild().emit('close', 0);
+      await p;
+      const script = decodePs(calls[0]!.args[calls[0]!.args.length - 1]!);
+      expect(script).toContain('taskkill /T /F /PID 4321');
+      expect(script).not.toContain('kill -TERM');
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('jobStatus probes the pid with Get-Process', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-winjob-'));
+    try {
+      const cfg = winConfig({ dataDir });
+      const dir = path.join(dataDir, HOST_JOBS_SUBDIR, 'plug', 'j2');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'pid'), '99');
+      const { spawnImpl, calls, getChild } = makeSpawn();
+      const p = hostJobStatus(cfg, 'plug', { jobId: 'j2' }, { spawnImpl });
+      getChild().emit('close', 0);
+      const st = await p;
+      expect(st.running).toBe(true);
+      expect(decodePs(calls[0]!.args[calls[0]!.args.length - 1]!)).toContain('Get-Process -Id 99');
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
     }
   });
 });

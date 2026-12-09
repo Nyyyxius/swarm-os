@@ -6,6 +6,11 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import {
+  isWindowsHostPath,
+  WINDOWS_LINK_MANIFEST,
+  type WindowsLinkEntry,
+} from '../orchestrator/host-shell.js';
 
 /** Default mode for a per-session file: readable by the agent's user only. */
 export const SESSION_FILE_MODE = 0o600;
@@ -97,6 +102,10 @@ export interface LinkSharedStateOptions {
  * no `force` option on `fs.symlinkSync`.
  */
 export function linkSharedState(opts: LinkSharedStateOptions): void {
+  if (isWindowsHostPath(opts.targetRoot)) {
+    writeWindowsLinkManifest(opts);
+    return;
+  }
   for (const name of opts.entries) {
     const target = path.join(opts.targetRoot, name);
     const linkPath = path.join(opts.configDir, name);
@@ -118,6 +127,54 @@ export function linkSharedState(opts: LinkSharedStateOptions): void {
       opts.onError({
         entry: name,
         target,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+}
+
+/**
+ * Windows host (ssh transport, `targetRoot` is a drive-letter path): record the
+ * links instead of making them.
+ *
+ * A symlink created from this Linux container on a Docker Desktop bind mount is
+ * a WSL-style reparse point that native Windows programs cannot follow, so
+ * `claude.exe` would start without its credentials and fail on its first turn.
+ * The entries go to `<configDir>/.swarm-os-links.json`, and the agent's
+ * PowerShell launcher creates real NTFS links from it on the host right before
+ * the CLI starts (`host-shell.ts#buildWindowsLinkPrelude`). Entries already in
+ * the manifest are kept, so two calls for the same dir add up rather than
+ * overwrite each other. Whatever sits at a link path from an earlier run is
+ * removed on the host, never here.
+ */
+function writeWindowsLinkManifest(opts: LinkSharedStateOptions): void {
+  const file = path.join(opts.configDir, WINDOWS_LINK_MANIFEST);
+  const byName = new Map<string, WindowsLinkEntry>();
+  try {
+    const prev: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const links = (prev as { links?: unknown } | null)?.links;
+    if (Array.isArray(links)) {
+      for (const l of links as Array<Partial<WindowsLinkEntry>>) {
+        if (typeof l?.name === 'string' && typeof l.target === 'string') {
+          byName.set(l.name, { name: l.name, target: l.target });
+        }
+      }
+    }
+  } catch {
+    /* first call for this dir, or an unreadable leftover we replace */
+  }
+  for (const name of opts.entries) {
+    // `path.posix.join`: the target stays in the forward-slash form the rest
+    // of the Windows host paths use; the launcher converts for mklink.
+    byName.set(name, { name, target: path.posix.join(opts.targetRoot, name) });
+  }
+  try {
+    writeSessionJson(file, { links: [...byName.values()] });
+  } catch (err) {
+    for (const name of opts.entries) {
+      opts.onError({
+        entry: name,
+        target: path.posix.join(opts.targetRoot, name),
         error: err instanceof Error ? err.message : String(err),
       });
     }

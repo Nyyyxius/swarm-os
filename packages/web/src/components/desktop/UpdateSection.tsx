@@ -134,6 +134,11 @@ const SELF_UPDATE_COPY: Record<SelfUpdateStatus, { label: string; fallback: stri
     fallback:
       'Agents run in-container (SWARM_OS_AGENT_TRANSPORT=local), so swarm-os cannot run docker on the host. Switch the transport to ssh and provide a key to enable one-click updates.',
   },
+  host_not_posix: {
+    label: 'HOST IS WINDOWS',
+    fallback:
+      'Agents run on a Windows host (SWARM_OS_HOST_OS=windows). The one-click updater is a bash script with no Windows version yet — update from the host with install.ps1.',
+  },
   image_not_interpolated: {
     label: 'IMAGE TAG IS HARDCODED',
     fallback:

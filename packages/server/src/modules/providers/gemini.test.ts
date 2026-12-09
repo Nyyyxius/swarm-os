@@ -1195,6 +1195,20 @@ describe('gemini adapter — probe (ssh transport)', () => {
     '',
   ].join('\n');
 
+  it('reports itself unavailable on a Windows host instead of running bash there', async () => {
+    const calls: Array<{ argv: string[]; timeoutMs: number | undefined }> = [];
+    const p = new GeminiProvider(undefined, {
+      hostExec: fakeHostExec({ code: 0, stdout: REAL_HOST_STDOUT, calls }),
+    });
+    const res = await p.probe({
+      transport: 'ssh',
+      config: { ...sshConfig, hostOs: 'windows' } as typeof sshConfig,
+    });
+    expect(res.available).toBe(false);
+    expect(res).toMatchObject({ reason: expect.stringMatching(/Windows ssh host/) });
+    expect(calls).toHaveLength(0);
+  });
+
   it('runs the isolated script on the host and reads the marker server back', async () => {
     const calls: Array<{ argv: string[]; timeoutMs: number | undefined }> = [];
     const p = new GeminiProvider(undefined, {

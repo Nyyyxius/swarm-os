@@ -14,6 +14,14 @@ import {
   DEFAULT_PROVIDER_ID,
   type BuiltinProviderId,
 } from './modules/providers/ids.js';
+import {
+  HOST_OS_VALUES,
+  isWindowsHostPath,
+  normalizeHostPath,
+  type HostOs,
+} from './modules/orchestrator/host-shell.js';
+
+export type { HostOs } from './modules/orchestrator/host-shell.js';
 
 export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type PermissionMode =
@@ -404,6 +412,15 @@ export interface Config {
    * Env: `SWARM_OS_AGENT_TRANSPORT`, default `local`.
    */
   agentTransport: AgentTransport;
+  /**
+   * Operating system of the host the ssh transport lands on — what parses the
+   * remote command string (`modules/orchestrator/host-shell.ts`):
+   * `posix` (Linux, macOS, WSL) gets `bash -lc '…'`, `windows`
+   * (Win32-OpenSSH) gets a PowerShell launcher. Env: `SWARM_OS_HOST_OS`.
+   * Unset ⇒ inferred from the host paths: `windows` when they are drive-letter
+   * paths (`C:/…`), `posix` otherwise. Meaningless under `local`.
+   */
+  hostOs: HostOs;
   /**
    * SSH destination for `agentTransport=ssh` (e.g. `ubuntu@host.docker.internal`).
    * Required when transport is `ssh`. Env: `SWARM_OS_SSH_TARGET`.
@@ -804,7 +821,7 @@ export function loadConfig(): Config {
   // Where the agents' hooks POST back. Under the ssh transport the hook curl
   // runs on the host, so the container-internal `127.0.0.1:<port>` default is
   // wrong there — the ssh compose files must point this at the host-mapped port.
-  const hookUrl = (process.env.SWARM_OS_HOOK_URL ?? `http://127.0.0.1:${port}`).replace(/\/+$/, '');
+  const hookUrl = (process.env.SWARM_OS_HOOK_URL || `http://127.0.0.1:${port}`).replace(/\/+$/, '');
 
   // Project name is technically required, but for `pnpm dev` convenience we default to 'dev'.
   const projectName = process.env.SWARM_OS_PROJECT_NAME ?? 'dev';
@@ -1045,27 +1062,46 @@ export function loadConfig(): Config {
       : null;
   const sshKey = process.env.SWARM_OS_SSH_KEY ?? '/host-ssh/id_ed25519';
   const sshPort = intEnv('SWARM_OS_SSH_PORT', 22);
-  const hostDataDir =
-    process.env.SWARM_OS_HOST_DATA_DIR && process.env.SWARM_OS_HOST_DATA_DIR.length > 0
-      ? path.resolve(process.env.SWARM_OS_HOST_DATA_DIR)
-      : null;
+  const nonEmptyEnv = (name: string): string | null => {
+    const v = process.env[name];
+    return v && v.length > 0 ? v : null;
+  };
+  const rawHostDataDir = nonEmptyEnv('SWARM_OS_HOST_DATA_DIR');
+  const rawHostWorkspaceRoot = nonEmptyEnv('SWARM_OS_HOST_WORKSPACE_ROOT');
+  const rawHostClaudeDir = nonEmptyEnv('SWARM_OS_HOST_CLAUDE_DIR');
+  // The host's OS decides what parses the remote command (host-shell.ts). An
+  // explicit value wins; otherwise the host paths tell: a drive letter cannot
+  // be a POSIX host path, so the inference is unambiguous whenever they are set.
+  const rawHostOs = nonEmptyEnv('SWARM_OS_HOST_OS');
+  if (rawHostOs !== null && !(HOST_OS_VALUES as readonly string[]).includes(rawHostOs)) {
+    throw new Error(
+      `SWARM_OS_HOST_OS must be one of ${HOST_OS_VALUES.join('|')}, got: ${rawHostOs}`,
+    );
+  }
+  const hostOs: HostOs =
+    (rawHostOs as HostOs | null) ??
+    ([rawHostDataDir, rawHostWorkspaceRoot, rawHostClaudeDir].some(
+      (p) => p !== null && isWindowsHostPath(p),
+    )
+      ? 'windows'
+      : 'posix');
+  const hostPath = (raw: string): string => normalizeHostPath(raw, hostOs);
+  const hostDataDir = rawHostDataDir !== null ? hostPath(rawHostDataDir) : null;
   // SSH transport only: where the host keeps ~/.claude. Operators on SSH mode
   // should set SWARM_OS_HOST_CLAUDE_DIR explicitly; the fallback derives from
   // the running user's home rather than a hardcoded /home/ubuntu.
-  const hostClaudeDir = path.resolve(
-    process.env.SWARM_OS_HOST_CLAUDE_DIR ?? path.join(os.homedir(), '.claude'),
-  );
+  const hostClaudeDir = hostPath(rawHostClaudeDir ?? path.join(os.homedir(), '.claude'));
   // Siblings of hostClaudeDir, one per non-claude built-in adapter. Same rule:
   // set them explicitly on SSH mode; the fallback derives from the running
   // user's home. They are only READ in ssh transport (in local transport the
   // agent shares our filesystem namespace and resolves its own `~/.X`).
-  const hostCodexDir = path.resolve(
+  const hostCodexDir = hostPath(
     process.env.SWARM_OS_HOST_CODEX_DIR ?? path.join(os.homedir(), '.codex'),
   );
-  const hostGeminiDir = path.resolve(
+  const hostGeminiDir = hostPath(
     process.env.SWARM_OS_HOST_GEMINI_DIR ?? path.join(os.homedir(), '.gemini'),
   );
-  const hostOpencodeDir = path.resolve(
+  const hostOpencodeDir = hostPath(
     process.env.SWARM_OS_HOST_OPENCODE_DIR ?? path.join(os.homedir(), '.opencode'),
   );
   // Not validated here: the adapter owns the vocabulary (it is gemini's, not
@@ -1075,10 +1111,7 @@ export function loadConfig(): Config {
     process.env.SWARM_OS_GEMINI_AUTH_TYPE && process.env.SWARM_OS_GEMINI_AUTH_TYPE.length > 0
       ? process.env.SWARM_OS_GEMINI_AUTH_TYPE.trim()
       : null;
-  const hostWorkspaceRoot =
-    process.env.SWARM_OS_HOST_WORKSPACE_ROOT && process.env.SWARM_OS_HOST_WORKSPACE_ROOT.length > 0
-      ? path.resolve(process.env.SWARM_OS_HOST_WORKSPACE_ROOT)
-      : null;
+  const hostWorkspaceRoot = rawHostWorkspaceRoot !== null ? hostPath(rawHostWorkspaceRoot) : null;
   if (agentTransport === 'ssh') {
     if (!sshTarget) {
       throw new Error(
@@ -1094,6 +1127,38 @@ export function loadConfig(): Config {
       throw new Error(
         'SWARM_OS_AGENT_TRANSPORT=ssh requires SWARM_OS_HOST_WORKSPACE_ROOT (host path matching the /workspace bind mount)',
       );
+    }
+    if (hostOs === 'windows') {
+      // The container's own home means nothing on a Windows host, so the
+      // POSIX fallback above can only produce a path that does not exist there.
+      if (rawHostClaudeDir === null) {
+        throw new Error(
+          'SWARM_OS_HOST_OS=windows requires SWARM_OS_HOST_CLAUDE_DIR (e.g. C:/Users/me/.claude)',
+        );
+      }
+      for (const [name, value] of [
+        ['SWARM_OS_HOST_DATA_DIR', hostDataDir],
+        ['SWARM_OS_HOST_WORKSPACE_ROOT', hostWorkspaceRoot],
+        ['SWARM_OS_HOST_CLAUDE_DIR', hostClaudeDir],
+      ] as const) {
+        if (value !== null && !isWindowsHostPath(value)) {
+          throw new Error(
+            `SWARM_OS_HOST_OS=windows requires ${name} to be a drive-letter path (C:/…), got: ${value}`,
+          );
+        }
+      }
+    } else {
+      for (const [name, value] of [
+        ['SWARM_OS_HOST_DATA_DIR', rawHostDataDir],
+        ['SWARM_OS_HOST_WORKSPACE_ROOT', rawHostWorkspaceRoot],
+        ['SWARM_OS_HOST_CLAUDE_DIR', rawHostClaudeDir],
+      ] as const) {
+        if (value !== null && isWindowsHostPath(value)) {
+          throw new Error(
+            `${name} is a Windows path (${value}) but SWARM_OS_HOST_OS=posix — set SWARM_OS_HOST_OS=windows, or unset it to let the paths decide`,
+          );
+        }
+      }
     }
   }
 
@@ -1178,6 +1243,7 @@ export function loadConfig(): Config {
     resumeStaggerMs,
     notifyQuietAfterBootMs,
     agentTransport,
+    hostOs,
     sshTarget,
     sshKey,
     sshPort,

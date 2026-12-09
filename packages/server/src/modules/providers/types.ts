@@ -23,7 +23,7 @@
  *     it keeps every adapter blind to the transport.
  */
 
-import type { AgentTransport, Config, EffortLevel, PermissionMode } from '../../config.js';
+import type { AgentTransport, Config, EffortLevel, HostOs, PermissionMode } from '../../config.js';
 
 /**
  * Identifier of a provider — `'claude'` today, `'codex' | 'gemini' |
@@ -194,6 +194,12 @@ export interface SessionConfigRequest {
   /** Container-side cwd of the agent. */
   cwd: string;
   transport: AgentTransport;
+  /**
+   * OS of the agent's host under the ssh transport (`host-shell.ts`). Absent ⇒
+   * `posix`. A provider whose argv cannot survive a Windows command line (the
+   * 32 767-char `CreateProcess` limit) moves the long part to a file here.
+   */
+  hostOs?: HostOs | undefined;
   paths: AgentPathMapper;
   /** Durable role instructions. Providers that have no argv slot write a file. */
   preamble: string | null;
@@ -297,6 +303,8 @@ export interface SpawnRequest {
   /** Container path of the MCP config written in phase B.1 (null on failure). */
   mcpConfigPath: string | null;
   paths: AgentPathMapper;
+  /** Same as `SessionConfigRequest.hostOs`. Absent ⇒ `posix`. */
+  hostOs?: HostOs | undefined;
 }
 
 export interface PreparedSpawn {

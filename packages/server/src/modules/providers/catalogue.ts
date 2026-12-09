@@ -51,6 +51,7 @@ import * as path from 'node:path';
 import { withModule } from '../../logger.js';
 import type { AgentTransport, Config } from '../../config.js';
 import { hostExec as nodeHostExec } from '../orchestrator/ssh-exec.js';
+import { buildWindowsReadFileScript } from '../orchestrator/host-shell.js';
 import { raceDeadline } from './availability.js';
 import { BUILTIN_PROVIDER_DEFAULT_FAMILIES, type BuiltinProviderId } from './ids.js';
 import type { ProviderModel } from './types.js';
@@ -749,7 +750,7 @@ export function estimateTokenCostUsd(
 /** Narrow shape of `ssh-exec.hostExec` this module needs. Mirrors `ProbeHostExec`. */
 export type CatalogueHostExec = (
   config: Config,
-  input: { argv: string[]; timeoutMs?: number; maxOutputBytes?: number },
+  input: { argv: string[]; windowsScript?: string; timeoutMs?: number; maxOutputBytes?: number },
 ) => Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }>;
 
 export interface ModelCatalogueOptions {
@@ -1071,6 +1072,7 @@ export class ModelCatalogue {
         // 232-239`) — hence the branch rather than a uniform call.
         const res = await this.#hostExec(config, {
           argv: ['cat', file],
+          ...(config.hostOs === 'windows' ? { windowsScript: buildWindowsReadFileScript(file) } : {}),
           timeoutMs: CODEX_CACHE_READ_TIMEOUT_MS,
         });
         if (res.code !== 0 || res.timedOut) {

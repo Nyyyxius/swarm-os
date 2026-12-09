@@ -16,6 +16,12 @@ import type { EffortLevel, PermissionMode } from '../../config.js';
 import { toHostPath as toHostPathHelper } from './path-translate.js';
 import { sessionDirFor } from './mcp-config.js';
 import {
+  buildWindowsAgentLauncher,
+  powershellFileCommand,
+  WINDOWS_LINK_MANIFEST,
+  type HostOs,
+} from './host-shell.js';
+import {
   ContextUsageTracker,
   addTokenUsage,
   isZeroTokenUsage,
@@ -76,6 +82,11 @@ export interface SessionSshTransport {
   workspaceRoot: string;
   /** Host-side path matching `workspaceRoot`. */
   hostWorkspaceRoot: string;
+  /**
+   * What parses the remote command on the host (`host-shell.ts`). Absent ⇒
+   * `posix`, the historical `bash -lc` transport.
+   */
+  hostOs?: HostOs;
 }
 
 const log = withModule('session');
@@ -90,6 +101,8 @@ const RING_BUFFER_LINES = 200;
  * host. Leading dot so it is out of the way of the adapter's own files.
  */
 const SECRET_ENV_FILENAME = '.swarm-agent-env';
+/** Windows host: the PowerShell launcher the remote command runs (`host-shell.ts`). */
+const WINDOWS_LAUNCHER_FILENAME = 'launch.ps1';
 
 /**
  * update_system D.5 — backoff used when one PTY injector finds the other one
@@ -977,6 +990,7 @@ export class Session extends EventEmitter {
       orchestratorId: this.orchestratorId,
       cwd: this.cwd,
       transport: this.sshTransport ? 'ssh' : 'local',
+      hostOs: this.sshTransport?.hostOs ?? 'posix',
       paths: this._paths,
       preamble: init.preamble,
       hookToken: init.hookToken,
@@ -2733,11 +2747,42 @@ export class Session extends EventEmitter {
           configDir: this._sessionConfigDir,
           mcpConfigPath: this.mcpConfigPath,
           paths: this._paths,
+          hostOs: this.sshTransport?.hostOs ?? 'posix',
         });
         // cwd is validated against workspaceRoot at API ingress (so always
         // starts with `<workspaceRoot>/` or equals it).
         const agentCwd = this._paths.workspace(this.cwd);
-        if (this.sshTransport) {
+        if (this.sshTransport && this.sshTransport.hostOs === 'windows') {
+          const t = this.sshTransport;
+          // Windows host: no bash on the other side. The whole launch — env,
+          // secrets, cwd, the shared-state links the container cannot make
+          // there, and the argv quoted for CommandLineToArgvW — goes into a
+          // PowerShell launcher FILE: the agent's argv (preamble, prompt) is
+          // far past cmd.exe's 8191-char limit for the remote command line.
+          const launcher = this._writeWindowsLauncher(
+            buildWindowsAgentLauncher({
+              remoteCwd: agentCwd,
+              remoteEnv: spawn.env,
+              secretEnv: spawn.secretEnv,
+              remoteCommand: spawn.command,
+              args: spawn.args,
+              linkManifest: this._sessionConfigDir
+                ? this._paths.data(path.join(this._sessionConfigDir, WINDOWS_LINK_MANIFEST))
+                : undefined,
+            }),
+          );
+          if (!launcher) throw new Error('could not write the Windows agent launcher');
+          agent = new SshAgentProcess({
+            sshTarget: t.sshTarget,
+            sshKey: t.sshKey,
+            sshPort: t.sshPort,
+            remoteCwd: agentCwd,
+            remoteCommand: spawn.command,
+            args: spawn.args,
+            remoteCommandLine: powershellFileCommand(this._paths.data(launcher)),
+            reverseTunnelPort: init.mcpPort > 0 ? init.mcpPort : 0,
+          });
+        } else if (this.sshTransport) {
           const t = this.sshTransport;
           // `secretEnv` must NOT reach the remote command line: `ps` on the host
           // is world-readable. Write it to a 0600 file the remote shell sources
@@ -2985,10 +3030,52 @@ export class Session extends EventEmitter {
       lines.push(`${k}=${shellQuote(v)}`);
     }
     if (lines.length === 0) return null;
+    return this._writeRemoteSessionFile(
+      SECRET_ENV_FILENAME,
+      `${lines.join('\n')}\n`,
+      'session.secret_env_written',
+      'session.secret_env_write_failed',
+      lines.length,
+    );
+  }
+
+  /**
+   * Windows host: write the PowerShell launcher (`host-shell.ts`) the remote
+   * command runs with `-File`. It carries the secret env too — a file the
+   * agent's user alone can read, where the POSIX path needs the separate
+   * sourced env file because its command line is world-readable. Same
+   * location, mode and cleanup as that file. `null` ⇒ the spawn cannot go on.
+   */
+  private _writeWindowsLauncher(script: string): string | null {
+    return this._writeRemoteSessionFile(
+      WINDOWS_LAUNCHER_FILENAME,
+      // UTF-8 WITH a BOM. Windows PowerShell 5.1 reads a BOM-less `-File`
+      // script in the ANSI code page: `→` (E2 86 92) turns into `â†’`, whose
+      // 0x92 is cp1252's `’` — a single quote to PowerShell, which closes the
+      // literal it sits in and kills the launcher with a parse error.
+      `\uFEFF${script}`,
+      'session.windows_launcher_written',
+      'session.windows_launcher_write_failed',
+      null,
+    );
+  }
+
+  /**
+   * The one 0600 per-session file the remote side reads at spawn (secret env
+   * file, or the Windows launcher). Recorded in `_remoteEnvFile` so every exit
+   * path deletes it. Never throws.
+   */
+  private _writeRemoteSessionFile(
+    name: string,
+    contents: string,
+    okEvent: string,
+    failEvent: string,
+    keys: number | null,
+  ): string | null {
     const dir =
       this._sessionConfigDir ??
       sessionDirFor(this.mcpRuntimeDir, this.orchestratorId, this.id);
-    const file = path.join(dir, SECRET_ENV_FILENAME);
+    const file = path.join(dir, name);
     try {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       // Replace rather than write through: a stale symlink at this path would
@@ -3000,7 +3087,7 @@ export class Session extends EventEmitter {
       }
       const fd = fs.openSync(file, 'w', 0o600);
       try {
-        fs.writeSync(fd, `${lines.join('\n')}\n`);
+        fs.writeSync(fd, contents);
       } finally {
         fs.closeSync(fd);
       }
@@ -3011,16 +3098,16 @@ export class Session extends EventEmitter {
       }
       this._remoteEnvFile = file;
       log.info({
-        event: 'session.secret_env_written',
+        event: okEvent,
         sessionId: this.id,
         provider: this.provider.id,
         // Names only. NEVER the values — that is the whole point of the file.
-        keys: lines.length,
+        ...(keys !== null ? { keys } : {}),
       });
       return file;
     } catch (err) {
       log.error({
-        event: 'session.secret_env_write_failed',
+        event: failEvent,
         sessionId: this.id,
         provider: this.provider.id,
         path: file,

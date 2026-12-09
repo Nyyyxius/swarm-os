@@ -25,7 +25,7 @@
  * auth gate in `GET /updates`.
  */
 import { withModule } from '../../logger.js';
-import type { AgentTransport } from '../../config.js';
+import type { AgentTransport, HostOs } from '../../config.js';
 import type { SettingsStore } from '../settings/index.js';
 import { GithubReleasesClient, githubTokenFromEnv, type GithubRelease } from './github.js';
 import { PluginUpdateChecker, type PluginOrigin, type PluginUpdateCheck } from './plugins-check.js';
@@ -101,6 +101,8 @@ export interface InfoUpdateProjection {
 export type SelfUpdateStatus =
   | 'ok'
   | 'transport_not_ssh'
+  /** ssh transport to a Windows host: the updater is a bash script. */
+  | 'host_not_posix'
   | 'image_not_registry'
   | 'image_not_interpolated'
   | 'env_file_not_found'
@@ -134,6 +136,8 @@ export interface UpdateServiceConfig {
   version: string;
   image: string | null;
   agentTransport: AgentTransport;
+  /** OS of the ssh host. Absent ⇒ `posix`. */
+  hostOs?: HostOs;
 }
 
 export interface UpdateServiceOptions {
@@ -212,6 +216,13 @@ export function evaluateSelfUpdate(config: UpdateServiceConfig): SelfUpdateEligi
       status: 'transport_not_ssh',
       detail:
         'This instance runs agents in-container (SWARM_OS_AGENT_TRANSPORT=local), so it has no way to run docker on the host. Switch the transport to ssh and provide a key to enable one-click updates; otherwise update from the host shell.',
+    };
+  }
+  if (config.hostOs === 'windows') {
+    return {
+      status: 'host_not_posix',
+      detail:
+        'Agents run on a Windows host (SWARM_OS_HOST_OS=windows). The one-click updater is a bash script and has no Windows version yet; update from the host shell with install.ps1 instead.',
     };
   }
   if (config.image === null) {

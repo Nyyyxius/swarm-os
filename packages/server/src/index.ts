@@ -1069,7 +1069,12 @@ try {
 const updates = new UpdateService({
   // The narrow slice the service reads; `image` is SWARM_OS_IMAGE, whose very
   // absence is the observable form of "this compose hardcodes its tag".
-  config: { version: config.version, image: config.image, agentTransport: config.agentTransport },
+  config: {
+    version: config.version,
+    image: config.image,
+    agentTransport: config.agentTransport,
+    hostOs: config.hostOs,
+  },
   settings: settingsStore,
   store: updateStore,
   // The projection lives in PluginHost: modules/updates defines its own narrow
