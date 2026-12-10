@@ -181,3 +181,71 @@ describe('DiscordBotPool', () => {
     expect(startSpy).toHaveBeenCalledTimes(1);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Connectors v2 — subscriptions keyed by (orchId, connectorId)
+// ---------------------------------------------------------------------------
+
+describe('DiscordBotPool — several Discord connections per orch (connectors v2)', () => {
+  it('two tokens for one orch: both bots live, no refcount leak on teardown', async () => {
+    const pool = new TestPool();
+    await pool.subscribeOrch('tok-A', makeSubscription({ connectorId: 'cn_a', channelId: 'ch-A' }));
+    await pool.subscribeOrch('tok-B', makeSubscription({ connectorId: 'cn_b', channelId: 'ch-B' }));
+    expect(pool.size()).toBe(2);
+    expect(pool.botFor('orch-1', 'cn_a')).toBe(pool.bots.get('tok-A'));
+    expect(pool.botFor('orch-1', 'cn_b')).toBe(pool.bots.get('tok-B'));
+    expect(pool.refCount('tok-A')).toBe(1);
+    expect(pool.refCount('tok-B')).toBe(1);
+
+    // Targeted unsubscribe stops only that connection's bot.
+    await pool.unsubscribe('orch-1', 'cn_a');
+    expect(pool.bots.get('tok-A')!.state.stopped).toBe(true);
+    expect(pool.bots.get('tok-B')!.state.stopped).toBe(false);
+    expect(pool.botFor('orch-1', 'cn_b')).toBe(pool.bots.get('tok-B'));
+
+    // Blanket unsubscribe releases the rest — every bot stopped, nothing leaks.
+    await pool.unsubscribeOrch('orch-1');
+    expect(pool.bots.get('tok-B')!.state.stopped).toBe(true);
+    expect(pool.size()).toBe(0);
+    expect(pool.refCount('tok-B')).toBe(0);
+  });
+
+  it('same token on two channels: ONE bot, two subscriptions, refcount 2', async () => {
+    const pool = new TestPool();
+    await pool.subscribeOrch('tok', makeSubscription({ connectorId: 'cn_a', channelId: 'ch-A' }));
+    await pool.subscribeOrch('tok', makeSubscription({ connectorId: 'cn_b', channelId: 'ch-B' }));
+    expect(pool.bots.size).toBe(1);
+    expect(pool.refCount('tok')).toBe(2);
+    await pool.unsubscribe('orch-1', 'cn_a');
+    expect(pool.bots.get('tok')!.state.stopped).toBe(false);
+    await pool.unsubscribe('orch-1', 'cn_b');
+    expect(pool.bots.get('tok')!.state.stopped).toBe(true);
+  });
+
+  it('re-subscribing a connection on a NEW token (hot token change) releases the old bot', async () => {
+    const pool = new TestPool();
+    await pool.subscribeOrch('old', makeSubscription({ connectorId: 'cn_a' }));
+    await pool.subscribeOrch('new', makeSubscription({ connectorId: 'cn_a' }));
+    expect(pool.bots.get('old')!.state.stopped).toBe(true);
+    expect(pool.botFor('orch-1', 'cn_a')).toBe(pool.bots.get('new'));
+    expect(pool.refCount('old')).toBe(0);
+  });
+});
+
+describe('DiscordBotService — two subscriptions of one orch on two channels', () => {
+  it('keeps both: the second connection no longer displaces the first', () => {
+    const bot = new DiscordBotService({ token: 't' });
+    const a = makeSubscription({ connectorId: 'cn_a', channelId: 'ch-A' });
+    const b = makeSubscription({ connectorId: 'cn_b', channelId: 'ch-B' });
+    bot.subscribeOrchestrator(a);
+    bot.subscribeOrchestrator(b);
+    const subs = (bot as unknown as { subscriptions: Map<string, Set<OrchSubscription>> }).subscriptions;
+    expect(subs.get('ch-A')?.has(a)).toBe(true);
+    expect(subs.get('ch-B')?.has(b)).toBe(true);
+    bot.unsubscribeOrchestrator('orch-1', 'cn_a');
+    expect(subs.has('ch-A')).toBe(false);
+    expect(subs.get('ch-B')?.has(b)).toBe(true);
+    bot.unsubscribeOrchestrator('orch-1');
+    expect(subs.size).toBe(0);
+  });
+});

@@ -6,12 +6,13 @@
  * one `DiscordBotService` per distinct token, started lazily at the
  * first orch subscription and stopped when the last orch unsubscribes.
  *
- * Invariant (operator-approved): once an orch subscribes to bot `T`,
- * it stays on `T` until it terminates — even if its role's token is
- * later changed to `T'`. The outbound `discord.send_message` therefore
- * routes via `botForOrch(orchId)`, which reads the captured-at-subscribe
- * token, not the role's current token. New orchs (or resumes after
- * restart) pick up the role's current token.
+ * Connectors v2: subscriptions are keyed by `(orchId, connectorId)`, so one
+ * team may hold several Discord connections (two bots, or one bot on two
+ * channels). The pre-v2 invariant "an orch stays on its token until it
+ * terminates" is REPLACED by the hot re-wire (decision 4): a token change on
+ * the role unsubscribes the connection and re-subscribes it on the new token.
+ * Outbound calls route via `botFor(orchId, connectorId)` — the bot captured at
+ * subscribe time for that very connection.
  */
 
 import { DiscordBotService, type OrchSubscription } from './bot.js';
@@ -19,10 +20,22 @@ import { withModule } from '../../logger.js';
 
 const log = withModule('discord-pool');
 
+/** Pool key of one subscription — `orchId:connectorId` (connectors v2 §4.3). */
+function poolKey(orchId: string, connectorId: string | undefined): string {
+  return `${orchId}:${connectorId ?? ''}`;
+}
+
 export class DiscordBotPool {
   private readonly pool = new Map<string, DiscordBotService>();
+  /** token → subscription keys holding a reference on that bot (refcount). */
   private readonly refs = new Map<string, Set<string>>();
-  private readonly orchToken = new Map<string, string>();
+  /**
+   * Subscription key (`orchId:connectorId`) → token. Pre-v2 this was keyed by
+   * orchId alone, so a team with two Discord connections overwrote the first
+   * token: the first bot's refcount leaked (never stopped) and outbound calls
+   * went to the wrong bot.
+   */
+  private readonly keyToken = new Map<string, string>();
   /**
    * In-flight `start()` promises so two concurrent subscribes on the same
    * brand-new token share one Gateway connection attempt instead of racing.
@@ -32,9 +45,13 @@ export class DiscordBotPool {
   /**
    * Start (or reuse) the bot for `token` and register `sub` against it.
    * Returns the live bot, or `null` if the start failed — the caller's
-   * orch keeps running, just without Discord.
+   * orch keeps running, just without Discord. A key re-subscribed on a
+   * DIFFERENT token (hot token change) first releases the old one.
    */
   async subscribeOrch(token: string, sub: OrchSubscription): Promise<DiscordBotService | null> {
+    const key = poolKey(sub.orchestratorId, sub.connectorId);
+    const previous = this.keyToken.get(key);
+    if (previous && previous !== token) await this.releaseKey(key);
     const bot = await this.getOrStart(token);
     if (!bot) return null;
     bot.subscribeOrchestrator(sub);
@@ -43,30 +60,44 @@ export class DiscordBotPool {
       set = new Set();
       this.refs.set(token, set);
     }
-    set.add(sub.orchestratorId);
-    this.orchToken.set(sub.orchestratorId, token);
+    set.add(key);
+    this.keyToken.set(key, token);
     log.info({
       event: 'discord.pool.subscribed',
       orchId: sub.orchestratorId,
+      connectorId: sub.connectorId,
       channelId: sub.channelId,
       refCount: set.size,
     });
     return bot;
   }
 
+  /** Detach ONE connection of an orch (connectors v2). */
+  async unsubscribe(orchId: string, connectorId: string): Promise<void> {
+    await this.releaseKey(poolKey(orchId, connectorId));
+  }
+
   /**
-   * Detach `orchId` from its bot. If the last orch leaves, the bot is
-   * stopped and dropped from the pool — the next subscribe on that token
-   * will reopen a fresh Gateway connection.
+   * Detach EVERY connection of `orchId`. If the last subscriber of a bot
+   * leaves, the bot is stopped and dropped from the pool — the next subscribe
+   * on that token will reopen a fresh Gateway connection.
    */
   async unsubscribeOrch(orchId: string): Promise<void> {
-    const token = this.orchToken.get(orchId);
+    const keys = [...this.keyToken.keys()].filter((k) => k.startsWith(`${orchId}:`));
+    for (const k of keys) await this.releaseKey(k);
+  }
+
+  private async releaseKey(key: string): Promise<void> {
+    const token = this.keyToken.get(key);
     if (!token) return;
+    const sep = key.indexOf(':');
+    const orchId = key.slice(0, sep);
+    const connectorId = key.slice(sep + 1) || undefined;
     const bot = this.pool.get(token);
-    bot?.unsubscribeOrchestrator(orchId);
-    this.orchToken.delete(orchId);
+    bot?.unsubscribeOrchestrator(orchId, connectorId);
+    this.keyToken.delete(key);
     const set = this.refs.get(token);
-    set?.delete(orchId);
+    set?.delete(key);
     if (set && set.size === 0) {
       this.refs.delete(token);
       this.pool.delete(token);
@@ -82,14 +113,33 @@ export class DiscordBotPool {
     }
   }
 
-  /**
-   * The bot an orch is currently bound to. `null` when the orch never
-   * subscribed (no role/token) or the start originally failed.
-   */
-  botForOrch(orchId: string): DiscordBotService | null {
-    const token = this.orchToken.get(orchId);
+  /** The bot one connection is bound to, or `null`. */
+  botFor(orchId: string, connectorId: string): DiscordBotService | null {
+    const token = this.keyToken.get(poolKey(orchId, connectorId));
     if (!token) return null;
     return this.pool.get(token) ?? null;
+  }
+
+  /**
+   * The bot an orch is currently bound to — the FIRST of its connections when
+   * it has several (pre-v2 callers). `null` when the orch never subscribed (no
+   * role/token) or the start originally failed.
+   */
+  botForOrch(orchId: string): DiscordBotService | null {
+    for (const [key, token] of this.keyToken) {
+      if (key.startsWith(`${orchId}:`)) return this.pool.get(token) ?? null;
+    }
+    return null;
+  }
+
+  /** Number of subscriptions holding `token` (tests / diagnostics). */
+  refCount(token: string): number {
+    return this.refs.get(token)?.size ?? 0;
+  }
+
+  /** Number of live bots (tests / diagnostics). */
+  size(): number {
+    return this.pool.size;
   }
 
   /** Stop every bot in the pool. Used at server shutdown. */
@@ -97,7 +147,7 @@ export class DiscordBotPool {
     const bots = [...this.pool.values()];
     this.pool.clear();
     this.refs.clear();
-    this.orchToken.clear();
+    this.keyToken.clear();
     this.starting.clear();
     await Promise.allSettled(
       bots.map(async (bot) => {

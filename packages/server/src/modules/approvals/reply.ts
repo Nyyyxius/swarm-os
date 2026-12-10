@@ -31,6 +31,11 @@ export interface ApprovalReplyInput {
   content: string;
   /** Author username, for audit provenance (`discord:<author>`). */
   author: string;
+  /**
+   * Platform author id (connectors v2). Checked against the connection's
+   * allow-list by the host; absent → only an `allowAll` connection may decide.
+   */
+  authorId?: string;
 }
 
 export interface ApprovalReplyResult {

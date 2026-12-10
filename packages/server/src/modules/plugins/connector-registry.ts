@@ -19,8 +19,6 @@
  * unchanged — the pool/bot internals and their unit tests are untouched.
  */
 
-import type { Mailbox } from '../orchestrator/mailbox.js';
-import type { DiscordBotPool } from '../discord/pool.js';
 import type { PluginConfigSchema } from './config-schema.js';
 import {
   isConnectorProviderV2,
@@ -395,78 +393,10 @@ export class ConnectorRegistry {
 }
 
 /**
- * Built-in `discord` connector — adapts the generic `ChannelConnectorProvider`
- * surface onto the existing `DiscordBotPool` WITHOUT touching the pool/bot
- * internals. The pool's `OrchSubscription` needs a `Mailbox`; we hand it a shim
- * whose `push` delegates to the generic `sub.pushToLeadInbox` (which itself does
- * `mailbox.push` + `emitMailboxMessage` + idle wake). Because `pushToLeadInbox`
- * already wakes the lead, the pool-side `notifyLead` is a no-op — so the lead is
- * signalled exactly once, matching the pre-J4 single-wake behaviour.
+ * Built-in `discord` connector — contract v2, lives with the Discord module
+ * (`modules/discord/connector.ts`). Re-exported here for the boot wiring.
  */
-export class DiscordConnectorProvider implements ChannelConnectorProvider {
-  constructor(private readonly pool: DiscordBotPool) {}
-
-  async subscribeOrch(
-    config: Record<string, unknown>,
-    sub: PluginOrchSubscription,
-  ): Promise<void> {
-    const channelId = typeof config.channelId === 'string' ? config.channelId : undefined;
-    const botToken = typeof config.botToken === 'string' ? config.botToken : undefined;
-    // Parity with the pre-J4 `wireDiscordBot`: a discord connector with only a
-    // webhook (no bot token / channel) opens no Gateway connection.
-    if (!channelId || !botToken) return;
-
-    const shimMailbox = {
-      push: (
-        _leadId: string,
-        msg: {
-          from: string;
-          content: string;
-          sourceKind?: string;
-          sourceMessageId?: string;
-          threadId?: string;
-          threadName?: string;
-        },
-      ): { dropped: boolean; queueSize: number } => {
-        sub.pushToLeadInbox(msg.content, {
-          from: msg.from,
-          sourceKind: msg.sourceKind,
-          sourceMessageId: msg.sourceMessageId,
-          threadId: msg.threadId,
-          threadName: msg.threadName,
-        });
-        return { dropped: false, queueSize: 0 };
-      },
-    } as unknown as Mailbox;
-
-    await this.pool.subscribeOrch(botToken, {
-      orchestratorId: sub.orchestratorId,
-      channelId,
-      getLeadSessionId: sub.getLeadSessionId,
-      mailbox: shimMailbox,
-      // Wake already handled inside `pushToLeadInbox` — avoid a double signal.
-      notifyLead: () => {},
-      // P4: forward the approval-reply router so a native reply on this channel
-      // can be turned into a decision before it reaches the inbox.
-      ...(sub.tryConsumeApprovalReply
-        ? { tryConsumeApprovalReply: sub.tryConsumeApprovalReply }
-        : {}),
-      // P5: forward the approval-REACTION router the same way — this sub is
-      // rebuilt field-by-field, so a method not listed here is silently dropped.
-      ...(sub.tryConsumeApprovalReaction
-        ? { tryConsumeApprovalReaction: sub.tryConsumeApprovalReaction }
-        : {}),
-    });
-  }
-
-  async unsubscribeOrch(orchId: string): Promise<void> {
-    await this.pool.unsubscribeOrch(orchId);
-  }
-
-  async stopAll(): Promise<void> {
-    await this.pool.stopAll();
-  }
-}
+export { DiscordConnectorProvider } from '../discord/connector.js';
 
 /**
  * Schema for the built-in `discord` connector (drives the UI form + role config

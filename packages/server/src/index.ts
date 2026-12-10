@@ -355,11 +355,14 @@ const discordBotPool = new DiscordBotPool();
 // connector types register here at enable, and the Spawner consults it to wire
 // each role's connectors at create/resume.
 const connectorRegistry = new ConnectorRegistry();
-connectorRegistry.register('discord', new DiscordConnectorProvider(discordBotPool), {
-  label: 'Discord',
-  schema: DISCORD_CONNECTOR_SCHEMA,
-  builtin: true,
-});
+connectorRegistry.register(
+  'discord',
+  new DiscordConnectorProvider(discordBotPool, {
+    projectName: config.projectName,
+    publicUrl: config.publicUrl,
+  }),
+  { label: 'Discord', schema: DISCORD_CONNECTOR_SCHEMA, builtin: true },
+);
 
 const roleStore = new RoleStore(db);
 // Connectors v2 boot migration (idempotent): ids on every connection, Discord

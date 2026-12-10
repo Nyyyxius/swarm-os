@@ -334,11 +334,13 @@ describe('DiscordBotService.handleMessageCreate — P4 approval reply routing', 
       makeMessage({ id: 'reply-1', reference: { messageId: 'appr-msg' }, content: 'oui' }),
     );
 
-    expect(tryConsumeApprovalReply).toHaveBeenCalledWith({
-      referenceMessageId: 'appr-msg',
-      content: 'oui',
-      author: 'alice',
-    });
+    expect(tryConsumeApprovalReply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        referenceMessageId: 'appr-msg',
+        content: 'oui',
+        author: 'alice',
+      }),
+    );
     // NOT pushed to the inbox, lead NOT woken.
     expect(sub.mailbox.peek('lead-1')).toHaveLength(0);
     expect(sub.notifyLead).not.toHaveBeenCalled();
@@ -652,3 +654,58 @@ describe('DiscordBotService.addReaction', () => {
 // require wiring a real `Spawner` + `RoleStore` + `Orchestrator`, which the
 // integration test suite already does. The unit tests above isolate the
 // pieces unique to the Discord bot service.
+
+// ---------------------------------------------------------------------------
+// Connectors v2 — host allow-list + host inbound sink (`pushInbound`)
+// ---------------------------------------------------------------------------
+
+describe('DiscordBotService — v2 subscription (allow-list + pushInbound)', () => {
+  function v2Sub(allowed: string[], delivered = true) {
+    const pushInbound = vi.fn(() => ({ delivered }));
+    const tryConsumeApprovalReply = vi.fn(() => ({ consumed: true, confirmation: 'ok' }));
+    const sub: OrchSubscription = {
+      orchestratorId: 'orch-1',
+      connectorId: 'cn_a',
+      channelId: 'channel-1',
+      getLeadSessionId: () => 'lead-1',
+      notifyLead: vi.fn(),
+      pushInbound,
+      isAuthorAllowed: (id) => allowed.includes(id),
+      tryConsumeApprovalReply,
+    };
+    return { sub, pushInbound, tryConsumeApprovalReply };
+  }
+
+  it('delivers an allowed author through pushInbound with the author id and acks ⏳', () => {
+    const bot = makeBot();
+    const { sub, pushInbound } = v2Sub(['user-1']);
+    bot.subscribeOrchestrator(sub);
+    const msg = makeMessage();
+    bot.handleMessageCreate(msg);
+    expect(pushInbound).toHaveBeenCalledWith(
+      'hello',
+      expect.objectContaining({ messageId: 'discord-msg-1', authorId: 'user-1', authorName: 'alice' }),
+    );
+    expect(reactMock(msg)).toHaveBeenCalledWith('⏳');
+  });
+
+  it('ignores an author outside the allow-list: no push, no approval decision, no ⏳', () => {
+    const bot = makeBot();
+    const { sub, pushInbound, tryConsumeApprovalReply } = v2Sub(['someone-else']);
+    bot.subscribeOrchestrator(sub);
+    const msg = makeMessage({ reference: { messageId: 'appr-msg' } });
+    bot.handleMessageCreate(msg);
+    expect(pushInbound).not.toHaveBeenCalled();
+    expect(tryConsumeApprovalReply).not.toHaveBeenCalled();
+    expect(reactMock(msg)).not.toHaveBeenCalled();
+  });
+
+  it('no ⏳ when the host refused the delivery', () => {
+    const bot = makeBot();
+    const { sub } = v2Sub(['user-1'], false);
+    bot.subscribeOrchestrator(sub);
+    const msg = makeMessage();
+    bot.handleMessageCreate(msg);
+    expect(reactMock(msg)).not.toHaveBeenCalled();
+  });
+});

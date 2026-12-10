@@ -30,6 +30,8 @@ export interface ApprovalReactionInput {
   emoji: string | null | undefined;
   /** Reactor username, for audit provenance (`discord:<reactor>`). */
   reactor: string;
+  /** Platform reactor id (connectors v2) — see `ApprovalReplyInput.authorId`. */
+  reactorId?: string;
 }
 
 export interface ApprovalReactionResult {
