@@ -104,10 +104,17 @@ export function buildChannelApprovalResolver(deps: ChannelResolverDeps): Channel
       let appr: ApprovalRequest | null = null;
       if (input.approvalId) {
         const candidate = deps.store.getRequest(input.approvalId);
+        // A button / reaction that names its card must name a card of THIS
+        // connection: two connections of one team may carry the same
+        // approval on one channel (review I6), and the card clicked decides
+        // which connection's rules (allow-list, inbound) apply.
+        const mustMatchCard = input.via !== 'reply' && typeof input.messageId === 'string' && input.messageId.length > 0;
         const postedHere =
           candidate != null &&
           candidate.orchestratorId === deps.orchestratorId &&
-          deps.store.listApprovalMessages(candidate.id).some((c) => c.connectorId === connector.id);
+          deps.store
+            .listApprovalMessages(candidate.id)
+            .some((c) => c.connectorId === connector.id && (!mustMatchCard || c.messageId === input.messageId));
         appr = postedHere ? candidate : null;
       }
       if (!appr && input.messageId) {

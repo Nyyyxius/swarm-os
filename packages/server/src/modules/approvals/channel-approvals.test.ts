@@ -228,6 +228,28 @@ describe('approvals on several connections', () => {
     expect(u.orchNotify).toHaveBeenCalledWith(expect.objectContaining({ kind: 'session.approval_requested' }));
   });
 
+  it('I6: a button naming its card is decided by the connection that POSTED that card only', async () => {
+    const A: Connector = { id: 'cn_slacka0001', type: 'slack', config: {}, access: { allowedUserIds: 'U1' } };
+    const B: Connector = { id: 'cn_slackb0001', type: 'slack', config: {}, inbound: false, access: { allowAll: true } };
+    const t = await setup([B, A]);
+    t.slack.postApproval = async (_o: string, cid: string, p: ApprovalPrompt) => {
+      t.slack.posted.push({ cid, p });
+      return { messageId: `card-${cid}` };
+    };
+    await notifyApprovalRequested({ ...t, store });
+    const resolverFor = (c: Connector) =>
+      buildChannelApprovalResolver({ spawner: t.spawner, store, orchestratorId: ORCH, getConnector: () => c });
+    const click = { via: 'button' as const, approvalId: t.approval.id, messageId: `card-${A.id}`, actionId: 'approve', authorId: 'U1', authorName: 'alice' };
+    // B (inbound:false) carries the same approval, but not this card: not its decision.
+    expect(resolverFor(B)(click)).toEqual({ consumed: false });
+    expect(store.getRequest(t.approval.id)!.status).toBe('pending');
+    // A reaction on A's card is not B's either.
+    expect(resolverFor(B)({ via: 'reaction', messageId: `card-${A.id}`, emoji: '✅', authorId: 'U1' })).toEqual({ consumed: false });
+    // The card's own connection decides.
+    expect(resolverFor(A)(click).consumed).toBe(true);
+    expect(store.getRequest(t.approval.id)!.resolvedBy).toBe('slack:alice');
+  });
+
   it('approvalRenderFor: buttons > reactions > reply', () => {
     expect(approvalRenderFor({ maxMessageLength: 1, buttons: true, reactionDecisions: true })).toBe('buttons');
     expect(approvalRenderFor({ maxMessageLength: 1, reactionDecisions: true })).toBe('reactions');
