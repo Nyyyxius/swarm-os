@@ -83,9 +83,12 @@ export function parseConfigSchema(raw: unknown): PluginConfigSchema | null {
     if (typeof val.description === 'string') prop.description = val.description;
     if (
       type === 'string' &&
-      (val.format === 'password' || val.format === 'url' || val.format === 'textarea')
+      (val.format === 'password' ||
+        val.format === 'url' ||
+        val.format === 'uri' ||
+        val.format === 'textarea')
     ) {
-      prop.format = val.format;
+      prop.format = val.format === 'uri' ? 'url' : val.format;
     }
     if (typeof val['x-helpUrl'] === 'string' && /^https?:\/\//i.test(val['x-helpUrl'])) {
       prop['x-helpUrl'] = val['x-helpUrl'];

@@ -591,19 +591,30 @@ function parseDiscordConfig(
   };
 }
 
-/** Do `a` and `b` agree on every NON-password field of `schema` (empty ≡ absent)? */
-function sameNonSecretFields(
+/**
+ * Is `key` a field that decides WHERE a stored secret is sent — a URL / host
+ * (schema `format: 'url'`, or a name ending in Url / Host / Endpoint)?
+ */
+function isDestinationField(schema: PluginConfigSchema, key: string): boolean {
+  const prop = schema.properties[key];
+  if (prop?.format === 'password') return false;
+  return prop?.format === 'url' || /(url|host|endpoint)$/i.test(key);
+}
+
+/**
+ * Review F4: the destination fields (URL / host) of `incoming` that differ from
+ * the stored config. A stored secret echoed as the sentinel may only be reused
+ * when none changed — otherwise TEST, a PATCH or a duplication could send the
+ * stored token to a server the caller just typed. Other fields stay free.
+ */
+function changedDestinationFields(
   schema: PluginConfigSchema,
-  a: Record<string, unknown>,
-  b: Record<string, unknown>,
-): boolean {
+  incoming: Record<string, unknown>,
+  stored: Record<string, unknown>,
+): string[] {
   const norm = (v: unknown): string => (v === undefined || v === null || v === '' ? '' : JSON.stringify(v));
-  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
-  for (const k of keys) {
-    if (schema.properties[k]?.format === 'password') continue;
-    if (norm(a[k]) !== norm(b[k])) return false;
-  }
-  return true;
+  const keys = new Set([...Object.keys(incoming), ...Object.keys(stored), ...Object.keys(schema.properties)]);
+  return [...keys].filter((k) => isDestinationField(schema, k) && norm(incoming[k]) !== norm(stored[k]));
 }
 
 /** True when any password field of `schema` is still the sentinel in `config`. */
@@ -668,6 +679,16 @@ function parseOneConnector(
       ok: false,
       error: `connectors[${i}].config.${sentinelKey} is the masking sentinel but no stored value exists for this connection`,
     };
+  }
+  if (sentinelKey && prev) {
+    const moved = changedDestinationFields(schema, incoming, prev.config);
+    if (moved.length > 0) {
+      return {
+        ok: false,
+        code: 'SECRET_REENTRY_REQUIRED',
+        error: `connectors[${i}]: changing ${moved.join(', ')} requires re-entering the connection's secrets (stored secrets are only kept for the same destination)`,
+      };
+    }
   }
   const merged = mergeConfigForWrite(schema, incoming, prev?.config ?? {});
   const validated = validateConfig(schema, merged);
@@ -918,7 +939,7 @@ export function createRolesRouter(
         // Review F4: a stored secret is replayed ONLY against the stored
         // non-secret fields. Otherwise "TEST" would send the stored token to a
         // server URL the caller just typed — the secret must be re-entered.
-        if (!prev || !sameNonSecretFields(schema!, config, prev.config)) {
+        if (!prev || changedDestinationFields(schema!, config, prev.config).length > 0) {
           res.status(400).json({
             error: `re-enter '${sentinelKey}' to test this configuration (stored secrets are only reused with the stored settings)`,
             code: 'SECRET_REENTRY_REQUIRED',

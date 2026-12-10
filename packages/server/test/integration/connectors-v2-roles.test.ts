@@ -261,10 +261,19 @@ describe('REST: post-review fixes (I2, F4, F7)', () => {
     );
   });
 
-  it('F4: TEST only replays a stored secret with the stored non-secret settings', async () => {
+  it('F4: a stored secret is only reused for the SAME destination (TEST, PATCH, duplicate)', async () => {
+    const hostSchema: PluginConfigSchema = {
+      type: 'object',
+      properties: {
+        serverUrl: { type: 'string', title: 'Server URL' },
+        team: { type: 'string', title: 'Team' },
+        token: { type: 'string', format: 'password', title: 'Token' },
+      },
+      required: ['serverUrl', 'token'],
+    };
     const seen: Array<Record<string, unknown>> = [];
     stack.connectorRegistry.register(
-      'chat',
+      'mm',
       {
         apiVersion: 2,
         capabilities: { maxMessageLength: 2000 },
@@ -277,20 +286,54 @@ describe('REST: post-review fixes (I2, F4, F7)', () => {
           return { ok: true };
         },
       },
-      { label: 'Chat', schema },
+      { label: 'MM', schema: hostSchema },
     );
     const created = await call('POST', '/roles', {
       label: 'v',
-      connectors: [{ type: 'chat', config: { channel: 'C', botToken: 'tok-real' } }],
+      connectors: [{ type: 'mm', config: { serverUrl: 'https://good.test', team: 'a', token: 'tok-real' } }],
     });
+    const roleId = created.body.role.id as string;
     const c = created.body.role.connectors[0] as { id: string };
-    const changed = await call('POST', '/connector-types/chat/validate', {
-      config: { channel: 'EVIL', botToken: PASSWORD_SENTINEL },
-      roleId: created.body.role.id,
+
+    // TEST: a non-destination field may change, the destination may not.
+    const okTest = await call('POST', '/connector-types/mm/validate', {
+      config: { serverUrl: 'https://good.test', team: 'b', token: PASSWORD_SENTINEL },
+      roleId,
       connectorId: c.id,
     });
-    expect(changed.status).toBe(400);
-    expect(changed.body.code).toBe('SECRET_REENTRY_REQUIRED');
-    expect(seen).toHaveLength(0);
+    expect(okTest.status).toBe(200);
+    expect(seen[0]!.token).toBe('tok-real');
+    const evilTest = await call('POST', '/connector-types/mm/validate', {
+      config: { serverUrl: 'https://evil.test', team: 'a', token: PASSWORD_SENTINEL },
+      roleId,
+      connectorId: c.id,
+    });
+    expect(evilTest.status).toBe(400);
+    expect(evilTest.body.code).toBe('SECRET_REENTRY_REQUIRED');
+    expect(seen).toHaveLength(1);
+
+    // PATCH: same rule.
+    const evilPatch = await call('PATCH', `/roles/${roleId}`, {
+      connectors: [{ id: c.id, type: 'mm', config: { serverUrl: 'https://evil.test', team: 'a', token: PASSWORD_SENTINEL } }],
+    });
+    expect(evilPatch.status).toBe(400);
+    expect(evilPatch.body.code).toBe('SECRET_REENTRY_REQUIRED');
+    const okPatch = await call('PATCH', `/roles/${roleId}`, {
+      connectors: [{ id: c.id, type: 'mm', config: { serverUrl: 'https://good.test', team: 'z', token: PASSWORD_SENTINEL } }],
+    });
+    expect(okPatch.status).toBe(200);
+    const retyped = await call('PATCH', `/roles/${roleId}`, {
+      connectors: [{ id: c.id, type: 'mm', config: { serverUrl: 'https://new.test', team: 'z', token: 'tok-new' } }],
+    });
+    expect(retyped.status).toBe(200);
+
+    // Duplicate with a modified destination: refused too.
+    const evilCopy = await call('POST', '/roles', {
+      label: 'copy',
+      copyConnectorsFrom: roleId,
+      connectors: [{ id: c.id, type: 'mm', config: { serverUrl: 'https://evil.test', token: PASSWORD_SENTINEL } }],
+    });
+    expect(evilCopy.status).toBe(400);
+    expect(evilCopy.body.code).toBe('SECRET_REENTRY_REQUIRED');
   });
 });
