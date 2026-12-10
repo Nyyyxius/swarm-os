@@ -163,9 +163,9 @@ de jetons. App token : `connections:write`. Pas de `files:write` (aucun envoi de
    officiel lit le champ `channel` des anciennes connexions.
 8. **Texte de règlement après rechargement du plugin** : l'en-tête de la carte est gardé en mémoire ;
    après un rechargement, une carte encore ouverte est réglée avec un en-tête générique.
-9. **Même app, plusieurs workspaces** : acceptée, un bot token par workspace, routage par
-   workspace (`team_id`) et canal. Un bot token d'une **autre** app que l'app token est refusé
-   (§6, I4).
+9. **Même app, plusieurs workspaces** : acceptée, un bot token par workspace, routage par **id de
+   canal** (§7, N1 : un canal Slack Connect partagé garde un seul id). Un bot token d'une **autre**
+   app que l'app token est refusé (§6, I4). Enterprise Grid : non testé.
 
 ## 4. Tests
 
@@ -300,3 +300,34 @@ token and the app token do not belong to the same Slack app »).
   4 échecs de référence (`plugins-installer`, `spawn npm ENOENT`).
 - Web `ConnectorListEditor`, `RoleDialog` : 36 verts.
 - Lots `--maxWorkers=2`, aucun processus laissé actif.
+
+## 7. Correctifs de la 2ᵉ revue (2026-12-10)
+
+Rapports : re-relecture (N1–N4), 2ᵉ vérification (Docker 28/28, conflit 422 dans les deux ordres,
+undici 7.30.5). Le repro R9 est devenu un test du dépôt.
+
+| Point | Correctif | Commit | Tests |
+|---|---|---|---|
+| **N1** (moyen) | routage par **id de canal** uniquement : toutes les connexions liées au canal reçoivent le message, une fois (clé `msg:canal:ts`). L'installation qui a reçu l'événement (`authorizations`, `context_team_id`, `team_id`, `enterprise_id`, et `team.id` / `user.team_id` pour l'interactif) sert seulement à ORDONNER les connexions : son bot résout les noms et pose ⏳. Plus aucune dépendance au `team_id` d'`auth.test`. Enterprise Grid documenté comme non testé | `359fd58` | `review.test.js` (canal Slack Connect lié depuis deux workspaces ; Grid avec l'hypothèse « bot E…, enveloppe T… » ; deux workspaces sur deux canaux) |
+| **N3** | plugin : un texte découpé en plusieurs messages Slack qui échoue au milieu → refus `SLACK_PARTIAL_SEND` avec le nombre de parties postées, leurs `ts` et le début du texte non posté (≤ 500 caractères) ; hôte : `connector.send` fait de même pour ses propres morceaux (`n/m chunk(s) already posted (message ids …)`, début du reste) ; la description de l'outil dit de ne renvoyer que la suite | `359fd58` (plugin), `94cc033` (socle) | `review.test.js`, `connector-tools.test.ts` |
+| **App token nommé** | statut et « Tester » donnent les DEUX raisons quand les deux jetons échouent (« bot token … · app token … »), avec un indice quand le `xapp-` n'a pas la forme `xapp-<n>-A…-<n>-<secret>` ; un jeton aux caractères ou à la longueur inattendus est refusé localement, en nommant le jeton, sans l'écho de sa valeur | `359fd58` | `review.test.js`, `status.test.js` |
+| **N2, N4** | documentés dans le README (limites connues), sans code | `359fd58` | — |
+| **Doc socle** | `plugins.md` §6.3 : un bouton ou une réaction qui porte `approvalId` ET `messageId` doit nommer une carte de la connexion ; envoi découpé partiel | `94cc033` | — |
+| **Alias `channel`** | README : valable pour les connexions existantes ; une connexion nouvelle ou éditée doit renseigner `channelId` (le schéma l'exige) | `359fd58` | — |
+
+Non traité (non demandé) : relance d'un 429 à `Retry-After` court sur le client d'envoi (N3,
+suggestion). Le choix « aucune relance automatique d'un envoi » est gardé et documenté.
+
+### 7.1 Tests après la 2ᵉ revue
+
+- `pnpm typecheck` : OK. `pnpm lint` : 0 erreur, 8 avertissements de référence. JSDoc du plugin
+  (`tsc --checkJs`) : 0 erreur.
+- `plugins` : 7 fichiers, 103 tests verts.
+- Serveur `modules/{plugins,discord,roles,approvals,notify,mcp,spawner}` : 42 fichiers, 491 verts,
+  1 échec de référence (`codegraph-tools`).
+- **Intégration serveur complète** (`packages/server/test/integration`, `--maxWorkers=1`, lancée depuis
+  Git Bash) : 25 fichiers, 284 tests, 278 verts, 6 échecs **identiques à la référence** : `crons` 1,
+  `providers` 1, `plugins-installer` 4. Lancé depuis PowerShell, `crons` échoue 9 fois (code de sortie
+  127 des scripts de test, faute de `bash`/`env` sur le PATH de ce shell) : c'est l'environnement, pas
+  le code. Depuis Git Bash, on retrouve l'unique échec de référence.
+- Aucun processus laissé actif.
