@@ -828,6 +828,7 @@ export class RoleStore {
     // `discordNotify` fold) apply exactly once, on the first boot of v2. Later
     // boots only REPAIR an id-less entry fail-closed (id + `access: {}`).
     const firstRun = this.legacyOpen();
+    let failures = 0;
     for (const row of rows) {
       try {
         let parsed: unknown = null;
@@ -868,6 +869,7 @@ export class RoleStore {
           firstRun,
         });
       } catch (err) {
+        failures++;
         log.warn({
           event: 'roles.connectors_migrate_failed',
           roleId: row.id,
@@ -876,7 +878,18 @@ export class RoleStore {
       }
     }
     if (firstRun && typeof this.db.setMigrationBit === 'function') {
-      this.db.setMigrationBit(CONNECTORS_V2_MIGRATION_BIT);
+      if (failures === 0) {
+        this.db.setMigrationBit(CONNECTORS_V2_MIGRATION_BIT);
+      } else {
+        // Second review: the one-shot bit is set ONLY when every row migrated.
+        // The migration is idempotent, so it simply runs again next boot (the
+        // failed rows keep being read with the legacy, open rules until then).
+        log.error({
+          event: 'roles.connectors_migration_incomplete',
+          failed: failures,
+          note: 'connectors v2 migration bit NOT set — the migration retries at the next boot',
+        });
+      }
     }
     return migrated;
   }

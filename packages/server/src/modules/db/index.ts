@@ -1247,23 +1247,6 @@ export class SwarmDb {
 
   // --- Public API --------------------------------------------------------
 
-  /**
-   * ONE-SHOT: rewrite stored concrete claude ids to their family alias
-   * (`claude-opus-4-8` → `opus`, `claude-sonnet-5` → `sonnet`,
-   * `claude-opus-4-8[1m]` → `opus[1m]`) on teams and roles, so every NEW lead
-   * and worker they spawn runs the newest release of that family
-   * (docs/model-aliases.md, Lot 5). `sessions` are left alone: a resumed agent
-   * keeps the model it ran on.
-   *
-   * Guarded by `PRAGMA user_version` (bit 0) rather than being idempotent on
-   * its own: after it has run once, a concrete id an operator deliberately
-   * pins in the UI must never be rewritten again on the next boot.
-   *
-   * Only rows whose EFFECTIVE provider is claude: a team's `default_provider`
-   * is NOT NULL; a role's NULL means "the instance default", hence the
-   * parameter. Returns the number of rows rewritten, or `null` if it had
-   * already run.
-   */
   /** Is one-shot migration bit `bit` set in `PRAGMA user_version`? Never throws. */
   hasMigrationBit(bit: number): boolean {
     try {
@@ -1283,6 +1266,23 @@ export class SwarmDb {
     }
   }
 
+  /**
+   * ONE-SHOT: rewrite stored concrete claude ids to their family alias
+   * (`claude-opus-4-8` → `opus`, `claude-sonnet-5` → `sonnet`,
+   * `claude-opus-4-8[1m]` → `opus[1m]`) on teams and roles, so every NEW lead
+   * and worker they spawn runs the newest release of that family
+   * (docs/model-aliases.md, Lot 5). `sessions` are left alone: a resumed agent
+   * keeps the model it ran on.
+   *
+   * Guarded by `PRAGMA user_version` (bit 0) rather than being idempotent on
+   * its own: after it has run once, a concrete id an operator deliberately
+   * pins in the UI must never be rewritten again on the next boot.
+   *
+   * Only rows whose EFFECTIVE provider is claude: a team's `default_provider`
+   * is NOT NULL; a role's NULL means "the instance default", hence the
+   * parameter. Returns the number of rows rewritten, or `null` if it had
+   * already run.
+   */
   migrateModelAliases(
     instanceDefaultProvider: string,
     familyOf: (model: string) => string | null,

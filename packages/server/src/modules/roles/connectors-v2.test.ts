@@ -21,6 +21,7 @@ import * as path from 'node:path';
 import { SwarmDb, type RoleRow } from '../db/index.js';
 import {
   RoleStore,
+  CONNECTORS_V2_MIGRATION_BIT,
   normalizeConnectors,
   isAuthorAllowed,
   connectorWantsNotification,
@@ -187,5 +188,26 @@ describe('one-shot migration (review F3, M2)', () => {
     expect(roles.migrateConnectorsV2()).toBe(0);
     expect(roles.get('later')!.approval).toEqual({ discordNotify: false });
     expect(roles.get('later')!.connectors[0]!.approvals).toBeUndefined();
+  });
+});
+
+describe('migration bit (second review)', () => {
+  it('is set only when EVERY row migrated; a failed row makes the migration retry next boot', () => {
+    writeLegacyRow('good', LEGACY);
+    // A row whose JSON cannot be parsed makes the migration of that row throw.
+    const created = roles.create({ label: 'broken' });
+    db.updateRole({ ...(db.getRole(created.id) as RoleRow), connectors_json: '{not json' });
+
+    roles.migrateConnectorsV2();
+    expect(db.hasMigrationBit(CONNECTORS_V2_MIGRATION_BIT)).toBe(false);
+    const ids = roles.get('good')!.connectors.map((c) => c.id);
+
+    // Fixed before the next boot → the retry completes and sets the bit;
+    // already-migrated rows are untouched (idempotent).
+    db.updateRole({ ...(db.getRole(created.id) as RoleRow), connectors_json: null });
+    roles.migrateConnectorsV2();
+    expect(db.hasMigrationBit(CONNECTORS_V2_MIGRATION_BIT)).toBe(true);
+    expect(roles.get('good')!.connectors.map((c) => c.id)).toEqual(ids);
+    expect(roles.get('good')!.connectors[0]!.access).toEqual({ allowAll: true });
   });
 });
