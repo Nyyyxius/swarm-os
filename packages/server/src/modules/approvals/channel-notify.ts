@@ -34,9 +34,11 @@ import type { ApprovalRequest, ApprovalStore } from './store.js';
 import type { NotificationInput } from '../notify/index.js';
 import {
   isConnectorEnabled,
+  isConnectorInbound,
   connectorWantsApprovals,
   type Connector,
 } from '../roles/index.js';
+import { settleApprovalCards } from './settle.js';
 import type {
   ApprovalPrompt,
   ChannelConnectorProviderV2,
@@ -73,6 +75,16 @@ export function buildApprovalText(
   summary: string,
   render: ApprovalPrompt['render'],
 ): string {
+  if (render === 'none') {
+    return [
+      `🔐 **Approbation requise** — ${orchName} :: ${sessionName}`,
+      summary,
+      '',
+      'ℹ️ Ce canal ne prend pas de décision : décide depuis le web (toast/page) ou ouvre la console.',
+    ]
+      .join('\n')
+      .slice(0, MAX_CARD_LEN);
+  }
   const how =
     render === 'buttons'
       ? 'Décide avec les boutons ci-dessous'
@@ -175,9 +187,10 @@ export async function notifyApprovalRequested(args: {
           connectorId: c.id,
           messageId: posted,
         });
-        // Back-compat: the pre-v2 single column keeps the first Discord card.
-        if (c.type === 'discord' && !store.getRequest(approval.id)?.discordMessageId) {
-          store.setDiscordMessageId(approval.id, posted);
+        // Review M5: decided (web, console, another card) while this card was
+        // being posted → settle it right away, the settlement pass already ran.
+        if (store.getRequest(approval.id)?.status !== 'pending') {
+          void settleApprovalCards(spawner, store, approval.id).catch(() => undefined);
         }
         return { connectorId: c.id, outcome: 'card', messageId: posted };
       }
@@ -236,7 +249,10 @@ async function postCard(
   summary: string,
   approval: ApprovalRequest,
 ): Promise<string | null> {
-  const render = approvalRenderFor(caps);
+  // Security M1: a connection that takes NO inbound message takes no decision
+  // either — its card is informational (no controls, « décide depuis l'UI »),
+  // and the resolver refuses any decision coming from it.
+  const render = isConnectorInbound(c) ? approvalRenderFor(caps) : 'none';
   const prompt: ApprovalPrompt = {
     approvalId: approval.id,
     orchestratorName: orch.name,
@@ -244,7 +260,7 @@ async function postCard(
     summary,
     text: buildApprovalText(orch.name, session.name, summary, render),
     render,
-    actions: APPROVAL_ACTIONS,
+    actions: render === 'none' ? [] : APPROVAL_ACTIONS,
   };
   const res =
     typeof provider.postApproval === 'function'

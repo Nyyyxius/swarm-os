@@ -17,7 +17,7 @@ import { SwarmEventBus } from '../../events.js';
 import { ApprovalStore, type ApprovalRequest } from './store.js';
 import { notifyApprovalRequested, approvalRenderFor } from './channel-notify.js';
 import { buildChannelApprovalResolver } from './channel-resolver.js';
-import { startApprovalSettlement, settleApprovalCards } from './settle.js';
+import { startApprovalSettlement, settleApprovalCards, settlementText, neutralizeMentions } from './settle.js';
 import { ConnectorRegistry } from '../plugins/connector-registry.js';
 import type {
   ApprovalPrompt,
@@ -232,5 +232,77 @@ describe('approvals on several connections', () => {
     expect(approvalRenderFor({ maxMessageLength: 1, buttons: true, reactionDecisions: true })).toBe('buttons');
     expect(approvalRenderFor({ maxMessageLength: 1, reactionDecisions: true })).toBe('reactions');
     expect(approvalRenderFor({ maxMessageLength: 1, reactions: true })).toBe('reply');
+  });
+});
+
+describe('post-review fixes (security M1, F1, F5; correctness M3, M5)', () => {
+  it('inbound:false → informational card (no controls) and NO decision accepted', async () => {
+    const quiet: Connector = { ...SLACK, inbound: false, access: { allowAll: true } };
+    const t = await setup([quiet]);
+    await notifyApprovalRequested({ ...t, store });
+    expect(t.slack.posted[0]!.p.render).toBe('none');
+    expect(t.slack.posted[0]!.p.actions).toEqual([]);
+    expect(t.slack.posted[0]!.p.text).toMatch(/décide depuis le web/);
+    const r = buildChannelApprovalResolver({ spawner: t.spawner, store, orchestratorId: ORCH, getConnector: () => quiet })({
+      via: 'button',
+      approvalId: t.approval.id,
+      actionId: 'approve',
+      authorId: 'anyone',
+    });
+    expect(r).toEqual({ consumed: true, refused: true });
+    expect(store.getRequest(t.approval.id)!.status).toBe('pending');
+  });
+
+  it('F1: a v2 card cannot be decided through ANOTHER Discord connection via the legacy column', async () => {
+    const A: Connector = { id: 'cn_aaaaaaaaaa', type: 'discord', config: {}, access: { allowedUserIds: '42' } };
+    const B: Connector = { id: 'cn_bbbbbbbbbb', type: 'discord', config: {}, access: { allowAll: true }, approvals: false };
+    const t = await setup([A, B]);
+    await notifyApprovalRequested({ ...t, store });
+    const rb = buildChannelApprovalResolver({ spawner: t.spawner, store, orchestratorId: ORCH, getConnector: () => B })({
+      via: 'reply',
+      messageId: 'discord-card',
+      text: 'oui',
+      authorId: 'mallory',
+    });
+    expect(rb).toEqual({ consumed: false });
+    expect(store.getRequest(t.approval.id)!.status).toBe('pending');
+  });
+
+  it('M3: a PRE-migration card of a v1 plugin (discord-agent) still resolves through the legacy column', async () => {
+    const t = await setup([]);
+    const registry = t.spawner.connectorRegistry!;
+    registry.register(
+      'discord-agent',
+      { subscribeOrch: async () => {}, unsubscribeOrch: async () => {}, stopAll: async () => {} },
+      { label: 'DA', schema: null },
+    );
+    store.setDiscordMessageId(t.approval.id, 'old-card'); // written by the pre-v2 code
+    const da: Connector = { id: 'cn_dagent0001', type: 'discord-agent', config: {}, access: { allowAll: true } };
+    const r = buildChannelApprovalResolver({ spawner: t.spawner, store, orchestratorId: ORCH, getConnector: () => da })({
+      via: 'reply',
+      messageId: 'old-card',
+      text: 'oui',
+      authorName: 'op',
+    });
+    expect(r.consumed).toBe(true);
+    expect(store.getRequest(t.approval.id)!.status).not.toBe('pending');
+  });
+
+  it('M5: a card posted AFTER the decision is settled right away', async () => {
+    const t = await setup([SLACK]);
+    // The operator decides from the web while the card is being posted.
+    t.slack.postApproval = async (_o, cid, p) => {
+      store.resolveRequest(t.approval.id, { decision: 'approved', by: 'web' });
+      t.slack.posted.push({ cid, p });
+      return { messageId: 'late-card' };
+    };
+    await notifyApprovalRequested({ ...t, store });
+    await flush();
+    expect(t.slack.settled.map((s) => s.messageId)).toEqual(['late-card']);
+  });
+
+  it('F5: the settlement text defuses mass mentions relayed from another platform', () => {
+    expect(settlementText('approved', 'telegram:@everyone')).not.toMatch(/@everyone/);
+    expect(neutralizeMentions('<!channel> @here')).not.toMatch(/<!channel>|@here/);
   });
 });

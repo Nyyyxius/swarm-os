@@ -331,7 +331,11 @@ export interface ApprovalPrompt {
   sessionName: string;
   summary: string;
   text: string;
-  render: 'buttons' | 'reactions' | 'reply';
+  /**
+   * `none` = INFORMATIONAL card (the connection does not accept decisions —
+   * e.g. `inbound: false`): render no button/reaction, decide from the UI.
+   */
+  render: 'buttons' | 'reactions' | 'reply' | 'none';
   actions: Array<{ id: ApprovalActionId; label: string; emoji: string }>;
 }
 

@@ -59,6 +59,12 @@ export const HOURGLASS_REACTION = '⏳'; // ⏳
  */
 type SendPayload = {
   content: string;
+  /**
+   * Review F5: only explicit USER mentions may ping — never @everyone, @here
+   * or a role, whatever an agent (or a name relayed from another platform)
+   * writes in the text.
+   */
+  allowedMentions?: { parse: Array<'users' | 'roles' | 'everyone'>; repliedUser?: boolean };
   reply?: {
     messageReference: string;
     failIfNotExists?: boolean;
@@ -307,7 +313,7 @@ export class DiscordBotService {
     }
     const target = opts?.threadId ?? channelId;
     const channel = await this.fetchSendableChannel(target);
-    const payload: SendPayload = { content };
+    const payload: SendPayload = { content, allowedMentions: { parse: ['users'] } };
     if (opts?.replyToMessageId) {
       payload.reply = {
         messageReference: opts.replyToMessageId,

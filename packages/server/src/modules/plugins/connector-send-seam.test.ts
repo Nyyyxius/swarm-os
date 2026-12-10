@@ -132,7 +132,7 @@ describe('connectors.register — contract v2 generic forwarding', () => {
     expect(guarded.notify).toBeUndefined();
   });
 
-  it('a throwing plugin method resolves (guard) instead of escaping', async () => {
+  it('a throwing plugin method is contained by the guard and reads as FAILED (review M1)', async () => {
     const registry = new ConnectorRegistry();
     // Guard that swallows like the host's: returns undefined on throw/reject.
     const swallowing: PluginGuard = <A extends unknown[]>(_h: string, fn: (...a: A) => unknown) =>
@@ -155,6 +155,8 @@ describe('connectors.register — contract v2 generic forwarding', () => {
         throw new Error('boom');
       },
     });
-    await expect(registry.get('chat')!.send('o1', 'cn', { text: 'x' })).resolves.toBeUndefined();
+    // Never the plugin's own error (the guard swallowed and charged it): a
+    // host-side ConnectorCallFailedError, so callers count it as not delivered.
+    await expect(registry.get('chat')!.send('o1', 'cn', { text: 'x' })).rejects.toThrow(/plugin connector send failed/);
   });
 });

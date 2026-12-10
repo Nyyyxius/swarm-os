@@ -476,7 +476,7 @@ describe('DiscordBotService.sendMessage', () => {
     });
     const out = await bot.sendMessage('channel-1', 'hi');
     expect(out).toEqual({ messageId: 'snowflake-99', channelId: 'channel-1' });
-    expect(send).toHaveBeenCalledWith({ content: 'hi' });
+    expect(send).toHaveBeenCalledWith({ content: 'hi', allowedMentions: { parse: ['users'] } });
   });
 
   it('routes through `threadId` when provided', async () => {
@@ -490,7 +490,7 @@ describe('DiscordBotService.sendMessage', () => {
     // Fetch must be called with the THREAD id, not the channel id.
     expect(fetchSpy).toHaveBeenCalledWith('thread-42');
     expect(out.channelId).toBe('thread-42');
-    expect(send).toHaveBeenCalledWith({ content: 'reply' });
+    expect(send).toHaveBeenCalledWith({ content: 'reply', allowedMentions: { parse: ['users'] } });
   });
 
   it('attaches a Discord native reply reference when `replyToMessageId` is set', async () => {
@@ -501,6 +501,7 @@ describe('DiscordBotService.sendMessage', () => {
     });
     expect(send).toHaveBeenCalledWith({
       content: 'replying',
+      allowedMentions: { parse: ['users'] },
       reply: {
         messageReference: 'parent-msg-id',
         failIfNotExists: false,
@@ -517,6 +518,7 @@ describe('DiscordBotService.sendMessage', () => {
     });
     expect(send).toHaveBeenCalledWith({
       content: 'both',
+      allowedMentions: { parse: ['users'] },
       reply: { messageReference: 'msg-3', failIfNotExists: false },
     });
   });
@@ -707,5 +709,16 @@ describe('DiscordBotService — v2 subscription (allow-list + pushInbound)', () 
     const msg = makeMessage();
     bot.handleMessageCreate(msg);
     expect(reactMock(msg)).not.toHaveBeenCalled();
+  });
+});
+
+describe('DiscordBotService — allowedMentions (review F5)', () => {
+  it('every send restricts pings to explicit users (no @everyone/@here/roles)', async () => {
+    const bot = makeBot();
+    const send = vi.fn(async () => ({ id: 'm1' }));
+    (bot as unknown as { ready: boolean }).ready = true;
+    (bot as unknown as { fetchSendableChannel: () => Promise<unknown> }).fetchSendableChannel = async () => ({ send });
+    await bot.sendMessage('c1', '@everyone hello');
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ allowedMentions: { parse: ['users'] } }));
   });
 });

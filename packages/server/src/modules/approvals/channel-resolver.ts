@@ -32,7 +32,7 @@ import type { ApprovalRequest, ApprovalStore } from './store.js';
 import { parseApprovalDecision } from './decision.js';
 import { decisionForEmoji } from './reaction.js';
 import { resolveApproval, type ResolveApprovalOutcome } from './resolve.js';
-import { isAuthorAllowed, type Connector } from '../roles/index.js';
+import { isAuthorAllowed, isConnectorInbound, type Connector } from '../roles/index.js';
 import type { ApprovalDecisionInput, ApprovalDecisionResult } from '../plugins/api-types.js';
 
 const log = withModule('approvals.channel');
@@ -84,6 +84,16 @@ export interface ChannelResolverDeps {
 
 export type ChannelApprovalResolver = (input: ApprovalDecisionInput) => ApprovalDecisionResult;
 
+/**
+ * Did this connection's type write the pre-v2 `discord_message_id` column?
+ * The built-in Discord, and any v1 plugin (its `sendToOrchChannel` cards were
+ * stored there — e.g. `discord-agent`).
+ */
+function usesLegacyColumn(deps: ChannelResolverDeps, connector: Connector): boolean {
+  if (connector.type === 'discord') return true;
+  return deps.spawner.connectorRegistry?.info(connector.type)?.apiVersion === 1;
+}
+
 export function buildChannelApprovalResolver(deps: ChannelResolverDeps): ChannelApprovalResolver {
   return (input) => {
     try {
@@ -101,14 +111,31 @@ export function buildChannelApprovalResolver(deps: ChannelResolverDeps): Channel
         appr = postedHere ? candidate : null;
       }
       if (!appr && input.messageId) {
-        appr =
-          deps.store.findByConnectorMessage(deps.orchestratorId, connector.id, input.messageId) ??
-          // Pre-v2 Discord cards (posted before `approval_messages` existed).
-          (connector.type === 'discord'
-            ? deps.store.findByDiscordMessageId(deps.orchestratorId, input.messageId)
-            : null);
+        appr = deps.store.findByConnectorMessage(deps.orchestratorId, connector.id, input.messageId);
+        if (!appr && usesLegacyColumn(deps, connector)) {
+          // Cards posted BEFORE the migration (the built-in bot, or a v1 plugin
+          // such as `discord-agent`, wrote `discord_message_id`). Only an
+          // approval with NO `approval_messages` row can match: a v2 card is
+          // always correlated through its own connection (review F1, M3).
+          const legacy = deps.store.findByDiscordMessageId(deps.orchestratorId, input.messageId);
+          appr = legacy && deps.store.listApprovalMessages(legacy.id).length === 0 ? legacy : null;
+        }
       }
       if (!appr) return { consumed: false }; // not a decision on one of our cards
+
+      // Security M1: a connection that takes no inbound message takes no
+      // decision either (its cards are informational).
+      if (!isConnectorInbound(connector)) {
+        log.info({
+          event: 'approvals.channel_decision_refused',
+          orchId: deps.orchestratorId,
+          connectorId: connector.id,
+          approvalId: appr.id,
+          via: input.via,
+          note: 'connection has inbound disabled — decide from the UI',
+        });
+        return { consumed: true, refused: true };
+      }
 
       // ---- 2. what was decided? -------------------------------------------
       let d: Decision | null = null;

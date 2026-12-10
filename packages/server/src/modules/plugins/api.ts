@@ -154,6 +154,14 @@ const V2_CONNECTOR_ASYNC_METHODS = [
 ] as const;
 const V2_CONNECTOR_SYNC_METHODS = ['status'] as const;
 
+/** A guarded plugin connector call that threw (or ran on a stale epoch). */
+export class ConnectorCallFailedError extends Error {
+  constructor(method: string) {
+    super(`plugin connector ${method} failed (see the plugin's crash log)`);
+    this.name = 'ConnectorCallFailedError';
+  }
+}
+
 /**
  * Rebuild a plugin's connector provider with every method wrapped in the
  * host's `guard()` (crash → quarantine counter, never an escape). A guarded
@@ -172,17 +180,38 @@ export function guardConnectorProvider(
   for (const m of asyncMethods) {
     const fn = src[m];
     if (typeof fn !== 'function') continue;
-    out[m] = (...args: unknown[]) =>
-      Promise.resolve(
-        guard(`connector.${m}`, () => (fn as (...a: unknown[]) => unknown).apply(provider, args))(),
+    // The host's guard swallows a throw (charging the crash counter) and
+    // resolves `undefined` — indistinguishable from a legit `undefined`
+    // result. Record completion INSIDE the guard and turn "did not complete"
+    // into a host-side rejection, so callers count it as NOT delivered
+    // (review M1: fan-out fallback, connector.react). Not re-charged.
+    out[m] = async (...args: unknown[]) => {
+      let completed = false;
+      const value = await Promise.resolve(
+        guard(`connector.${m}`, async () => {
+          const v = await (fn as (...a: unknown[]) => unknown).apply(provider, args);
+          completed = true;
+          return v;
+        })(),
       );
+      if (!completed) throw new ConnectorCallFailedError(m);
+      return value;
+    };
   }
   if (v2) {
     for (const m of V2_CONNECTOR_SYNC_METHODS) {
       const fn = src[m];
       if (typeof fn !== 'function') continue;
-      out[m] = (...args: unknown[]) =>
-        guard(`connector.${m}`, () => (fn as (...a: unknown[]) => unknown).apply(provider, args))();
+      out[m] = (...args: unknown[]) => {
+        let completed = false;
+        const value = guard(`connector.${m}`, () => {
+          const v = (fn as (...a: unknown[]) => unknown).apply(provider, args);
+          completed = true;
+          return v;
+        })();
+        // `status` that threw reads as an error state, never as "ready".
+        return completed ? value : 'error';
+      };
     }
     out.apiVersion = 2;
     // Capabilities are data: copied (shallow) so a plugin mutating its object

@@ -22,6 +22,15 @@ const log = withModule('approvals.settle');
 
 const SETTLE_TIMEOUT_MS = 8000;
 
+/**
+ * Defuse mass/role mentions in text relayed across platforms (review F5): an
+ * author named `@everyone` on Telegram must not ping a Discord channel, nor
+ * `<!channel>` a Slack one. A zero-width space breaks every syntax.
+ */
+export function neutralizeMentions(text: string): string {
+  return text.replace(/@/g, '@\u200b').replace(/<([!@#])/g, '<\u200b$1');
+}
+
 /** Human text posted on a settled card. */
 export function settlementText(status: string, by: string | null): string {
   const what =
@@ -34,7 +43,7 @@ export function settlementText(status: string, by: string | null): string {
           : status === 'expired'
             ? 'expirée'
             : status;
-  const who = by ? ` (${by.replace(/^(\w[\w-]*):/, '$1 · ')})` : '';
+  const who = by ? ` (${neutralizeMentions(by).replace(/^(\w[\w-]*):/, '$1 · ')})` : '';
   return `✔️ Approbation ${what}${who} — cette carte est réglée.`;
 }
 
