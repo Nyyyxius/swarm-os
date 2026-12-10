@@ -3,6 +3,7 @@ import {
   api,
   apiErrorMessage,
   isDiscordConnectorView,
+  CONNECTOR_PASSWORD_SENTINEL,
   type ConnectorLiveStatus,
   type ConnectorSchema,
   type ConnectorTypeInfo,
@@ -87,7 +88,8 @@ export function draftsToConnectors(
       const url = String(d.config.webhookUrl ?? '').trim();
       const cid = String(d.config.channelId ?? '').trim();
       const tok = String(d.config.botToken ?? '').trim();
-      if (url && !/^https?:\/\//i.test(url)) {
+      // `•••` = the stored (masked) webhook, kept server-side.
+      if (url && url !== CONNECTOR_PASSWORD_SENTINEL && !/^https?:\/\//i.test(url)) {
         return { ok: false, error: `${name}: the webhook URL must start with http:// or https://` };
       }
       if (cid && !SNOWFLAKE_RE.test(cid)) {

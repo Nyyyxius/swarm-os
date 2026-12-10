@@ -512,14 +512,17 @@ export { DiscordConnectorProvider } from '../discord/connector.js';
  * Schema for the built-in `discord` connector (drives the UI form + role config
  * validation + password masking). `botToken` is a password field — masked on
  * read, preserved on write when the operator leaves the sentinel untouched.
- * `webhookUrl` is intentionally NOT a password: the read-only role view shows it
- * so operators can confirm which webhook is wired.
+ * `webhookUrl` is a password too since the connectors v2 review (F7): the URL
+ * alone lets anyone post in the channel.
  */
 export const DISCORD_CONNECTOR_SCHEMA: PluginConfigSchema = {
   type: 'object',
   properties: {
     webhookUrl: {
       type: 'string',
+      // A Discord webhook URL is a credential (anyone holding it can post in
+      // the channel): masked on read, preserved on write (review F7).
+      format: 'password',
       title: 'Webhook URL',
       description: 'Outbound system notifications (session waiting, orch ended, exit anomaly).',
     },

@@ -1966,7 +1966,11 @@ export const api = {
       defaults?: { autoCompactPct: number; workerAutoCompactPct?: number };
     }>('GET', '/roles'),
   getRole: (id: string) => request<{ role: RoleView }>('GET', `/roles/${id}`),
-  createRole: (body: Partial<RoleInput> & { label: string }) =>
+  /**
+   * `copyConnectorsFrom` (duplication): the server restores the source role's
+   * connection secrets and mints new connection ids.
+   */
+  createRole: (body: Partial<RoleInput> & { label: string; copyConnectorsFrom?: string }) =>
     request<{ role: RoleView }>('POST', '/roles', body),
   updateRole: (id: string, body: Partial<RoleInput>) =>
     request<{ role: RoleView }>('PATCH', `/roles/${id}`, body),

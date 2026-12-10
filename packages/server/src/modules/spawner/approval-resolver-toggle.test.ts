@@ -66,12 +66,12 @@ function makeConfig(): Config {
 }
 
 /** A role with one discord connector, so the spawner wires it at create time. */
-function fakeRole(): Role {
+function fakeRole(access: Record<string, unknown> = { allowAll: true }): Role {
   return {
     id: 'role-1',
     label: 'R',
     connectors: [
-      { id: 'cn_disc000001', type: 'discord', config: { botToken: 't', channelId: 'c' }, access: { allowAll: true } },
+      { id: 'cn_disc000001', type: 'discord', config: { botToken: 't', channelId: 'c' }, access },
     ],
     workerCount: 0,
     approval: null,
@@ -211,3 +211,62 @@ describe('Spawner — approval resolver honours the feature toggle at call time'
     expect(approvals.getRequest(b!.id)!.status).toBe('pending');
   });
 });
+
+describe('Spawner — v1 approval façade and the allow-list (review I1)', () => {
+  it('a refused author is NOT consumed on the façade (the plugin keeps the message); an allowed one decides', async () => {
+    const approvals = new ApprovalStore(db);
+    let captured: PluginOrchSubscription | null = null;
+    const provider: ChannelConnectorProvider = {
+      subscribeOrch: async (_cfg, sub) => {
+        captured = sub;
+      },
+      unsubscribeOrch: async () => {},
+      stopAll: async () => {},
+    };
+    const connectorRegistry = new ConnectorRegistry();
+    connectorRegistry.register('discord', provider, { label: 'Discord', schema: null });
+    const roleStore = {
+      get: (id: string) => (id === 'role-1' ? fakeRole({ allowedUserIds: 'op-id' }) : null),
+    } as unknown as RoleStore;
+    spawner = new Spawner(makeConfig(), {
+      persistence: new DbPersistence(db),
+      roleStore,
+      connectorRegistry,
+      approvals,
+    });
+    const { orchestrator } = spawner.create(
+      {
+        name: 'TEAM',
+        role: 'co',
+        roleId: 'role-1',
+        defaultModel: 'm',
+        defaultEffort: 'low',
+        defaultPermissionMode: 'default',
+        defaultProvider: 'claude',
+        leadPreamble: null,
+        workerPreamble: null,
+        lead: { cwd: tmpRoot, prompt: 'hi', preamble: null },
+      },
+      { skipSpawn: true },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const sub = captured! as PluginOrchSubscription;
+    const a = approvals.createRequest({
+      orchestratorId: orchestrator.id,
+      sessionId: 'sess-gone',
+      category: 'permission',
+      requestedSummary: 's',
+      rawMessage: 'r',
+      permissionMode: 'default',
+      provider: 'claude',
+    });
+    approvals.setDiscordMessageId(a!.id, 'msg-a');
+    const refused = sub.tryConsumeApprovalReply!({ referenceMessageId: 'msg-a', content: 'oui', author: 'eve', authorId: 'intruder' });
+    expect(refused).toEqual({ consumed: false });
+    expect(approvals.getRequest(a!.id)!.status).toBe('pending');
+    const ok = sub.tryConsumeApprovalReply!({ referenceMessageId: 'msg-a', content: 'oui', author: 'op', authorId: 'op-id' });
+    expect(ok.consumed).toBe(true);
+    expect(approvals.getRequest(a!.id)!.status).not.toBe('pending');
+  });
+});
+

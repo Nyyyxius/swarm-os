@@ -90,6 +90,8 @@ interface RoleBody {
   schedule?: unknown;
   scheduleMessage?: unknown;
   approval?: unknown;
+  /** Duplication: copy the connections (secrets included) of this role, with new ids. */
+  copyConnectorsFrom?: unknown;
   skills?: unknown;
   autoRemoveDeadWorkers?: unknown;
   autoRemoveDeadWorkersDelayMs?: unknown;
@@ -397,6 +399,12 @@ interface ParseConnectorsOpts {
    * connection used to inherit the first one's token).
    */
   previous?: Connector[];
+  /**
+   * Duplication (review I2): `previous` is the SOURCE role's connections. An
+   * entry naming a source id reuses that connection's stored secrets, but the
+   * copy always gets a FRESH id.
+   */
+  copy?: boolean;
 }
 
 type ParseOne = { ok: true; value: Connector } | { ok: false; error: string; status?: number; code?: string };
@@ -504,7 +512,18 @@ function parseDiscordConfig(
       ? (c.config as Record<string, unknown>)
       : c;
   let webhookUrl: string | undefined;
-  if (src.webhookUrl != null && src.webhookUrl !== '') {
+  if (src.webhookUrl === PASSWORD_SENTINEL) {
+    // The webhook URL is a credential (anyone holding it can post): masked on
+    // read like the token, restored from THIS connection on write (F7).
+    const prevUrl = prev?.config.webhookUrl;
+    if (typeof prevUrl !== 'string' || prevUrl.length === 0) {
+      return {
+        ok: false,
+        error: `connectors[${i}].webhookUrl is the masking sentinel but no stored webhook exists for this connection`,
+      };
+    }
+    webhookUrl = prevUrl;
+  } else if (src.webhookUrl != null && src.webhookUrl !== '') {
     if (!isNonEmptyString(src.webhookUrl)) {
       return { ok: false, error: `connectors[${i}].webhookUrl must be a non-empty string` };
     }
@@ -570,6 +589,21 @@ function parseDiscordConfig(
       ...(botToken ? { botToken } : {}),
     },
   };
+}
+
+/** Do `a` and `b` agree on every NON-password field of `schema` (empty ≡ absent)? */
+function sameNonSecretFields(
+  schema: PluginConfigSchema,
+  a: Record<string, unknown>,
+  b: Record<string, unknown>,
+): boolean {
+  const norm = (v: unknown): string => (v === undefined || v === null || v === '' ? '' : JSON.stringify(v));
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const k of keys) {
+    if (schema.properties[k]?.format === 'password') continue;
+    if (norm(a[k]) !== norm(b[k])) return false;
+  }
+  return true;
 }
 
 /** True when any password field of `schema` is still the sentinel in `config`. */
@@ -690,18 +724,19 @@ function parseConnectors(x: unknown, opts: ParseConnectorsOpts = {}): ParseConne
           error: `connectors[${i}].type cannot change for an existing connection (was '${prev.type}')`,
         };
       }
-      if (seen.has(obj.id)) {
+      if (seen.has(obj.id) || (opts.copy && seen.has(`src:${obj.id}`))) {
         return {
           ok: false,
           code: 'DUPLICATE_CONNECTOR_ID',
           error: `connectors[${i}].id '${obj.id}' appears more than once`,
         };
       }
-      id = obj.id;
+      id = opts.copy ? mintConnectorId() : obj.id;
     } else {
       id = mintConnectorId();
     }
     seen.add(id);
+    if (opts.copy && prev) seen.add(`src:${prev.id}`);
     const r = parseOneConnector(obj, i, opts, prev, id);
     if (!r.ok) return r;
     out.push(r.value);
@@ -870,10 +905,27 @@ export function createRolesRouter(
         return;
       }
       let config = { ...(body.config as Record<string, unknown>) };
-      if (typeof body.roleId === 'string' && typeof body.connectorId === 'string') {
-        const prev = store.get(body.roleId)?.connectors.find((c) => c.id === body.connectorId && c.type === type);
-        const schema = type === 'discord' ? (connectorRegistry.schemaFor(type) ?? DISCORD_CONNECTOR_SCHEMA) : connectorRegistry.schemaFor(type);
-        if (prev) config = mergeConfigForWrite(schema, config, prev.config);
+      const schema =
+        type === 'discord'
+          ? (connectorRegistry.schemaFor(type) ?? DISCORD_CONNECTOR_SCHEMA)
+          : connectorRegistry.schemaFor(type);
+      const sentinelKey = schema ? hasSentinel(schema, config) : null;
+      if (sentinelKey) {
+        const prev =
+          typeof body.roleId === 'string' && typeof body.connectorId === 'string'
+            ? store.get(body.roleId)?.connectors.find((c) => c.id === body.connectorId && c.type === type)
+            : undefined;
+        // Review F4: a stored secret is replayed ONLY against the stored
+        // non-secret fields. Otherwise "TEST" would send the stored token to a
+        // server URL the caller just typed — the secret must be re-entered.
+        if (!prev || !sameNonSecretFields(schema!, config, prev.config)) {
+          res.status(400).json({
+            error: `re-enter '${sentinelKey}' to test this configuration (stored secrets are only reused with the stored settings)`,
+            code: 'SECRET_REENTRY_REQUIRED',
+          });
+          return;
+        }
+        config = mergeConfigForWrite(schema, config, prev.config);
       }
       try {
         const result = await provider.validate(config);
@@ -946,7 +998,27 @@ export function createRolesRouter(
 
     const wc = parseWorkerCount(body.workerCount, config.maxWorkersPerOrch);
     if (!wc.ok) return res.status(400).json({ error: wc.error });
-    const cn = parseConnectors(body.connectors, { registry: connectorRegistry });
+    // Duplication (review I2): the body's connections may name the SOURCE
+    // role's connection ids (and echo masked secrets) — they are restored from
+    // the source and re-minted, so the copy works without the operator
+    // retyping any token.
+    let copySource: Connector[] | undefined;
+    if (body.copyConnectorsFrom !== undefined && body.copyConnectorsFrom !== null) {
+      if (typeof body.copyConnectorsFrom !== 'string') {
+        return res.status(400).json({ error: 'copyConnectorsFrom must be a role id' });
+      }
+      const src = store.get(body.copyConnectorsFrom);
+      if (!src) {
+        return res
+          .status(400)
+          .json({ error: `copyConnectorsFrom: role ${body.copyConnectorsFrom} not found`, code: 'UNKNOWN_ROLE' });
+      }
+      copySource = src.connectors;
+    }
+    const cn = parseConnectors(body.connectors, {
+      registry: connectorRegistry,
+      ...(copySource ? { previous: copySource, copy: true } : {}),
+    });
     if (!cn.ok) {
       return res
         .status(cn.status ?? 400)

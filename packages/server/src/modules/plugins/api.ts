@@ -221,6 +221,24 @@ export function buildPluginApi(
 ): SwarmPluginApi {
   const { store, eventBus, log, zod, granted, guard } = deps;
 
+  /**
+   * Review I1 — a connection a PLUGIN writes without an id (e.g.
+   * `discord-agent`'s provisioning: `{ type, config: {} }`) and without an
+   * explicit `access` is opened (`allowAll`) unless its type is a registered
+   * v2 provider. Plugins are trusted code, and a v1 provider never reports
+   * author ids: a closed list would silently mute it. A v2 type stays
+   * fail-closed — its plugin can pass `access` explicitly.
+   */
+  const trustPluginConnectors = <T extends { type: string; id?: string; access?: unknown }>(
+    connectors: T[],
+  ): T[] =>
+    connectors.map((c) => {
+      if (c.id || c.access !== undefined) return c;
+      if (deps.connectorRegistry?.info(c.type)?.apiVersion === 2) return c;
+      log.info({ event: 'plugins.connector_trusted_allow_all', type: c.type });
+      return { ...c, access: { allowAll: true } };
+    });
+
   const messagingDefaults: MessagingDefaults = {
     maxMessageSizeBytes: deps.config?.maxMessageSizeBytes ?? 16 * 1024,
     idleThresholdMs: deps.config?.idleThresholdMs ?? 2000,
@@ -591,12 +609,18 @@ export function buildPluginApi(
       create(init) {
         requireCap('roles');
         ensureLive();
-        return need(deps.roleStore, 'roles').create(init);
+        return need(deps.roleStore, 'roles').create({
+          ...init,
+          ...(init.connectors ? { connectors: trustPluginConnectors(init.connectors) } : {}),
+        });
       },
       update(id, patch) {
         requireCap('roles');
         ensureLive();
-        const role = need(deps.roleStore, 'roles').update(id, patch);
+        const role = need(deps.roleStore, 'roles').update(id, {
+          ...patch,
+          ...(patch.connectors ? { connectors: trustPluginConnectors(patch.connectors) } : {}),
+        });
         if (!role) throw new Error(`role ${id} not found`);
         return role;
       },

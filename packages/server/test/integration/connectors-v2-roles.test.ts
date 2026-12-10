@@ -219,3 +219,78 @@ describe('REST: « Tester » and live status (connectors v2 step 8)', () => {
     expect(st.body.status[c.id]).toEqual({ teams: 0, statuses: {} });
   });
 });
+
+describe('REST: post-review fixes (I2, F4, F7)', () => {
+  it('DUPLICATE: copyConnectorsFrom copies the connections, secrets included, under NEW ids', async () => {
+    const src = await call('POST', '/roles', {
+      label: 'src',
+      connectors: [
+        { type: 'discord', label: 'd', config: { webhookUrl: 'https://x.test/hook', channelId: '123456789012345678', botToken: 'tok-src' }, access: { allowedUserIds: '1' } },
+      ],
+    });
+    const masked = src.body.role.connectors as Array<{ id: string; config: Record<string, unknown> }>;
+    expect(masked[0]!.config.webhookUrl).toBe(PASSWORD_SENTINEL); // F7
+    const dup = await call('POST', '/roles', {
+      label: 'src (copy)',
+      connectors: masked,
+      copyConnectorsFrom: src.body.role.id,
+    });
+    expect(dup.status).toBe(201);
+    const copy = new RoleStore(stack.db).get(dup.body.role.id)!.connectors[0]!;
+    expect(copy.id).not.toBe(masked[0]!.id);
+    expect(copy.config).toEqual({ webhookUrl: 'https://x.test/hook', channelId: '123456789012345678', botToken: 'tok-src' });
+    expect(copy.access).toEqual({ allowedUserIds: '1' });
+    // Without copyConnectorsFrom the masked/id'd body is still refused.
+    const bad = await call('POST', '/roles', { label: 'x', connectors: masked });
+    expect(bad.status).toBe(400);
+  });
+
+  it('F7: the Discord webhook URL is masked on read and preserved by id on write', async () => {
+    const created = await call('POST', '/roles', {
+      label: 'w',
+      connectors: [{ type: 'discord', config: { webhookUrl: 'https://x.test/secret-hook' } }],
+    });
+    const c = created.body.role.connectors[0] as { id: string };
+    expect(created.body.role.connectors[0].config.webhookUrl).toBe(PASSWORD_SENTINEL);
+    const patched = await call('PATCH', `/roles/${created.body.role.id}`, {
+      connectors: [{ id: c.id, type: 'discord', config: { webhookUrl: PASSWORD_SENTINEL }, label: 'renamed' }],
+    });
+    expect(patched.status).toBe(200);
+    expect(new RoleStore(stack.db).get(created.body.role.id)!.connectors[0]!.config.webhookUrl).toBe(
+      'https://x.test/secret-hook',
+    );
+  });
+
+  it('F4: TEST only replays a stored secret with the stored non-secret settings', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    stack.connectorRegistry.register(
+      'chat',
+      {
+        apiVersion: 2,
+        capabilities: { maxMessageLength: 2000 },
+        subscribe: async () => {},
+        unsubscribe: async () => {},
+        stopAll: async () => {},
+        send: async () => null,
+        validate: async (config: Record<string, unknown>) => {
+          seen.push(config);
+          return { ok: true };
+        },
+      },
+      { label: 'Chat', schema },
+    );
+    const created = await call('POST', '/roles', {
+      label: 'v',
+      connectors: [{ type: 'chat', config: { channel: 'C', botToken: 'tok-real' } }],
+    });
+    const c = created.body.role.connectors[0] as { id: string };
+    const changed = await call('POST', '/connector-types/chat/validate', {
+      config: { channel: 'EVIL', botToken: PASSWORD_SENTINEL },
+      roleId: created.body.role.id,
+      connectorId: c.id,
+    });
+    expect(changed.status).toBe(400);
+    expect(changed.body.code).toBe('SECRET_REENTRY_REQUIRED');
+    expect(seen).toHaveLength(0);
+  });
+});

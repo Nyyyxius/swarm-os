@@ -582,6 +582,10 @@ export class Spawner {
           ...(input.authorId ? { authorId: input.authorId } : {}),
           authorName: input.author,
         });
+        // A refused author is NOT consumed on the v1 façade: the plugin handles
+        // the message itself (and the inbox gate refuses it again) instead of
+        // believing a decision was taken (review I1).
+        if (r.refused) return { consumed: false };
         return { consumed: r.consumed, ...(r.confirmation ? { confirmation: r.confirmation } : {}) };
       },
       // P5 façade: ✅/♾️/❌ reactions on an approval card.
@@ -594,6 +598,10 @@ export class Spawner {
           ...(input.reactorId ? { authorId: input.reactorId } : {}),
           authorName: input.reactor,
         });
+        // A refused author is NOT consumed on the v1 façade: the plugin handles
+        // the message itself (and the inbox gate refuses it again) instead of
+        // believing a decision was taken (review I1).
+        if (r.refused) return { consumed: false };
         return { consumed: r.consumed, ...(r.confirmation ? { confirmation: r.confirmation } : {}) };
       },
     };

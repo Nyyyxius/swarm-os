@@ -1264,6 +1264,25 @@ export class SwarmDb {
    * parameter. Returns the number of rows rewritten, or `null` if it had
    * already run.
    */
+  /** Is one-shot migration bit `bit` set in `PRAGMA user_version`? Never throws. */
+  hasMigrationBit(bit: number): boolean {
+    try {
+      return ((this.db.pragma('user_version', { simple: true }) as number) & bit) !== 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Set one-shot migration bit `bit` in `PRAGMA user_version`. Never throws. */
+  setMigrationBit(bit: number): void {
+    try {
+      const v = this.db.pragma('user_version', { simple: true }) as number;
+      this.db.pragma(`user_version = ${v | bit}`);
+    } catch {
+      /* best-effort: the migration stays idempotent on its own */
+    }
+  }
+
   migrateModelAliases(
     instanceDefaultProvider: string,
     familyOf: (model: string) => string | null,

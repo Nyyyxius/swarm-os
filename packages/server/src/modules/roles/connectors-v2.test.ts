@@ -161,3 +161,31 @@ describe('isAuthorAllowed (host allow-list)', () => {
     expect(isAuthorAllowed(c, undefined)).toBe(false);
   });
 });
+
+describe('one-shot migration (review F3, M2)', () => {
+  it('after the migration, an id-less entry is repaired FAIL-CLOSED (not allowAll)', () => {
+    roles.migrateConnectorsV2(); // first run on an empty base → sets the bit
+    writeLegacyRow('late-role', [{ type: 'discord', webhookUrl: 'https://x.test/h' }]);
+    // Read path: closed.
+    expect(roles.get('late-role')!.connectors[0]!.access).toEqual({});
+    expect(roles.migrateConnectorsV2()).toBe(1);
+    const c = roles.get('late-role')!.connectors[0]!;
+    expect(c.id).toMatch(/^cn_/);
+    expect(c.access).toEqual({});
+  });
+
+  it('folds discordNotify only on the first run, and keeps it for a role WITHOUT connections', () => {
+    writeLegacyRow('no-conn', [], JSON.stringify({ discordNotify: false }));
+    roles.migrateConnectorsV2();
+    expect(roles.get('no-conn')!.approval).toEqual({ discordNotify: false });
+    // Set AFTER the migration on a role with connections → never folded again.
+    writeLegacyRow(
+      'later',
+      [{ id: 'cn_later00001', type: 'discord', config: { webhookUrl: 'https://x.test/h' }, access: {} }],
+      JSON.stringify({ discordNotify: false }),
+    );
+    expect(roles.migrateConnectorsV2()).toBe(0);
+    expect(roles.get('later')!.approval).toEqual({ discordNotify: false });
+    expect(roles.get('later')!.connectors[0]!.approvals).toBeUndefined();
+  });
+});

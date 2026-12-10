@@ -233,7 +233,10 @@ export function RolesPage({ open, onClose, onOpenCrons, approvalsVisible = true 
         defaultEffort: role.defaultEffort,
         defaultPermissionMode: role.defaultPermissionMode,
         defaultProvider: role.defaultProvider,
+        // Connections are copied SERVER-side (secrets included, new ids): the
+        // masked values echoed here are restored from the source role.
         connectors: role.connectors,
+        copyConnectorsFrom: role.id,
         // The role's CRONS are deliberately not copied (docs/crons-agents.md
         // §5): they carry unique names and their own history, and silently
         // duplicating a cadence would double every scheduled wake-up.

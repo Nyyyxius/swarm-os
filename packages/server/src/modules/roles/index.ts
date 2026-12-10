@@ -163,7 +163,19 @@ export interface NormalizeResult {
  *  - duplicate ids within the role → the later ones get a fresh deterministic
  *    id (defence against a hand-edited row).
  */
-export function normalizeConnectors(roleId: string, raw: unknown): NormalizeResult {
+/**
+ * `PRAGMA user_version` bit of the ONE-SHOT connectors v2 migration (bit 0 is
+ * the model-aliases migration). Once set, an id-less entry is no longer
+ * "legacy, open" but an anomaly, read and repaired fail-closed (review F3).
+ */
+export const CONNECTORS_V2_MIGRATION_BIT = 2;
+
+export function normalizeConnectors(
+  roleId: string,
+  raw: unknown,
+  opts: { legacyOpen?: boolean } = {},
+): NormalizeResult {
+  const legacyOpen = opts.legacyOpen ?? true;
   if (!Array.isArray(raw)) return { connectors: [], changed: raw != null };
   const out: Connector[] = [];
   const seen = new Set<string>();
@@ -202,7 +214,12 @@ export function normalizeConnectors(roleId: string, raw: unknown): NormalizeResu
     if (typeof entry.approvals === 'boolean') c.approvals = entry.approvals;
     const access = normalizeAccess(entry.access);
     if (access !== undefined) c.access = access;
-    if (legacy) {
+    if (legacy && !legacyOpen) {
+      // After the one-shot migration an id-less entry is NOT a pre-v2
+      // connection (e.g. written back by a downgraded server that dropped ids
+      // and allow-lists): fail-closed (F3).
+      if (c.access === undefined) c.access = {};
+    } else if (legacy) {
       // Pre-v2 behaviour preserved (see the doc comment above).
       if (c.access === undefined) c.access = { allowAll: true };
       if (type === 'discord' && c.notify === undefined && typeof config.webhookUrl !== 'string') {
@@ -626,7 +643,7 @@ export interface RoleInit {
 
 export type RolePatch = Partial<RoleInit>;
 
-function rowToRole(row: RoleRow): Role {
+function rowToRole(row: RoleRow, legacyOpen = true): Role {
   let connectors: Connector[] = [];
   if (row.connectors_json) {
     try {
@@ -634,7 +651,7 @@ function rowToRole(row: RoleRow): Role {
       // Read-side normalisation (connectors v2): a legacy row (flat Discord /
       // no ids) reads as the v2 envelope with DETERMINISTIC ids, so every
       // consumer sees one shape even before the boot migration rewrote it.
-      connectors = normalizeConnectors(row.id, parsed).connectors;
+      connectors = normalizeConnectors(row.id, parsed, { legacyOpen }).connectors;
     } catch (err) {
       log.warn({
         event: 'roles.connectors_parse_failed',
@@ -807,14 +824,29 @@ export class RoleStore {
       log.warn({ event: 'roles.connectors_migrate_list_failed', error: String(err) });
       return 0;
     }
+    // ONE-SHOT (F3): the legacy rules (id-less = pre-v2 = `allowAll`, the
+    // `discordNotify` fold) apply exactly once, on the first boot of v2. Later
+    // boots only REPAIR an id-less entry fail-closed (id + `access: {}`).
+    const firstRun = this.legacyOpen();
     for (const row of rows) {
       try {
         let parsed: unknown = null;
         if (row.connectors_json) parsed = JSON.parse(row.connectors_json) as unknown;
-        const { connectors, changed } = normalizeConnectors(row.id, parsed ?? []);
+        const { connectors, changed } = normalizeConnectors(row.id, parsed ?? [], { legacyOpen: firstRun });
         const approval = parseApprovalSettings(row.approval_json);
-        const foldDiscordNotify = approval?.discordNotify === false;
+        // M2: fold only on the first run, and only for a role that HAS
+        // connections — a connection-less role keeps its `discordNotify:false`,
+        // which still gates the instance-notifier fallback as it did pre-v2.
+        const foldDiscordNotify =
+          firstRun && approval?.discordNotify === false && connectors.length > 0;
         if (!changed && !foldDiscordNotify) continue;
+        if (!firstRun) {
+          log.warn({
+            event: 'roles.connectors_unidentified_repaired',
+            roleId: row.id,
+            note: 'connection(s) without id after the v2 migration — given an id and a CLOSED allow-list',
+          });
+        }
         const nextConnectors = foldDiscordNotify
           ? connectors.map((c) => ({ ...c, approvals: false }))
           : connectors;
@@ -823,7 +855,7 @@ export class RoleStore {
           const { discordNotify: _dropped, ...rest } = approval;
           nextApproval = Object.keys(rest).length > 0 ? rest : null;
         }
-        const role = rowToRole(row);
+        const role = rowToRole(row, firstRun);
         this.db.updateRole(
           roleToRow({ ...role, connectors: nextConnectors, approval: nextApproval }),
         );
@@ -833,6 +865,7 @@ export class RoleStore {
           roleId: row.id,
           connectors: nextConnectors.length,
           foldedDiscordNotify: foldDiscordNotify,
+          firstRun,
         });
       } catch (err) {
         log.warn({
@@ -841,6 +874,9 @@ export class RoleStore {
           error: err instanceof Error ? err.message : String(err),
         });
       }
+    }
+    if (firstRun && typeof this.db.setMigrationBit === 'function') {
+      this.db.setMigrationBit(CONNECTORS_V2_MIGRATION_BIT);
     }
     return migrated;
   }
@@ -890,13 +926,21 @@ export class RoleStore {
     return role;
   }
 
+  /** True until the one-shot connectors v2 migration has run on this database. */
+  private legacyOpen(): boolean {
+    return typeof this.db.hasMigrationBit === 'function'
+      ? !this.db.hasMigrationBit(CONNECTORS_V2_MIGRATION_BIT)
+      : true;
+  }
+
   get(id: string): Role | null {
     const row = this.db.getRole(id);
-    return row ? rowToRole(row) : null;
+    return row ? rowToRole(row, this.legacyOpen()) : null;
   }
 
   list(): Role[] {
-    return this.db.listRoles().map(rowToRole);
+    const open = this.legacyOpen();
+    return this.db.listRoles().map((r) => rowToRole(r, open));
   }
 
   update(id: string, patch: RolePatch): Role | null {
