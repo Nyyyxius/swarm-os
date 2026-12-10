@@ -771,8 +771,12 @@ export function createHooksRouter(
       }
     }
 
-    // Discord notification — fire-and-forget (Notifier swallows internally).
-    void notifier
+    // System notification — fire-and-forget (Notifier swallows internally).
+    // Connectors v2 (decision 6): through the TEAM's notifier, which fans out
+    // to every connection of its role and falls back to the instance notifier
+    // (`notifier`) when none delivers — a team without a role gets exactly the
+    // instance notifier, as before.
+    void (orch.notifier ?? notifier)
       .notify({
         kind: 'session.waiting',
         orchestrator: {

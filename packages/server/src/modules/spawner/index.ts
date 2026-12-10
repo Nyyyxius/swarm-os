@@ -14,6 +14,7 @@ import type { Config, EffortLevel, PermissionMode } from '../../config.js';
 import type { Session, SessionType } from '../orchestrator/session.js';
 import type { Notifier } from '../notify/index.js';
 import { DiscordWebhookNotifier } from '../notify/discord.js';
+import { ConnectorFanoutNotifier } from '../notify/fanout.js';
 import type { Persistence, ResumableState } from '../orchestrator/persistence.js';
 import { CallLedger } from '../metrics/call-usage.js';
 import { NoOpNotifier } from '../notify/null.js';
@@ -685,16 +686,31 @@ export class Spawner {
   }
 
   /**
-   * Pick the notifier to attach to a new orchestrator. If the role has a
-   * Discord webhook connector with a `webhookUrl`, build a dedicated
-   * `DiscordWebhookNotifier` pointed at it (overriding the global one).
-   * A discord connector with only `botToken`+`channelId` (no webhook) is
-   * legitimate — system notifications then fall back to the spawner-level
-   * notifier.
+   * Pick the notifier to attach to a new orchestrator (connectors v2 §4.6).
+   *
+   * A team with a role gets a `ConnectorFanoutNotifier`: every system
+   * notification goes to EVERY enabled connection of the role whose `notify`
+   * covers it (Discord: webhook embed first, bot text second; plugins:
+   * `provider.notify` or a formatted `send`), in parallel and time-bounded, with
+   * the instance notifier as the fallback when no connection delivers — which
+   * is also what a team without a role, or a role without connections, gets.
+   *
+   * Without a connector registry (unit tests, embedders), the pre-v2 rule
+   * stands: the role's first Discord webhook, else the instance notifier.
    */
   private notifierFor(role: Role | null): Notifier {
     if (!role) return this.notifier;
-    const discord = role.connectors.find(isDiscordConnector);
+    if (this.connectorRegistry && this.roleStore) {
+      const roleStore = this.roleStore;
+      return new ConnectorFanoutNotifier({
+        roleId: role.id,
+        getRole: (id) => roleStore.get(id),
+        registry: this.connectorRegistry,
+        fallback: this.notifier,
+        publicUrl: this.config.publicUrl,
+      });
+    }
+    const discord = role.connectors.find((c) => isDiscordConnector(c) && isConnectorEnabled(c));
     const webhookUrl = discord ? connectorString(discord, 'webhookUrl') : undefined;
     if (!webhookUrl) return this.notifier;
     return new DiscordWebhookNotifier({

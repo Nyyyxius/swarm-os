@@ -177,13 +177,21 @@ export class DiscordConnectorProvider implements ChannelConnectorProviderV2 {
    * byte-identical), else a plain-text post through the bot. `false` when the
    * connection has neither (so the host can fall back to the instance notifier).
    */
-  async notify(orchId: string, connectorId: string, n: NotificationInput): Promise<boolean> {
+  async notify(
+    orchId: string,
+    connectorId: string,
+    n: NotificationInput,
+    binding?: ConnectorBinding,
+  ): Promise<boolean> {
     const st = this.bindings.get(key(orchId, connectorId));
-    if (!st) return false;
-    if (st.webhookUrl) {
-      await this.webhookNotifier(st.webhookUrl).notify(n);
+    // The webhook needs no live subscription: the host's current config wins
+    // (covers `orchestrator.ended`, emitted after the team was detached).
+    const webhookUrl = (binding ? str(binding.config.webhookUrl) : undefined) ?? st?.webhookUrl;
+    if (webhookUrl) {
+      await this.webhookNotifier(webhookUrl).notify(n);
       return true;
     }
+    if (!st) return false;
     const sent = await this.send(orchId, connectorId, {
       text: formatNotificationText(n, { publicUrl: this.opts.publicUrl ?? null }),
     }).catch((err: unknown) => {

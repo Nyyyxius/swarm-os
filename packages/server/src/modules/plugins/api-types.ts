@@ -451,8 +451,18 @@ export interface ChannelConnectorProviderV2 {
    * Native system notification (embeds/blocks). Return `false` when nothing was
    * delivered (not configured / not ready) so the host can fall back. Absent →
    * the host formats a text and uses `send`.
+   *
+   * `binding` carries the connection's CURRENT config: a notification may be
+   * emitted after the team was detached (`orchestrator.ended` fires once the
+   * lead has exited, after `destroy()` unsubscribed it), so a provider that can
+   * deliver without a live subscription (a webhook) should use it.
    */
-  notify?(orchId: string, connectorId: string, n: NotificationInput): Promise<boolean | void>;
+  notify?(
+    orchId: string,
+    connectorId: string,
+    n: NotificationInput,
+    binding?: ConnectorBinding,
+  ): Promise<boolean | void>;
   /** Post an approval card. Absent → the host posts `prompt.text` via `send`. */
   postApproval?(
     orchId: string,

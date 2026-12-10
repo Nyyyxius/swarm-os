@@ -198,3 +198,28 @@ describe('spawner — connections keyed by (orchId, connectorId)', () => {
     });
   });
 });
+
+describe('spawner — system notifications fan out to the role connections (step 6)', () => {
+  it("the team's notifier reaches every connection, even after the team was destroyed", async () => {
+    const notified: string[] = [];
+    const p = new RecordingV2();
+    (p as unknown as { notify: unknown }).notify = async (_o: string, cid: string) => {
+      notified.push(cid);
+      return true;
+    };
+    stack.connectorRegistry.register('chat', p, { label: 'Chat', schema: null });
+    const role = roleStore.create({
+      label: 'r',
+      connectors: [conn('cn_n1', {}), conn('cn_n2', {}), conn('cn_n3', {}, { notify: 'none' })],
+    });
+    const orchId = createTeam(role.id);
+    const orch = stack.spawner.get(orchId)!;
+    stack.spawner.destroy(orchId);
+    await orch.notifier.notify({
+      kind: 'orchestrator.ended',
+      orchestrator: { id: orchId, name: 'team', role: 'r', status: 'stopped' },
+      message: 'bye',
+    });
+    expect(notified.sort()).toEqual(['cn_n1', 'cn_n2']);
+  });
+});
