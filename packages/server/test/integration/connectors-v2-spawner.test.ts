@@ -335,3 +335,32 @@ describe('spawner — v1 mono-connection (I5)', () => {
     expect(stack.connectorRegistry.status(orchId, b.id, 'legacy')).toBe('ready');
   });
 });
+
+describe('spawner — connection status carries the provider failure reason', () => {
+  it('GET /roles/:id/connectors/status lists the distinct `failure()` reasons of connections in error', async () => {
+    class Failing extends RecordingV2 {
+      status(_o: string, c: string) {
+        return c === 'cn_bad00000001' ? ('error' as const) : ('ready' as const);
+      }
+      failure(_o: string, c: string) {
+        return c === 'cn_bad00000001' ? 'Slack: the bot token is invalid (invalid_auth)' : null;
+      }
+    }
+    stack.connectorRegistry.register('chat', new Failing(), { label: 'Chat', schema: null });
+    const role = roleStore.create({
+      label: 'r',
+      connectors: [conn('cn_bad00000001', { ch: 'A' }), conn('cn_ok000000001', { ch: 'B' })],
+    });
+    const orchId = createTeam(role.id);
+    await flush();
+    const orch = stack.spawner.get(orchId)!;
+    Object.defineProperty(orch, 'status', { get: () => 'running', configurable: true });
+    const st = stack.spawner.connectorStatusForRole(role.id);
+    expect(st['cn_bad00000001']).toEqual({
+      teams: 1,
+      statuses: { error: 1 },
+      errors: ['Slack: the bot token is invalid (invalid_auth)'],
+    });
+    expect(st['cn_ok000000001']).toEqual({ teams: 1, statuses: { ready: 1 } });
+  });
+});

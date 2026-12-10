@@ -488,8 +488,25 @@ export interface ChannelConnectorProviderV2 {
     outcome: ApprovalSettlement,
   ): Promise<void>;
   status?(orchId: string, connectorId: string): ConnectorStatus;
+  /**
+   * Why a connection is in `error` (invalid token, missing scope, bot not in
+   * the channel…), or null. Sync, cheap: read from the provider's own state.
+   * Shown next to the status in the roles UI. Never put a secret in it.
+   */
+  failure?(orchId: string, connectorId: string): string | null;
   /** « Tester » button: check credentials without binding anything. */
   validate?(config: Record<string, unknown>): Promise<ConnectorValidateResult>;
+}
+
+/**
+ * A deliberate refusal by a connector provider — e.g. `THREAD_NOT_IN_CHANNEL`
+ * for a `threadId` an agent forged (docs/plugins.md §6.5). Mark the error with
+ * `connectorRefusal: true`: the host forwards its message to the caller (the
+ * MCP tool answers it to the agent) and does NOT charge it to the plugin's
+ * crash counter — an agent repeating a bad id must not quarantine the plugin.
+ */
+export function isConnectorRefusal(err: unknown): err is Error & { connectorRefusal: true } {
+  return err instanceof Error && (err as { connectorRefusal?: unknown }).connectorRefusal === true;
 }
 
 /** Either contract — `api.connectors.register` accepts both. */

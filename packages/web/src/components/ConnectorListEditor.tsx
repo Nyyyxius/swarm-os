@@ -384,6 +384,11 @@ function ConnectorCard({
         </button>
       </div>
 
+      {status?.errors && status.errors.length > 0 && (
+        <div style={banner(STATUS_COLOR.error!)} data-testid="connector-error">
+          {status.errors.join(' · ')}
+        </div>
+      )}
       {orphan && (
         <div style={banner('var(--amber, #f59e0b)')}>
           Provider « {draft.type} » is not registered (plugin disabled or uninstalled). The connection is kept as-is

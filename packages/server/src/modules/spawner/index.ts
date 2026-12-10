@@ -722,23 +722,34 @@ export class Spawner {
   /**
    * Live status of a role's connections over its running teams
    * (`GET /roles/:id/connectors/status`): per connection, how many teams and
-   * how many of them per status (`ready`, `connecting`, `error`, `unbound`).
+   * how many of them per status (`ready`, `connecting`, `error`, `unbound`),
+   * plus the distinct reasons of the `error` ones (`errors`, absent when none —
+   * e.g. « invalid bot token », « the bot is not a member of the channel »).
    */
   connectorStatusForRole(
     roleId: string,
-  ): Record<string, { teams: number; statuses: Record<string, number> }> {
-    const out: Record<string, { teams: number; statuses: Record<string, number> }> = {};
+  ): Record<string, { teams: number; statuses: Record<string, number>; errors?: string[] }> {
+    const out: Record<string, { teams: number; statuses: Record<string, number>; errors?: string[] }> = {};
     const registry = this.connectorRegistry;
     if (!registry || !this.roleStore) return out;
     const role = this.roleStore.get(roleId);
     if (!role) return out;
     const teams = this.listActive().filter((o) => o.roleId === roleId && o.status === 'running');
     for (const c of role.connectors) {
-      const entry = { teams: teams.length, statuses: {} as Record<string, number> };
+      const entry: { teams: number; statuses: Record<string, number>; errors?: string[] } = {
+        teams: teams.length,
+        statuses: {},
+      };
+      const errors = new Set<string>();
       for (const orch of teams) {
         const st = isConnectorEnabled(c) ? registry.status(orch.id, c.id, c.type) : 'unbound';
         entry.statuses[st] = (entry.statuses[st] ?? 0) + 1;
+        if (st === 'error') {
+          const why = registry.failure(orch.id, c.id);
+          if (why) errors.add(why.slice(0, 300));
+        }
       }
+      if (errors.size > 0) entry.errors = [...errors].slice(0, 3);
       out[c.id] = entry;
     }
     return out;

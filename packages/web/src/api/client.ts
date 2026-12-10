@@ -227,6 +227,8 @@ export function isDiscordConnectorView(c: Pick<ConnectorView, 'type'>): boolean 
 export interface ConnectorLiveStatus {
   teams: number;
   statuses: Record<string, number>;
+  /** Distinct reasons of the connections in `error` (provider `failure()`), when any. */
+  errors?: string[];
 }
 
 /** One skill activation entry on a role. */

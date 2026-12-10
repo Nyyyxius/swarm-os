@@ -43,7 +43,7 @@ export interface ConnectorTypeLookup {
  */
 export type ConnectorStatusLookup = (
   roleId: string,
-) => Record<string, { teams: number; statuses: Record<string, number> }>;
+) => Record<string, { teams: number; statuses: Record<string, number>; errors?: string[] }>;
 
 /**
  * Narrow view of the `ProviderRegistry` this route needs: "is this a provider id

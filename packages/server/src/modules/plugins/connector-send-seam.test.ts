@@ -159,4 +159,98 @@ describe('connectors.register — contract v2 generic forwarding', () => {
     // host-side ConnectorCallFailedError, so callers count it as not delivered.
     await expect(registry.get('chat')!.send('o1', 'cn', { text: 'x' })).rejects.toThrow(/plugin connector send failed/);
   });
+
+  it('forwards `failure` (sync) so the registry can report WHY a plugin connection is in error', async () => {
+    const seen: string[] = [];
+    const registry = new ConnectorRegistry();
+    const api = buildApi(['connectors'], recordingGuard(seen), registry);
+    api.connectors.register('chat', {
+      apiVersion: 2,
+      capabilities: { maxMessageLength: 2000 },
+      subscribe: async () => {},
+      unsubscribe: async () => {},
+      stopAll: async () => {},
+      send: async () => null,
+      status: () => 'error',
+      failure: (_o: string, c: string) => (c === 'cn_bad' ? 'the bot token is invalid' : null),
+    });
+    const guarded = registry.get('chat')!;
+    expect(guarded.failure!('o1', 'cn_bad')).toBe('the bot token is invalid');
+    expect(seen).toContain('connector.failure');
+    await registry.subscribe(
+      { orchId: 'o1', connectorId: 'cn_bad', type: 'chat', config: {} },
+      { orchestratorId: 'o1', getLeadSessionId: () => null, pushToLeadInbox: () => ({ delivered: false }), notifyLead: () => {} },
+    );
+    expect(registry.status('o1', 'cn_bad', 'chat')).toBe('error');
+    expect(registry.failure('o1', 'cn_bad')).toBe('the bot token is invalid');
+  });
+
+  it('a throwing `failure` reads as « no reason », never escapes', () => {
+    const registry = new ConnectorRegistry();
+    const swallowing: PluginGuard = <A extends unknown[]>(_h: string, fn: (...a: A) => unknown) =>
+      (...a: A): unknown => {
+        try {
+          return fn(...a);
+        } catch {
+          return undefined;
+        }
+      };
+    const api = buildApi(['connectors'], swallowing, registry);
+    api.connectors.register('chat', {
+      apiVersion: 2,
+      capabilities: { maxMessageLength: 2000 },
+      subscribe: async () => {},
+      unsubscribe: async () => {},
+      stopAll: async () => {},
+      send: async () => null,
+      failure: () => {
+        throw new Error('boom');
+      },
+    });
+    expect(registry.get('chat')!.failure!('o1', 'cn')).toBeNull();
+  });
+
+  it('a deliberate refusal (`connectorRefusal: true`) reaches the caller verbatim and is NOT charged as a crash', async () => {
+    const registry = new ConnectorRegistry();
+    const charged: string[] = [];
+    // Host-like guard: swallows AND counts what it swallowed.
+    const counting: PluginGuard = <A extends unknown[]>(h: string, fn: (...a: A) => unknown) =>
+      (...a: A): unknown => {
+        try {
+          const r = fn(...a);
+          return r instanceof Promise
+            ? r.catch(() => {
+                charged.push(h);
+                return undefined;
+              })
+            : r;
+        } catch {
+          charged.push(h);
+          return undefined;
+        }
+      };
+    const api = buildApi(['connectors'], counting, registry);
+    api.connectors.register('chat', {
+      apiVersion: 2,
+      capabilities: { maxMessageLength: 2000, reactions: true },
+      subscribe: async () => {},
+      unsubscribe: async () => {},
+      stopAll: async () => {},
+      send: async () => null,
+      react: async () => {
+        throw Object.assign(new Error('THREAD_NOT_IN_CHANNEL: 123.456 is not a thread of this channel'), {
+          connectorRefusal: true,
+        });
+      },
+      createThread: async () => {
+        throw new Error('real bug');
+      },
+    });
+    const guarded = registry.get('chat')!;
+    await expect(guarded.react!('o1', 'cn', 'm', '⏳', '123.456')).rejects.toThrow(/^THREAD_NOT_IN_CHANNEL: /);
+    expect(charged).toEqual([]);
+    // An ordinary throw is still contained and charged.
+    await expect(guarded.createThread!('o1', 'cn', { name: 'x' })).rejects.toThrow(/plugin connector createThread failed/);
+    expect(charged).toEqual(['connector.createThread']);
+  });
 });

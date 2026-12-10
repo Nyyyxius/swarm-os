@@ -606,6 +606,7 @@ api.connectors.register('slack', {
   async postApproval(orchId, connectorId, prompt) { return { messageId }; }, // approval card
   async settleApproval(orchId, connectorId, messageId, outcome) {},          // close a card decided elsewhere
   status(orchId, connectorId) { return 'ready'; },  // 'connecting' | 'ready' | 'error' | 'unbound'
+  failure(orchId, connectorId) { return null; },    // why it is in 'error' (shown in the roles UI)
   async validate(config) { return { ok: true, identity: 'bot @swarm' }; },  // « TEST » button
 });
 ```
@@ -613,6 +614,12 @@ api.connectors.register('slack', {
 Only `apiVersion`, `capabilities`, `subscribe`, `unsubscribe`, `stopAll` and
 `send` are required. Optional methods are detected by presence: a missing `react`
 makes `connector.react` answer `UNSUPPORTED_CAPABILITY` for your type.
+
+**Status.** Keep a broken connection bound and report it: `status()` →
+`'error'` and `failure()` → a clear, secret-free reason (« invalid bot token »,
+« the bot is not a member of the channel »). The roles page shows it next to
+the connection (`GET /roles/:id/connectors/status` → `errors`). Do not throw
+from `subscribe` for a configuration problem: a throw counts as a crash.
 
 **Inbound.** The host stamps `connectorId` and `sourceKind = <type>` on every
 message (you cannot forge them), applies `inbound` and the allow-list on
@@ -686,7 +693,12 @@ approval id they received). In return, a connector MUST:
 - **Validate every id an agent hands you** in `send` / `react` /
   `createThread`: `threadId` must be a thread of THIS connection's channel (not
   the channel itself, not another channel the bot can see), `replyTo` /
-  `messageId` must belong to that channel. Refuse otherwise (throw).
+  `messageId` must belong to that channel. Refuse otherwise: throw an error
+  marked `connectorRefusal: true`
+  (`Object.assign(new Error('THREAD_NOT_IN_CHANNEL: …'), { connectorRefusal: true })`).
+  The host returns its message to the agent and does NOT charge it to your
+  crash counter (any other throw is a crash: five in 60 s quarantine the
+  plugin).
 - **Restrict mentions** on everything you post (no `@everyone`/`@here`/group
   pings, no `<!channel>`): the text comes from agents and from other platforms.
 - **Honour `unsubscribe`** and drop the subscription object; a revoked

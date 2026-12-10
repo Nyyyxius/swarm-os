@@ -33,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Plugins dropped into the plugins folder get their dependencies installed in
   the background (status `installing`); a failed install is retried only when
   the plugin is enabled again.
+- Connector providers can report why a connection is in error
+  (`failure()`); the roles page shows the reason next to the status
+  (`GET /roles/:id/connectors/status` → `errors`).
+- A connector plugin can refuse a call on purpose (error marked
+  `connectorRefusal: true`, e.g. `THREAD_NOT_IN_CHANNEL`): the agent gets the
+  message and the refusal is not counted as a plugin crash.
 
 ### Changed
 

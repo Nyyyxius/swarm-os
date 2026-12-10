@@ -402,8 +402,10 @@ export type CronPatch = Partial<CronInit>;
 
 export type NotificationKind =
   | 'session.waiting'
+  | 'session.approval_requested'
   | 'orchestrator.ended'
-  | 'session.exit_anomaly';
+  | 'session.exit_anomaly'
+  | 'session.budget_exceeded';
 
 export interface NotificationInput {
   kind: NotificationKind;
@@ -717,8 +719,21 @@ export interface ChannelConnectorProviderV2 {
   postApproval?(orchId: string, connectorId: string, prompt: ApprovalPrompt): Promise<{ messageId: string } | null>;
   settleApproval?(orchId: string, connectorId: string, messageId: string, outcome: ApprovalSettlement): Promise<void>;
   status?(orchId: string, connectorId: string): ConnectorStatus;
+  /**
+   * Why a connection is in `error` (invalid token, missing scope, bot not in
+   * the channel…), or null — shown next to the status in the roles UI. Sync.
+   */
+  failure?(orchId: string, connectorId: string): string | null;
   validate?(config: Record<string, unknown>): Promise<ConnectorValidateResult>;
 }
+
+/**
+ * Throw an error carrying `connectorRefusal: true` from `send` / `react` /
+ * `createThread` to REFUSE a call on purpose (e.g. `THREAD_NOT_IN_CHANNEL` for
+ * a forged thread id): the host hands its message to the caller and does not
+ * count it as a plugin crash. Any other throw is a crash (quarantine counter).
+ */
+export type ConnectorRefusal = Error & { connectorRefusal: true };
 
 /** Contract v1 (legacy, still accepted — wrapped by the host, one connection per type and team). */
 export interface ChannelConnectorProvider {

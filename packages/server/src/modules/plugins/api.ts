@@ -76,6 +76,7 @@ import {
   type PluginToolDef,
   type AnyChannelConnectorProvider,
   isConnectorProviderV2,
+  isConnectorRefusal,
   PluginDisabledError,
   PluginCapabilityError,
 } from './api-types.js';
@@ -152,13 +153,21 @@ const V2_CONNECTOR_ASYNC_METHODS = [
   'settleApproval',
   'validate',
 ] as const;
-const V2_CONNECTOR_SYNC_METHODS = ['status'] as const;
+const V2_CONNECTOR_SYNC_METHODS = ['status', 'failure'] as const;
 
 /** A guarded plugin connector call that threw (or ran on a stale epoch). */
 export class ConnectorCallFailedError extends Error {
   constructor(method: string) {
     super(`plugin connector ${method} failed (see the plugin's crash log)`);
     this.name = 'ConnectorCallFailedError';
+  }
+}
+
+/** A plugin connector refused the call on purpose (`connectorRefusal: true`); carries its message. */
+export class ConnectorRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConnectorRefusedError';
   }
 }
 
@@ -187,13 +196,26 @@ export function guardConnectorProvider(
     // (review M1: fan-out fallback, connector.react). Not re-charged.
     out[m] = async (...args: unknown[]) => {
       let completed = false;
+      let refusal: Error | null = null;
       const value = await Promise.resolve(
         guard(`connector.${m}`, async () => {
-          const v = await (fn as (...a: unknown[]) => unknown).apply(provider, args);
-          completed = true;
-          return v;
+          try {
+            const v = await (fn as (...a: unknown[]) => unknown).apply(provider, args);
+            completed = true;
+            return v;
+          } catch (err) {
+            // A deliberate refusal (e.g. THREAD_NOT_IN_CHANNEL for a forged
+            // id) is an answer, not a crash: never charged to the quarantine
+            // counter, and its message reaches the caller (the agent).
+            if (isConnectorRefusal(err)) {
+              refusal = err;
+              return undefined;
+            }
+            throw err;
+          }
         })(),
       );
+      if (refusal) throw new ConnectorRefusedError((refusal as Error).message);
       if (!completed) throw new ConnectorCallFailedError(m);
       return value;
     };
@@ -209,8 +231,10 @@ export function guardConnectorProvider(
           completed = true;
           return v;
         })();
-        // `status` that threw reads as an error state, never as "ready".
-        return completed ? value : 'error';
+        if (completed) return value;
+        // `status` that threw reads as an error state, never as "ready";
+        // `failure` that threw has no reason to give.
+        return m === 'status' ? 'error' : null;
       };
     }
     out.apiVersion = 2;

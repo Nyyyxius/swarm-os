@@ -114,6 +114,18 @@ describe('ConnectorListEditor', () => {
     expect(screen.getByText(/ANY member of the channel/)).toBeTruthy();
   });
 
+  it('shows why a connection is in error (provider failure reason)', () => {
+    render(
+      <ConnectorListEditor
+        value={toDrafts([{ id: 'cn_s', type: 'chat', config: { channel: 'C1' }, access: { allowedUserIds: 'U1' } }])}
+        onChange={() => {}}
+        types={TYPES}
+        status={{ cn_s: { teams: 1, statuses: { error: 1 }, errors: ['the bot token is invalid (invalid_auth)'] } }}
+      />,
+    );
+    expect(screen.getByTestId('connector-error').textContent).toMatch(/bot token is invalid/);
+  });
+
   it('refuses an incomplete connection with a message naming it', () => {
     const r = draftsToConnectors(
       toDrafts([{ type: 'chat', label: 'ops', config: {} }]),
