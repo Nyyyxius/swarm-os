@@ -444,3 +444,21 @@ Décisions prises :
 - Suites serveur ciblées (plugins, discord, roles, approvals, notify, spawner, install-core, intégration
   `connectors*`, `roles*`, `plugins*`) : 47 fichiers, 533 tests verts, 4 échecs de référence
   (`plugins-installer`, `spawnSync npm ENOENT`). Aucun processus vitest laissé actif.
+
+## 13. Correctifs de la revue n°4 (2026-12-10)
+
+| Point | Correctif | Commit | Tests |
+|---|---|---|---|
+| **R1** perte de données (ligne en quarantaine) | `RoleStore.update` réécrit **tel quel** le `connectors_json` d'une ligne illisible quand le patch ne contient pas `connectors` (label, prompt, `api.roles.update` d'un plugin…) ; le drapeau `connectorsUnreadable` reste. Un patch qui fournit `connectors` remplace volontairement le contenu, avec un warn `roles.connectors_unreadable_replaced`. UI : l'éditeur de connexions demande une confirmation avant de remplacer des connexions illisibles ; les autres sections n'envoient jamais `connectors` | `ded5c1f` | `roles/connectors-v2.test.ts` (édition sans `connectors`, remplacement explicite), `connectors-v2-roles` (PATCH `{label}`) |
+| **R2** subscribe tardif « dépassé » | quand un subscribe expiré finit **après** un subscribe plus récent de la même connexion, le registre (une fois la file de la connexion libre) désabonne la connexion côté provider puis **réapplique le subscribe courant** si la connexion est toujours liée : la dernière génération gagne côté plugin. Si un subscribe plus récent a lui aussi expiré, c'est sa propre fin qui règle l'état | `b9e4236` | `connector-registry.test.ts` (repro r4 : le plugin finit avec la nouvelle config) |
+| **Bug master** token Discord invalide | `DiscordBotService.start` : si `login` échoue, le minuteur `ready` est annulé et la promesse marquée gérée (plus d'`unhandledRejection` ~15 s après) ; message clair (« the bot token is invalid », intents privilégiés). Le pool garde la dernière erreur de démarrage par token, la connexion passe `error` et `registry.failure()` renvoie la raison (repli sur un `failure()` du provider) | `599ee93` | `bot.test.ts` (échoue sans le correctif), `connector-races.test.ts` |
+
+### 13.1 Tests après la revue n°4
+
+- `pnpm typecheck` : OK. `pnpm lint` : 0 erreur, les 8 avertissements de référence.
+- Suites ciblées (discord, registre, roles) et web (`RolesPage`, `ConnectorListEditor`) : vertes.
+- **Intégration serveur complète** (`test/integration`, 25 fichiers, en 4 lots `--maxWorkers=2` / `1`) :
+  281 tests, 275 verts, 6 échecs, **identiques à la référence master** fichier par fichier : `crons` 1,
+  `providers` 1, `plugins-installer` 4 (environnement Windows : `npm ENOENT`, chemins). `connectors-v2-roles`,
+  `connectors-v2-spawner`, `connectors`, `roles`, `hooks`, `auto-resume`, `plugins*` (hors installer), `rest-*`,
+  `ws-*` : tous verts. Aucun processus vitest laissé actif.
