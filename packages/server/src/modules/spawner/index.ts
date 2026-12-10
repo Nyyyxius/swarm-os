@@ -19,7 +19,7 @@ import { CallLedger } from '../metrics/call-usage.js';
 import { NoOpNotifier } from '../notify/null.js';
 import { NoOpPersistence } from '../orchestrator/persistence.js';
 import type { RoleStore, Role, Connector } from '../roles/index.js';
-import { connectorConfig, isDiscordConnector } from '../roles/index.js';
+import { connectorConfig, connectorString, isDiscordConnector } from '../roles/index.js';
 import type { SessionRow } from '../db/index.js';
 import type { DiscordBotPool } from '../discord/pool.js';
 import type { ConnectorRegistry } from '../plugins/connector-registry.js';
@@ -492,9 +492,10 @@ export class Spawner {
   private notifierFor(role: Role | null): Notifier {
     if (!role) return this.notifier;
     const discord = role.connectors.find(isDiscordConnector);
-    if (!discord || !discord.webhookUrl) return this.notifier;
+    const webhookUrl = discord ? connectorString(discord, 'webhookUrl') : undefined;
+    if (!webhookUrl) return this.notifier;
     return new DiscordWebhookNotifier({
-      webhookUrl: discord.webhookUrl,
+      webhookUrl,
       projectName: this.config.projectName,
       publicUrl: this.config.publicUrl,
     });

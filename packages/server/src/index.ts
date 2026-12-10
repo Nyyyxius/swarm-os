@@ -362,6 +362,15 @@ connectorRegistry.register('discord', new DiscordConnectorProvider(discordBotPoo
 });
 
 const roleStore = new RoleStore(db);
+// Connectors v2 boot migration (idempotent): ids on every connection, Discord
+// in the generic `config` envelope, `approval.discordNotify:false` folded into
+// per-connection `approvals:false`. The SQLite backup scheduler already keeps a
+// pre-upgrade copy; this never throws (a failing role keeps being normalised on
+// read).
+{
+  const migrated = roleStore.migrateConnectorsV2();
+  if (migrated > 0) log.info({ event: 'boot.connectors_v2_migrated', roles: migrated });
+}
 const settingsStore = new SettingsStore(db);
 
 // ---- Lot 6b: the opencode adapter's OpenRouter key ------------------------

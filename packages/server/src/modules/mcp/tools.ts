@@ -15,7 +15,7 @@ import {
   type MessagingDefaults,
 } from '../orchestrator/messaging.js';
 import { validateCwdUnderWorkspace } from '../../http/validation.js';
-import { isDiscordConnector } from '../roles/index.js';
+import { isDiscordConnector, connectorString } from '../roles/index.js';
 import type { Config, EffortLevel, PermissionMode } from '../../config.js';
 import type { MemoryStore } from '../memory/store.js';
 import type { TaskboardStore } from '../taskboard/store.js';
@@ -267,7 +267,7 @@ function resolveDiscordContext(
   const roleId = ctx.orchestrator.roleId;
   const role = roleId && ctx.spawner.roleStore ? ctx.spawner.roleStore.get(roleId) : null;
   const discord = role?.connectors.find(isDiscordConnector);
-  const channelId = discord?.channelId;
+  const channelId = discord ? connectorString(discord, 'channelId') : undefined;
   if (!channelId) {
     logCall(toolName, ctx, false, 'NO_DISCORD_CHANNEL');
     throw new McpError(
@@ -275,7 +275,7 @@ function resolveDiscordContext(
       "NO_DISCORD_CHANNEL: this orchestrator's role has no Discord channelId configured",
     );
   }
-  if (!discord?.botToken) {
+  if (!discord || !connectorString(discord, 'botToken')) {
     logCall(toolName, ctx, false, 'DISCORD_BOT_NOT_CONFIGURED');
     throw new McpError(
       ErrorCode.InvalidRequest,

@@ -26,7 +26,7 @@
  */
 
 import { withModule } from '../../logger.js';
-import { isDiscordConnector } from '../roles/index.js';
+import { isDiscordConnector, connectorString } from '../roles/index.js';
 import type { Spawner } from '../spawner/index.js';
 import type { Orchestrator } from '../orchestrator/index.js';
 import type { Session } from '../orchestrator/session.js';
@@ -120,7 +120,8 @@ export async function notifyApprovalRequested(args: {
   try {
     const bot = spawner.discordBotPool?.botForOrch(orch.id) ?? null;
     const role = orch.roleId && spawner.roleStore ? spawner.roleStore.get(orch.roleId) : null;
-    const channelId = role?.connectors.find(isDiscordConnector)?.channelId;
+    const discordConn = role?.connectors.find(isDiscordConnector);
+    const channelId = discordConn ? connectorString(discordConn, 'channelId') : undefined;
     if (bot && bot.isReady() && channelId) {
       const text = buildApprovalText(orch, session, approval);
       const { messageId } = await bot.sendMessage(channelId, text);
