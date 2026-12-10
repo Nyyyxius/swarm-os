@@ -1,0 +1,25 @@
+{
+  "name": "swarm-os-plugin-slack",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Official swarm-os Slack connector (Socket Mode, connector contract v2).",
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "lib/",
+    "plugin.json",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.19"
+  },
+  "dependencies": {
+    "@slack/socket-mode": "^3.2.0",
+    "@slack/web-api": "^8.7.0",
+    "undici": "^8.0.0"
+  },
+  "devDependencies": {
+    "@swarm-os/plugin-sdk": "^0.1.0"
+  }
+}

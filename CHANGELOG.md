@@ -33,6 +33,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Plugins dropped into the plugins folder get their dependencies installed in
   the background (status `installing`); a failed install is retried only when
   the plugin is enabled again.
+- Official Slack connector plugin (`plugins/slack/`, installed like any plugin:
+  git + `subdir`, `.tgz` upload, or folder + scan). Socket Mode with one
+  connection per app token shared by every team, several Slack connections per
+  role, threads, ⏳ acknowledgement, Markdown → mrkdwn without mass mentions,
+  approval cards with buttons (plus ✅ ♾️ ❌ reactions and replies in the
+  card's thread), system notifications, error reasons, reconnection watchdog
+  and catch-up of the messages missed during a disconnection. README in French
+  with the Slack app manifest.
+- Official plugins under `plugins/` are tested by `pnpm test` (Vitest project
+  `plugins`).
 - Connector providers can report why a connection is in error
   (`failure()`); the roles page shows the reason next to the status
   (`GET /roles/:id/connectors/status` → `errors`).
@@ -42,6 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The `examples/plugins/slack-bridge` example is described as a minimal v1
+  teaching example; use `plugins/slack` in production. Both declare the
+  `slack` connector type, so only one can be enabled at a time.
 - Discord messages sent by agents no longer notify `@here`, `@everyone` or
   roles: only user mentions are kept.
 - A `thread_id` equal to the channel itself (or a thread of another channel)

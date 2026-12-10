@@ -20,6 +20,8 @@ export default defineConfig({
       // packages, so they carry their own tests under `plugins/*/test/`.
       // Without this third project nothing under `examples/` would ever run.
       './examples/vitest.config.ts',
+      // Official plugins (`plugins/<name>/`), same convention as the examples.
+      './plugins/vitest.config.ts',
     ],
     coverage: {
       provider: 'v8',
@@ -49,6 +51,7 @@ export default defineConfig({
         // away the one honest measurement we have on plugin code that IS
         // tested, without sparing us a single untested line.
         'examples/**/test/**',
+        'plugins/**/test/**',
       ],
       thresholds: {
         lines: 50,

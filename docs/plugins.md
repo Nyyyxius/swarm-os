@@ -720,9 +720,10 @@ The built-in `discord` type is registered by the host with the same contract —
 your types sit alongside it in the same role UI. A **new** connection of a type
 with no registered provider is rejected with `422 UNKNOWN_CONNECTOR_TYPE`.
 
-`examples/plugins/slack-bridge/` is a teaching example on the **v1** contract
-(one Socket Mode connection per team — not production-grade; see
-`docs/internal/analyses/connecteurs/slack.md`).
+`examples/plugins/slack-bridge/` is a minimal teaching example on the **v1**
+contract (one Socket Mode connection per team — not production-grade). For
+Slack in production, install the official plugin **`plugins/slack/`** (v2,
+one socket per app token). Both declare the type `slack`: enable only one.
 
 ---
 
@@ -782,9 +783,20 @@ every private `plugin_<name'>_*` table so a later reinstall starts clean.
   `echo.ping` MCP tool, an authenticated `/plugin-api/echo/hello` route, a
   `uiPanels` demo page served at `/plugin-api/echo/panel` (§5, *UI panels*), and
   a `configSchema` with a masked password field.
-- **`examples/plugins/slack-bridge/`** — a real Slack channel connector over
-  Socket Mode (npm deps `@slack/socket-mode` + `@slack/web-api`), with inbound
-  channel → lead inbox and an outbound `slack.send` MCP tool.
+- **`plugins/slack/`** — the **official Slack connector** (contract v2, not an
+  example: install it like any plugin, see its README in French). Socket Mode
+  with ONE connection per app token shared by every connection and team
+  (refcounted pool, routing by channel, fan-out), Markdown → mrkdwn with mass
+  mentions defused, thread / message ids checked against the bound channel,
+  Block Kit approval cards (buttons, ✅ ♾️ ❌ reactions, reply in the card's
+  thread), system notifications, status with a clear `failure()` reason,
+  watchdog + catch-up after a reconnection, « TEST » button. Its tests mock the
+  Slack SDKs (`plugins/slack/test/`, Vitest project `plugins`).
+- **`examples/plugins/slack-bridge/`** — a minimal Slack channel connector on
+  the **v1** contract (one Socket Mode connection per team, so events are
+  split between teams sharing an app): inbound channel → lead inbox and an
+  outbound `slack-bridge.send` MCP tool. Kept as a teaching example; use
+  `plugins/slack/` for production.
 - **`examples/plugins/discord-agent/`** — a Discord channel bound to a permanent
   lead: inbound text *and* voice clips (OpenAI Whisper STT), the reply sent back
   in the same modality (TTS, OGG/Opus, no ffmpeg). Exercises `connectors`,
