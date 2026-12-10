@@ -293,6 +293,72 @@ function resolveDiscordContext(
   return { bot, channelId };
 }
 
+/** The `source` block of `team.read_inbox` (connectors v2 §4.4). */
+export interface InboxSource {
+  kind: string;
+  connector_id?: string;
+  connector_label?: string;
+  message_id?: string;
+  thread_id?: string;
+  thread_name?: string;
+  author_id?: string;
+  author?: string;
+  /** Pre-v2 alias, kept for prompts written against the Discord-only shape. */
+  discord_message_id?: string;
+}
+
+/**
+ * Project a mailbox message's external origin into the generic `source` block.
+ * Pure: exported for unit tests.
+ */
+export function projectInboxSource(
+  m: {
+    sourceKind?: string;
+    sourceMessageId?: string;
+    threadId?: string;
+    threadName?: string;
+    connectorId?: string;
+    authorId?: string;
+    authorName?: string;
+  },
+  labelOf: (connectorId: string) => string | undefined = () => undefined,
+): InboxSource {
+  const label = m.connectorId ? labelOf(m.connectorId) : undefined;
+  return {
+    kind: m.sourceKind ?? 'unknown',
+    ...(m.connectorId ? { connector_id: m.connectorId } : {}),
+    ...(label ? { connector_label: label } : {}),
+    ...(m.sourceMessageId ? { message_id: m.sourceMessageId } : {}),
+    ...(m.threadId ? { thread_id: m.threadId } : {}),
+    ...(m.threadName ? { thread_name: m.threadName } : {}),
+    ...(m.authorId ? { author_id: m.authorId } : {}),
+    ...(m.authorName ? { author: m.authorName } : {}),
+    ...(m.sourceKind === 'discord' && m.sourceMessageId
+      ? { discord_message_id: m.sourceMessageId }
+      : {}),
+  };
+}
+
+/** Label lookup for the calling team's connections (wired first, then the role). */
+function connectorLabelResolver(ctx: ToolContext): (connectorId: string) => string | undefined {
+  let roleLabels: Map<string, string> | null = null;
+  return (connectorId) => {
+    const wired = ctx.spawner.wiredConnection?.(ctx.orchestrator.id, connectorId);
+    if (wired) return wired.label;
+    if (!roleLabels) {
+      roleLabels = new Map();
+      try {
+        const roleId = ctx.orchestrator.roleId;
+        const role = roleId && ctx.spawner.roleStore ? ctx.spawner.roleStore.get(roleId) : null;
+        for (const c of role?.connectors ?? []) if (c.label) roleLabels.set(c.id, c.label);
+      } catch {
+        /* best-effort — a label is cosmetic */
+      }
+    }
+    return roleLabels.get(connectorId);
+  };
+}
+
 /**
  * Register all team-comms tools on a freshly-constructed `McpServer`.
  * `ctxResolver` returns the per-call ToolContext (a thunk because the same
@@ -425,16 +491,23 @@ export function registerTeamCommsTools(
                 lead_name: z.string(),
               })
               .optional(),
-            // Present only for messages originating from an external bridge
-            // (currently: Discord). Carries the native message id + thread
-            // context so the lead can address `discord.send_message` /
-            // `discord.create_thread` with the right snowflakes.
+            // Present only for messages originating from an external channel
+            // connector (Discord, Slack, any plugin type — connectors v2).
+            // Carries WHERE the message came from so the lead answers « au
+            // bon endroit »: copy `connector_id` into `connector.send`, and
+            // `message_id` / `thread_id` into `reply_to` / `thread_id`.
+            // `discord_message_id` is kept as an alias when kind is 'discord'.
             source: z
               .object({
-                kind: z.literal('discord'),
-                discord_message_id: z.string(),
+                kind: z.string(),
+                connector_id: z.string().optional(),
+                connector_label: z.string().optional(),
+                message_id: z.string().optional(),
                 thread_id: z.string().optional(),
                 thread_name: z.string().optional(),
+                author_id: z.string().optional(),
+                author: z.string().optional(),
+                discord_message_id: z.string().optional(),
               })
               .optional(),
           }),
@@ -467,6 +540,9 @@ export function registerTeamCommsTools(
           /* best-effort — db.write_failed already logged inside */
         }
       }
+      // Connection labels, resolved once per read from the LIVE wiring (then
+      // the role, for a connection unwired since the message arrived).
+      const labelOf = connectorLabelResolver(ctx);
       const messages = raw.map((m) => ({
         id: m.id,
         from: m.from,
@@ -481,15 +557,8 @@ export function registerTeamCommsTools(
               },
             }
           : {}),
-        ...(m.sourceKind === 'discord' && m.sourceMessageId
-          ? {
-              source: {
-                kind: 'discord' as const,
-                discord_message_id: m.sourceMessageId,
-                ...(m.threadId ? { thread_id: m.threadId } : {}),
-                ...(m.threadName ? { thread_name: m.threadName } : {}),
-              },
-            }
+        ...(m.sourceKind && (m.sourceMessageId || m.connectorId)
+          ? { source: projectInboxSource(m, labelOf) }
           : {}),
       }));
       logCall('team.read_inbox', ctx, true);
