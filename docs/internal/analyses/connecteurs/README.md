@@ -78,7 +78,18 @@ Le rapport Slack chiffre un **sous-ensemble minimal** de ce socle à ≈ 2 j (é
 4. Telegram (intégré), puis Mattermost et Matrix (plugins officiels).
 5. À la demande : Email, Teams, Google Chat, SMS, Signal, WhatsApp, iMessage, IRC, etc.
 
-## Décisions à prendre
+## Décisions prises (2026-12-10)
+
+- **Chaque connecteur est un plugin installable** (pas d'intégré pour les nouvelles plateformes, y compris Slack). Le socle doit donner aux plugins tout ce que le Discord intégré fait aujourd'hui de l'intérieur : envoi, réaction, fil, notifications système, approbations, origine des messages, liste blanche.
+  - Les plugins connecteurs officiels vivent dans `plugins/<nom>/` à la racine du dépôt (pas dans `examples/`). On les installe comme n'importe quel plugin (git + subdir, upload, dossier) ; ils ne sont pas compilés dans l'image.
+  - Discord reste intégré pendant le socle mais passe sur le contrat v2. Son extraction en plugin (`plugins/discord`) vient **après** Slack.
+- **Liste blanche** appliquée par l'hôte. Une nouvelle connexion refuse tout tant que personne n'est autorisé. Les connexions Discord existantes sont migrées avec `allowAll: true`, et l'UI affiche un avertissement.
+- **Approbations** postées sur toutes les connexions du rôle dont le réglage `approvals` est actif (actif par défaut). La première décision l'emporte ; les autres messages sont marqués réglés.
+- **Changement de jeton ou de config** appliqué à chaud aux équipes vivantes (recâblage différentiel).
+- **Outils MCP génériques** `connector.list/send/react/create_thread` avec `connector_id`. Les outils `discord.*` deviennent des alias dépréciés.
+- Le schéma de config reste plat (scalaires). La liste blanche est une chaîne séparée par des virgules.
+
+## Décisions à prendre (historique)
 
 - Liste blanche à **refus par défaut** pour les nouvelles connexions. Pour les connexions Discord existantes, conserver `allowAll: true` à la migration (avec un bandeau d'avertissement) ou durcir tout de suite ?
 - Approbations envoyées sur **toutes** les connexions du rôle, ou seulement sur une connexion « principale » ?
