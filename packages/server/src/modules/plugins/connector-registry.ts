@@ -88,9 +88,6 @@ export class V1ProviderAdapter implements ChannelConnectorProviderV2 {
   readonly capabilities: ConnectorCapabilities = { maxMessageLength: DEFAULT_MAX_MESSAGE_LENGTH };
   /** orchId → the ONE connectorId bound through this v1 provider. */
   private readonly bound = new Map<string, string>();
-  /** subKeys refused because the orch already holds a connection of this type. */
-  private readonly refused = new Set<string>();
-
   constructor(
     readonly type: string,
     readonly inner: ChannelConnectorProvider,
@@ -99,7 +96,6 @@ export class V1ProviderAdapter implements ChannelConnectorProviderV2 {
   async subscribe(b: ConnectorBinding, sub: PluginOrchSubscription): Promise<void> {
     const current = this.bound.get(b.orchId);
     if (current && current !== b.connectorId) {
-      this.refused.add(subKey(b.orchId, b.connectorId));
       log.warn({
         event: 'plugins.connector_v1_second_connection_refused',
         type: this.type,
@@ -108,15 +104,17 @@ export class V1ProviderAdapter implements ChannelConnectorProviderV2 {
         boundConnectorId: current,
         note: 'provider v1 mono-connexion — upgrade the plugin to contract v2',
       });
-      return;
+      // THROW (not a silent return): the registry then drops the binding and
+      // reports `error`, so the refused connection neither counts as live
+      // (no AMBIGUOUS_CONNECTOR) nor stays a phantom — and the next re-wire
+      // retries it once the first connection is gone.
+      throw new V1SecondConnectionError(this.type, current);
     }
     this.bound.set(b.orchId, b.connectorId);
-    this.refused.delete(subKey(b.orchId, b.connectorId));
     await this.inner.subscribeOrch(b.config, sub);
   }
 
   async unsubscribe(orchId: string, connectorId: string): Promise<void> {
-    this.refused.delete(subKey(orchId, connectorId));
     if (this.bound.get(orchId) !== connectorId) return;
     this.bound.delete(orchId);
     await this.inner.unsubscribeOrch(orchId);
@@ -125,13 +123,11 @@ export class V1ProviderAdapter implements ChannelConnectorProviderV2 {
   /** Blanket detach (destroy/hide/restart): v1 semantics, cheap when unknown. */
   async detachOrch(orchId: string): Promise<void> {
     this.bound.delete(orchId);
-    for (const k of [...this.refused]) if (k.startsWith(`${orchId}:`)) this.refused.delete(k);
     await this.inner.unsubscribeOrch(orchId);
   }
 
   async stopAll(): Promise<void> {
     this.bound.clear();
-    this.refused.clear();
     await this.inner.stopAll();
   }
 
@@ -151,8 +147,15 @@ export class V1ProviderAdapter implements ChannelConnectorProviderV2 {
   }
 
   status(orchId: string, connectorId: string): ConnectorStatus {
-    if (this.refused.has(subKey(orchId, connectorId))) return 'error';
     return this.bound.get(orchId) === connectorId ? 'ready' : 'unbound';
+  }
+}
+
+/** Raised by the v1 adapter for a second connection of the same type on one orch. */
+export class V1SecondConnectionError extends Error {
+  constructor(type: string, boundConnectorId: string) {
+    super(`provider v1 mono-connexion: '${type}' is already bound to ${boundConnectorId} on this team`);
+    this.name = 'V1SecondConnectionError';
   }
 }
 
@@ -253,6 +256,7 @@ export class ConnectorRegistry {
         if (cur !== entry) return;
         this.providers.delete(type);
         this.dropBindingsOfType(type);
+        for (const [k, f] of [...this.failed]) if (f.type === type) this.failed.delete(k);
         log.info({ event: 'plugins.connector_unregistered', type });
         void Promise.resolve()
           .then(() => wrapped.stopAll())
@@ -299,52 +303,152 @@ export class ConnectorRegistry {
   }
 
   /**
-   * Bind one connection of one orchestrator. Records the binding BEFORE the
-   * provider call (so an unsubscribe racing a slow subscribe still detaches
-   * it) and never throws: a provider failure is logged and the binding dropped.
+   * Per-key operation chains. Every provider call for one connection (or, for a
+   * v1 provider, for one `(orch, type)` — v1 has no connection id) runs AFTER
+   * the previous one on the same key, and immediately (synchronously) when the
+   * key is idle. This is what makes RESTART safe (B1): `unsubscribeAll(orch)`
+   * then `create()` under the same id issues unsubscribe-then-subscribe, and the
+   * stale unsubscribe can never run after — and destroy — the fresh binding.
    */
-  async subscribe(binding: ConnectorBinding, sub: PluginOrchSubscription): Promise<void> {
+  private readonly chains = new Map<string, Promise<unknown>>();
+  /**
+   * Generation per `orchId:connectorId`, bumped by every subscribe/unsubscribe.
+   * A queued subscribe whose generation moved on by the time it runs is
+   * dropped (a newer edit or an unsubscribe superseded it — I3).
+   */
+  private readonly gens = new Map<string, number>();
+  /** Connections whose last subscribe failed (provider threw / v1 refusal). */
+  private readonly failed = new Map<string, { type: string; error: string }>();
+
+  private chainKey(orchId: string, connectorId: string, type: string): string {
+    const reg = this.providers.get(type);
+    return reg && reg.provider instanceof V1ProviderAdapter
+      ? `${orchId}:@v1:${type}`
+      : subKey(orchId, connectorId);
+  }
+
+  /** Run `fn` after the pending operations of `key` (now, if none). Never rejects. */
+  private enqueue(key: string, fn: () => Promise<unknown>): Promise<void> {
+    const prev = this.chains.get(key);
+    const run = (): Promise<unknown> => {
+      try {
+        return Promise.resolve(fn()).catch(() => undefined);
+      } catch {
+        return Promise.resolve();
+      }
+    };
+    const next = prev ? prev.then(run, run) : run();
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.chains.set(key, settled);
+    void settled.then(() => {
+      if (this.chains.get(key) === settled) this.chains.delete(key);
+    });
+    return settled;
+  }
+
+  private bumpGen(key: string): number {
+    const g = (this.gens.get(key) ?? 0) + 1;
+    this.gens.set(key, g);
+    return g;
+  }
+
+  /**
+   * Bind one connection of one orchestrator. Records the binding at call time
+   * (so an unsubscribe racing a slow subscribe still detaches it), runs the
+   * provider call in the key's chain, and never throws. When the provider
+   * fails (throws — e.g. a refused second v1 connection) the binding is
+   * DROPPED and the connection reports `error`; a later re-wire retries it.
+   *
+   * `opts.isCurrent` is re-checked right before the provider call: the caller
+   * (Spawner) verifies the team still exists and runs, and that this is still
+   * the connection's current config — a superseded subscribe is skipped.
+   */
+  subscribe(
+    binding: ConnectorBinding,
+    sub: PluginOrchSubscription,
+    opts: { isCurrent?: () => boolean } = {},
+  ): Promise<void> {
     const reg = this.providers.get(binding.type);
-    if (!reg) return;
+    if (!reg) return Promise.resolve();
+    const key = subKey(binding.orchId, binding.connectorId);
     let m = this.bindings.get(binding.orchId);
     if (!m) {
       m = new Map();
       this.bindings.set(binding.orchId, m);
     }
     m.set(binding.connectorId, binding.type);
-    try {
-      await reg.provider.subscribe(binding, sub);
-    } catch (err) {
-      log.warn({
-        event: 'plugins.connector_subscribe_failed',
-        type: binding.type,
-        orchId: binding.orchId,
-        connectorId: binding.connectorId,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+    this.failed.delete(key);
+    const gen = this.bumpGen(key);
+    return this.enqueue(this.chainKey(binding.orchId, binding.connectorId, binding.type), async () => {
+      const stale = (this.gens.get(key) ?? 0) !== gen || this.providers.get(binding.type) !== reg;
+      let current = true;
+      try {
+        current = opts.isCurrent ? opts.isCurrent() : true;
+      } catch {
+        current = false;
+      }
+      if (stale || !current) {
+        // Superseded (newer edit / unsubscribe / provider swapped) or the team
+        // is gone: never bind. Drop the bookkeeping only if nothing newer owns it.
+        if ((this.gens.get(key) ?? 0) === gen) this.dropBinding(binding.orchId, binding.connectorId);
+        log.debug({ event: 'plugins.connector_subscribe_skipped', type: binding.type, orchId: binding.orchId, connectorId: binding.connectorId });
+        return;
+      }
+      try {
+        await reg.provider.subscribe(binding, sub);
+      } catch (err) {
+        if ((this.gens.get(key) ?? 0) === gen) {
+          this.dropBinding(binding.orchId, binding.connectorId);
+          this.failed.set(key, { type: binding.type, error: err instanceof Error ? err.message : String(err) });
+        }
+        log.warn({
+          event: 'plugins.connector_subscribe_failed',
+          type: binding.type,
+          orchId: binding.orchId,
+          connectorId: binding.connectorId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+  }
+
+  private dropBinding(orchId: string, connectorId: string): void {
+    const m = this.bindings.get(orchId);
+    m?.delete(connectorId);
+    if (m && m.size === 0) this.bindings.delete(orchId);
   }
 
   /** Detach ONE connection (differential re-wire). Best-effort, never throws. */
-  async unsubscribe(orchId: string, connectorId: string): Promise<void> {
-    const m = this.bindings.get(orchId);
-    const type = m?.get(connectorId);
-    m?.delete(connectorId);
-    if (m && m.size === 0) this.bindings.delete(orchId);
-    if (!type) return;
+  unsubscribe(orchId: string, connectorId: string): Promise<void> {
+    const key = subKey(orchId, connectorId);
+    const type = this.bindings.get(orchId)?.get(connectorId);
+    this.dropBinding(orchId, connectorId);
+    this.failed.delete(key);
+    this.bumpGen(key);
+    if (!type) return Promise.resolve();
     const reg = this.providers.get(type);
-    if (!reg) return;
-    try {
-      await reg.provider.unsubscribe(orchId, connectorId);
-    } catch (err) {
-      log.warn({
-        event: 'plugins.connector_unsubscribe_failed',
-        type,
-        orchId,
-        connectorId,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+    if (!reg) return Promise.resolve();
+    return this.enqueue(this.chainKey(orchId, connectorId, type), async () => {
+      try {
+        await reg.provider.unsubscribe(orchId, connectorId);
+      } catch (err) {
+        log.warn({
+          event: 'plugins.connector_unsubscribe_failed',
+          type,
+          orchId,
+          connectorId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+  }
+
+  /** Last subscribe failure of a connection, or null. */
+  failure(orchId: string, connectorId: string): string | null {
+    return this.failed.get(subKey(orchId, connectorId))?.error ?? null;
   }
 
   /** Is `(orchId, connectorId)` currently bound? */
@@ -361,6 +465,7 @@ export class ConnectorRegistry {
   /** Live status of one connection (`unbound` when not bound or unknown type). */
   status(orchId: string, connectorId: string, type: string): ConnectorStatus {
     const reg = this.providers.get(type);
+    if (reg && this.failed.has(subKey(orchId, connectorId))) return 'error';
     if (!reg || !this.isBound(orchId, connectorId)) return 'unbound';
     try {
       return reg.provider.status?.(orchId, connectorId) ?? 'ready';
@@ -372,23 +477,28 @@ export class ConnectorRegistry {
   /**
    * Detach `orchId` from EVERY connection (destroy / hide / restart). v1
    * providers additionally get the blanket `unsubscribeOrch(orchId)` they
-   * always got (cheap, and covers a subscribe still in flight). Best-effort.
+   * always got. The provider calls are issued NOW (synchronously when the key
+   * is idle — B1), each in its key's chain, so a subscribe issued right after
+   * (restart under the same id) always runs after them. Best-effort.
    */
-  async unsubscribeAll(orchId: string): Promise<void> {
+  unsubscribeAll(orchId: string): Promise<void> {
     const bound = this.boundConnectors(orchId);
     this.bindings.delete(orchId);
     const calls: Array<Promise<unknown>> = [];
+    for (const k of [...this.gens.keys()]) if (k.startsWith(`${orchId}:`)) this.bumpGen(k);
+    for (const k of [...this.failed.keys()]) if (k.startsWith(`${orchId}:`)) this.failed.delete(k);
     for (const { connectorId, type } of bound) {
       const reg = this.providers.get(type);
       if (!reg || reg.provider instanceof V1ProviderAdapter) continue;
-      calls.push(Promise.resolve().then(() => reg.provider.unsubscribe(orchId, connectorId)));
+      calls.push(this.enqueue(subKey(orchId, connectorId), () => reg.provider.unsubscribe(orchId, connectorId)));
     }
-    for (const reg of this.providers.values()) {
+    for (const [type, reg] of this.providers) {
       if (reg.provider instanceof V1ProviderAdapter) {
-        calls.push(Promise.resolve().then(() => (reg.provider as V1ProviderAdapter).detachOrch(orchId)));
+        const adapter = reg.provider;
+        calls.push(this.enqueue(`${orchId}:@v1:${type}`, () => adapter.detachOrch(orchId)));
       }
     }
-    await Promise.allSettled(calls);
+    return Promise.allSettled(calls).then(() => undefined);
   }
 }
 

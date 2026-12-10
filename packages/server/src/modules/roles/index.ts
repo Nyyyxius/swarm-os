@@ -763,7 +763,8 @@ export class RoleStore {
   }
 
   /**
-   * Subscribe to connector changes of ANY role (update or delete). The Spawner
+   * Subscribe to connector changes of ANY role (update only — a delete leaves
+   * live teams untouched). The Spawner
    * uses it for the differential hot re-wire of live teams (decision 4). The
    * listener runs synchronously after the write; a throw is logged and
    * swallowed so a listener can never fail the write.
@@ -973,10 +974,9 @@ export class RoleStore {
   }
 
   delete(id: string): boolean {
-    const had = this.get(id);
-    const ok = this.db.deleteRole(id);
-    if (ok && had && had.connectors.length > 0) this.fireConnectorsChanged(id);
-    return ok;
+    // No re-wire on delete: live teams keep their connections until they end
+    // (the UI promises "existing orchestrators are not affected" — M4).
+    return this.db.deleteRole(id);
   }
 
   /**

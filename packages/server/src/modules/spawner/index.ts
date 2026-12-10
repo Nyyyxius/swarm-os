@@ -239,11 +239,21 @@ export interface SpawnerDeps {
   skills?: SkillsSubsystem;
 }
 
+/**
+ * Live state of one subscription. `revoked` is set when the connection is
+ * unwired, re-bound or the team detached: the subscription object handed to
+ * the provider then passes no host gate any more (F2).
+ */
+interface ConnectionState {
+  connector: Connector;
+  revoked: boolean;
+}
+
 /** One wired connection of one orchestrator (see `Spawner.wired`). */
 interface WiredConnection {
   type: string;
   fingerprint: string;
-  state: { connector: Connector };
+  state: ConnectionState;
 }
 
 export class Spawner {
@@ -396,17 +406,18 @@ export class Spawner {
   private subscribeConnector(orch: Orchestrator, connector: Connector): void {
     const registry = this.connectorRegistry;
     if (!registry || !registry.has(connector.type)) return;
-    const state: { connector: Connector } = { connector };
+    const state: ConnectionState = { connector, revoked: false };
     let perOrch = this.wired.get(orch.id);
     if (!perOrch) {
       perOrch = new Map();
       this.wired.set(orch.id, perOrch);
     }
-    perOrch.set(connector.id, {
-      type: connector.type,
-      fingerprint: Spawner.connectorFingerprint(connector),
-      state,
-    });
+    // A previous subscription object for this connection is revoked: whatever
+    // a provider still holds of it no longer passes any host gate (F2).
+    const previous = perOrch.get(connector.id);
+    if (previous) previous.state.revoked = true;
+    const fingerprint = Spawner.connectorFingerprint(connector);
+    perOrch.set(connector.id, { type: connector.type, fingerprint, state });
     const sub = this.buildConnectorSubscription(orch, state);
     const binding = {
       orchId: orch.id,
@@ -415,7 +426,20 @@ export class Spawner {
       ...(connector.label ? { label: connector.label } : {}),
       config: connectorConfig(connector),
     };
-    void registry.subscribe(binding, sub).catch((err: unknown) => {
+    // Re-checked right before the provider call (the registry may queue it
+    // behind a pending unsubscribe): the team must still be THIS live
+    // orchestrator, this subscription not revoked, and the role's CURRENT
+    // config of the connection still the one being bound (I3).
+    const isCurrent = (): boolean => {
+      if (state.revoked) return false;
+      if (this.orchestrators.get(orch.id) !== orch) return false;
+      if (orch.status === 'stopped' || orch.status === 'failed') return false;
+      const roleId = orch.roleId;
+      if (!roleId || !this.roleStore) return true;
+      const now = this.roleStore.get(roleId)?.connectors.find((c) => c.id === connector.id);
+      return !!now && isConnectorEnabled(now) && Spawner.connectorFingerprint(now) === fingerprint;
+    };
+    void registry.subscribe(binding, sub, { isCurrent }).catch((err: unknown) => {
       log.warn({
         event: 'spawner.connector_subscribe_failed',
         orchId: orch.id,
@@ -433,7 +457,7 @@ export class Spawner {
    */
   private buildConnectorSubscription(
     orch: Orchestrator,
-    state: { connector: Connector },
+    state: ConnectionState,
   ): PluginOrchSubscription {
     const type = state.connector.type;
     const connectorId = state.connector.id;
@@ -466,9 +490,15 @@ export class Spawner {
       connectorType: type,
       ...(state.connector.label ? { label: state.connector.label } : {}),
       getLeadSessionId: () => orch.leadSessionId,
-      isAuthorAllowed: (authorId) => isAuthorAllowed(state.connector, authorId),
+      isAuthorAllowed: (authorId) => !state.revoked && isAuthorAllowed(state.connector, authorId),
       pushToLeadInbox: (content, meta) => {
         const c = state.connector;
+        // A revoked subscription (connection removed, disabled or re-bound)
+        // passes no gate at all, whatever the provider still holds (F2).
+        if (state.revoked) {
+          log.info({ event: 'spawner.connector_revoked_push', orchId: orch.id, connectorId });
+          return { delivered: false, reason: 'revoked' };
+        }
         // Host-enforced gates (decision 2): a provider cannot bypass them.
         if (!isConnectorInbound(c)) {
           log.debug({ event: 'spawner.connector_inbound_disabled', orchId: orch.id, connectorId });
@@ -540,11 +570,11 @@ export class Spawner {
       },
       // v2 unified resolver (reply | reaction | button). Approvals enabled
       // is decided per call (D9); the author must be allow-listed.
-      tryResolveApproval: (input) => (resolver ? resolver(input) : { consumed: false }),
+      tryResolveApproval: (input) => (resolver && !state.revoked ? resolver(input) : { consumed: false }),
       // P4 façade: a native reply on this connection resolves the matching
       // pending approval instead of landing in the lead inbox.
       tryConsumeApprovalReply: (input) => {
-        if (!resolver) return { consumed: false };
+        if (!resolver || state.revoked) return { consumed: false };
         const r = resolver({
           via: 'reply',
           messageId: input.referenceMessageId,
@@ -556,7 +586,7 @@ export class Spawner {
       },
       // P5 façade: ✅/♾️/❌ reactions on an approval card.
       tryConsumeApprovalReaction: (input) => {
-        if (!resolver) return { consumed: false };
+        if (!resolver || state.revoked) return { consumed: false };
         const r = resolver({
           via: 'reaction',
           messageId: input.messageId,
@@ -616,8 +646,11 @@ export class Spawner {
     } catch {
       role = null;
     }
+    // A DELETED role leaves its live teams as they are (the UI promises
+    // "existing orchestrators are not affected" — M4).
+    if (!role) return;
     const desired = new Map<string, Connector>();
-    for (const c of role?.connectors ?? []) if (isConnectorEnabled(c)) desired.set(c.id, c);
+    for (const c of role.connectors) if (isConnectorEnabled(c)) desired.set(c.id, c);
     for (const orch of this.listActive()) {
       if (orch.roleId !== roleId || orch.status !== 'running') continue;
       try {
@@ -625,6 +658,7 @@ export class Spawner {
         for (const [cid, w] of [...current]) {
           if (desired.has(cid)) continue;
           current.delete(cid);
+          w.state.revoked = true;
           void registry.unsubscribe(orch.id, cid);
           log.info({ event: 'spawner.connector_unwired', orchId: orch.id, connectorId: cid, type: w.type });
         }
@@ -635,12 +669,15 @@ export class Spawner {
             continue;
           }
           if (w) {
-            // Config changed: detach the old binding first, then re-subscribe.
+            // Config changed, or the previous subscribe failed (e.g. a refused
+            // second v1 connection whose sibling is now gone — I5): detach,
+            // then re-subscribe the CURRENT config. The registry runs both in
+            // order on this connection's chain, and re-checks `isCurrent`
+            // before binding, so a later edit or a destroy always wins (I3).
+            w.state.revoked = true;
             current.delete(cid);
-            void registry
-              .unsubscribe(orch.id, cid)
-              .then(() => this.subscribeConnector(orch, c))
-              .catch(() => undefined);
+            void registry.unsubscribe(orch.id, cid);
+            this.subscribeConnector(orch, c);
             log.info({ event: 'spawner.connector_rewired', orchId: orch.id, connectorId: cid, type: c.type });
             continue;
           }
@@ -721,6 +758,7 @@ export class Spawner {
    * back-compat path where only a pool was injected.
    */
   private unsubscribeConnectors(orchId: string): void {
+    for (const w of this.wired.get(orchId)?.values() ?? []) w.state.revoked = true;
     this.wired.delete(orchId);
     if (this.connectorRegistry) {
       void this.connectorRegistry.unsubscribeAll(orchId);

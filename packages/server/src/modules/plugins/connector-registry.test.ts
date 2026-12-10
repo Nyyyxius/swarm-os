@@ -177,6 +177,9 @@ describe('ConnectorRegistry — contract v2 bindings', () => {
     expect(p.subscribed[0]!.config).toEqual({ channel: 'cn_a' });
     expect(reg.status('o1', 'cn_a', 'v1')).toBe('ready');
     expect(reg.status('o1', 'cn_b', 'v1')).toBe('error');
+    // The refused one leaves NO phantom binding (it must not count as live — I5).
+    expect(reg.isBound('o1', 'cn_b')).toBe(false);
+    expect(reg.failure('o1', 'cn_b')).toMatch(/mono-connexion/);
     expect(reg.info('v1')).toMatchObject({ apiVersion: 1 });
     // Unsubscribing the refused one does not detach the bound one.
     await reg.unsubscribe('o1', 'cn_b');
@@ -224,3 +227,76 @@ describe('ConnectorRegistry — contract v2 bindings', () => {
   });
 });
 
+describe('ConnectorRegistry — post-review races (B1, I5)', () => {
+  function v1Recorder() {
+    const bound = new Map<string, unknown>();
+    const p: ChannelConnectorProvider = {
+      async subscribeOrch(_cfg, s) {
+        bound.set(s.orchestratorId, s);
+      },
+      async unsubscribeOrch(orchId) {
+        // A real plugin awaits I/O before forgetting the binding.
+        await new Promise((r) => setTimeout(r, 5));
+        bound.delete(orchId);
+      },
+      async stopAll() {
+        bound.clear();
+      },
+    };
+    return { bound, p };
+  }
+
+  it('v1: RESTART (unsubscribeAll then subscribe, same tick) keeps the fresh plugin binding', async () => {
+    const { bound, p } = v1Recorder();
+    const reg = new ConnectorRegistry();
+    reg.register('slack', p, { label: 'Slack', schema: null });
+    await reg.subscribe(binding('o1', 'c1', 'slack'), fakeSub('o1', 'c1'));
+    expect(bound.has('o1')).toBe(true);
+    void reg.unsubscribeAll('o1');
+    void reg.subscribe(binding('o1', 'c1', 'slack'), fakeSub('o1', 'c1'));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(bound.has('o1')).toBe(true);
+    expect(reg.isBound('o1', 'c1')).toBe(true);
+    expect(reg.status('o1', 'c1', 'slack')).toBe('ready');
+  });
+
+  it('v1: the refused second connection is wired once the first one is removed', async () => {
+    const { bound, p } = v1Recorder();
+    const reg = new ConnectorRegistry();
+    reg.register('slack', p, { label: 'Slack', schema: null });
+    await reg.subscribe(binding('o1', 'cn_a', 'slack'), fakeSub('o1', 'cn_a'));
+    await reg.subscribe(binding('o1', 'cn_b', 'slack'), fakeSub('o1', 'cn_b'));
+    expect(reg.status('o1', 'cn_b', 'slack')).toBe('error');
+    // The spawner's re-wire: drop A, retry B (same tick).
+    void reg.unsubscribe('o1', 'cn_a');
+    void reg.subscribe(binding('o1', 'cn_b', 'slack'), fakeSub('o1', 'cn_b'));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(bound.has('o1')).toBe(true);
+    expect(reg.status('o1', 'cn_b', 'slack')).toBe('ready');
+    expect(reg.boundConnectors('o1').map((b) => b.connectorId)).toEqual(['cn_b']);
+  });
+
+  it('a queued subscribe superseded before it runs never reaches the provider', async () => {
+    const reg = new ConnectorRegistry();
+    const p = new FakeV2();
+    let release!: () => void;
+    p.unsubscribe = () => new Promise<void>((r) => (release = r));
+    reg.register('chat', p, { label: 'Chat', schema: null });
+    await reg.subscribe(binding('o1', 'c1', 'chat'), fakeSub('o1', 'c1'));
+    void reg.unsubscribe('o1', 'c1'); // slow
+    void reg.subscribe({ ...binding('o1', 'c1', 'chat'), config: { v: 'old' } }, fakeSub('o1', 'c1'));
+    void reg.subscribe({ ...binding('o1', 'c1', 'chat'), config: { v: 'new' } }, fakeSub('o1', 'c1'));
+    release();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(p.subs.get('o1:c1')?.config).toEqual({ v: 'new' });
+  });
+
+  it('isCurrent=false skips the bind and drops the binding', async () => {
+    const reg = new ConnectorRegistry();
+    const p = new FakeV2();
+    reg.register('chat', p, { label: 'Chat', schema: null });
+    await reg.subscribe(binding('o1', 'c1', 'chat'), fakeSub('o1', 'c1'), { isCurrent: () => false });
+    expect(p.subs.size).toBe(0);
+    expect(reg.isBound('o1', 'c1')).toBe(false);
+  });
+});

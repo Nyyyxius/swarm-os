@@ -387,7 +387,7 @@ export interface ConnectorInboundMeta {
 
 export interface ConnectorPushResult {
   delivered: boolean;
-  reason?: 'not_allowed' | 'inbound_disabled' | 'no_lead' | 'error';
+  reason?: 'not_allowed' | 'inbound_disabled' | 'no_lead' | 'revoked' | 'error';
 }
 
 /** Unified approval decision coming back from a channel (reply, reaction or button). */

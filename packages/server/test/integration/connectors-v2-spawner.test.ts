@@ -45,7 +45,7 @@ class RecordingV2 implements ChannelConnectorProviderV2 {
   }
 }
 
-const flush = () => new Promise((r) => setTimeout(r, 20));
+const flush = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 
 function conn(id: string, config: Record<string, unknown>, extra: Partial<Connector> = {}): Connector {
   return { id, type: 'chat', config, access: { allowAll: true }, ...extra };
@@ -221,5 +221,117 @@ describe('spawner — system notifications fan out to the role connections (step
       message: 'bye',
     });
     expect(notified.sort()).toEqual(['cn_n1', 'cn_n2']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Post-review races (I3 / security M2, F2, M4)
+// ---------------------------------------------------------------------------
+
+class SlowUnsub extends RecordingV2 {
+  override async unsubscribe(orchId: string, connectorId: string): Promise<void> {
+    await new Promise((r) => setTimeout(r, 80));
+    await super.unsubscribe(orchId, connectorId);
+  }
+}
+
+describe('spawner — hot re-wire races', () => {
+  it('two quick edits: the LATEST config and allow-list win (no stale re-subscribe)', async () => {
+    const p = new SlowUnsub();
+    stack.connectorRegistry.register('chat', p, { label: 'Chat', schema: null });
+    const c0 = conn('cn_race000001', { ch: 'A' });
+    const role = roleStore.create({ label: 'r', connectors: [c0] });
+    const orchId = createTeam(role.id);
+    await flush();
+    roleStore.update(role.id, { connectors: [{ ...c0, config: { ch: 'B' } }] });
+    roleStore.update(role.id, { connectors: [{ ...c0, config: { ch: 'B' }, access: { allowedUserIds: 'alice' } }] });
+    await new Promise((r) => setTimeout(r, 250));
+    const live = stack.spawner.wiredConnection(orchId, c0.id)!;
+    expect(live.access).toEqual({ allowedUserIds: 'alice' });
+    const s = p.subs.get(c0.id)!;
+    expect(s.b.config).toEqual({ ch: 'B' });
+    expect(s.sub.pushToLeadInbox('hi', { authorId: 'mallory' })).toEqual({ delivered: false, reason: 'not_allowed' });
+  });
+
+  it('a team destroyed while a re-wire unsubscribe is pending is never re-subscribed', async () => {
+    const p = new SlowUnsub();
+    stack.connectorRegistry.register('chat', p, { label: 'Chat', schema: null });
+    const c0 = conn('cn_dead000001', { ch: 'A' });
+    const role = roleStore.create({ label: 'r', connectors: [c0] });
+    const orchId = createTeam(role.id);
+    await flush();
+    roleStore.update(role.id, { connectors: [{ ...c0, config: { ch: 'B' } }] });
+    stack.spawner.destroy(orchId);
+    await new Promise((r) => setTimeout(r, 250));
+    expect(p.subs.size).toBe(0);
+    expect(stack.connectorRegistry.isBound(orchId, c0.id)).toBe(false);
+  });
+
+  it('a revoked subscription object passes no host gate (disabled connection, buggy provider)', async () => {
+    let kept: PluginOrchSubscription | null = null;
+    const p = new RecordingV2();
+    const origSub = p.subscribe.bind(p);
+    p.subscribe = async (b, s) => {
+      kept = s;
+      await origSub(b, s);
+    };
+    p.unsubscribe = async () => {
+      /* buggy plugin: keeps listening */
+    };
+    stack.connectorRegistry.register('chat', p, { label: 'Chat', schema: null });
+    const c0 = conn('cn_revk000001', {});
+    const role = roleStore.create({ label: 'r', connectors: [c0] });
+    createTeam(role.id);
+    await flush();
+    roleStore.update(role.id, { connectors: [{ ...c0, enabled: false, access: {} }] });
+    await flush();
+    const s = kept as unknown as PluginOrchSubscription;
+    expect(s.pushToLeadInbox('x', { authorId: 'mallory' })).toEqual({ delivered: false, reason: 'revoked' });
+    expect(s.isAuthorAllowed!('mallory')).toBe(false);
+    expect(s.tryResolveApproval!({ via: 'reply', messageId: 'm', text: 'oui' })).toEqual({ consumed: false });
+  });
+
+  it('deleting the role leaves the live team connected (M4)', async () => {
+    const p = new RecordingV2();
+    stack.connectorRegistry.register('chat', p, { label: 'Chat', schema: null });
+    const role = roleStore.create({ label: 'r', connectors: [conn('cn_keep000002', {})] });
+    const orchId = createTeam(role.id);
+    await flush();
+    roleStore.delete(role.id);
+    await flush();
+    expect(p.subs.has('cn_keep000002')).toBe(true);
+    expect(stack.connectorRegistry.isBound(orchId, 'cn_keep000002')).toBe(true);
+  });
+});
+
+describe('spawner — v1 mono-connection (I5)', () => {
+  it('the refused second v1 connection takes over when the first is removed', async () => {
+    const bound = new Map<string, Record<string, unknown>>();
+    stack.connectorRegistry.register(
+      'legacy',
+      {
+        async subscribeOrch(cfg, s) {
+          bound.set(s.orchestratorId, cfg);
+        },
+        async unsubscribeOrch(orchId) {
+          bound.delete(orchId);
+        },
+        async stopAll() {},
+      },
+      { label: 'Legacy', schema: null },
+    );
+    const a: Connector = { id: 'cn_lega000001', type: 'legacy', config: { n: 'A' }, access: { allowAll: true } };
+    const b: Connector = { id: 'cn_legb000001', type: 'legacy', config: { n: 'B' }, access: { allowAll: true } };
+    const role = roleStore.create({ label: 'r', connectors: [a, b] });
+    const orchId = createTeam(role.id);
+    await flush();
+    expect(bound.get(orchId)).toEqual({ n: 'A' });
+    expect(stack.connectorRegistry.status(orchId, b.id, 'legacy')).toBe('error');
+    expect(stack.connectorRegistry.isBound(orchId, b.id)).toBe(false);
+
+    roleStore.update(role.id, { connectors: [b] });
+    await flush(60);
+    expect(bound.get(orchId)).toEqual({ n: 'B' });
+    expect(stack.connectorRegistry.status(orchId, b.id, 'legacy')).toBe('ready');
   });
 });

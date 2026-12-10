@@ -639,7 +639,7 @@ export interface ConnectorInboundMeta {
 
 export interface ConnectorPushResult {
   delivered: boolean;
-  reason?: 'not_allowed' | 'inbound_disabled' | 'no_lead' | 'error';
+  reason?: 'not_allowed' | 'inbound_disabled' | 'no_lead' | 'revoked' | 'error';
 }
 
 export interface ApprovalDecisionInput {

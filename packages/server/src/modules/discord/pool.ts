@@ -41,6 +41,21 @@ export class DiscordBotPool {
    * brand-new token share one Gateway connection attempt instead of racing.
    */
   private readonly starting = new Map<string, Promise<DiscordBotService | null>>();
+  /**
+   * Generation per subscription key, bumped by every subscribe / unsubscribe
+   * (I4). A subscribe that awaited a Gateway start and finds its generation
+   * moved on (unsubscribed, or re-subscribed on another token meanwhile) does
+   * NOT register — no leaked reference, no phantom second bot on one key.
+   */
+  private readonly keyGen = new Map<string, number>();
+  /** token → number of subscribes currently awaiting that token's start. */
+  private readonly pendingByToken = new Map<string, number>();
+
+  private bump(key: string): number {
+    const g = (this.keyGen.get(key) ?? 0) + 1;
+    this.keyGen.set(key, g);
+    return g;
+  }
 
   /**
    * Start (or reuse) the bot for `token` and register `sub` against it.
@@ -50,10 +65,29 @@ export class DiscordBotPool {
    */
   async subscribeOrch(token: string, sub: OrchSubscription): Promise<DiscordBotService | null> {
     const key = poolKey(sub.orchestratorId, sub.connectorId);
+    const gen = this.bump(key);
     const previous = this.keyToken.get(key);
     if (previous && previous !== token) await this.releaseKey(key);
-    const bot = await this.getOrStart(token);
+    this.pendingByToken.set(token, (this.pendingByToken.get(token) ?? 0) + 1);
+    let bot: DiscordBotService | null;
+    try {
+      bot = await this.getOrStart(token);
+    } finally {
+      const n = (this.pendingByToken.get(token) ?? 1) - 1;
+      if (n > 0) this.pendingByToken.set(token, n);
+      else this.pendingByToken.delete(token);
+    }
     if (!bot) return null;
+    if ((this.keyGen.get(key) ?? 0) !== gen) {
+      // Superseded while the Gateway was starting: never register. If nobody
+      // else holds or awaits this bot, stop it instead of leaving it running.
+      log.info({ event: 'discord.pool.subscribe_superseded', orchId: sub.orchestratorId, connectorId: sub.connectorId });
+      await this.stopIfUnused(token);
+      return null;
+    }
+    // A key already registered on this very token (re-subscribe): release it
+    // first so the bot keeps exactly one subscription for the key.
+    if (this.keyToken.get(key) === token) this.pool.get(token)?.unsubscribeOrchestrator(sub.orchestratorId, sub.connectorId);
     bot.subscribeOrchestrator(sub);
     let set = this.refs.get(token);
     if (!set) {
@@ -72,9 +106,25 @@ export class DiscordBotPool {
     return bot;
   }
 
-  /** Detach ONE connection of an orch (connectors v2). */
+  /** Detach ONE connection of an orch (connectors v2). Also cancels a pending start. */
   async unsubscribe(orchId: string, connectorId: string): Promise<void> {
-    await this.releaseKey(poolKey(orchId, connectorId));
+    const key = poolKey(orchId, connectorId);
+    this.bump(key);
+    await this.releaseKey(key);
+  }
+
+  /** Stop + drop `token`'s bot when no subscription holds it and none awaits it. */
+  private async stopIfUnused(token: string): Promise<void> {
+    if ((this.refs.get(token)?.size ?? 0) > 0 || (this.pendingByToken.get(token) ?? 0) > 0) return;
+    const bot = this.pool.get(token);
+    if (!bot) return;
+    this.pool.delete(token);
+    this.refs.delete(token);
+    try {
+      await bot.stop();
+    } catch (err) {
+      log.warn({ event: 'discord.pool.bot_stop_failed', error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   /**
@@ -83,6 +133,7 @@ export class DiscordBotPool {
    * on that token will reopen a fresh Gateway connection.
    */
   async unsubscribeOrch(orchId: string): Promise<void> {
+    for (const k of [...this.keyGen.keys()]) if (k.startsWith(`${orchId}:`)) this.bump(k);
     const keys = [...this.keyToken.keys()].filter((k) => k.startsWith(`${orchId}:`));
     for (const k of keys) await this.releaseKey(k);
   }
@@ -98,7 +149,7 @@ export class DiscordBotPool {
     this.keyToken.delete(key);
     const set = this.refs.get(token);
     set?.delete(key);
-    if (set && set.size === 0) {
+    if (set && set.size === 0 && (this.pendingByToken.get(token) ?? 0) === 0) {
       this.refs.delete(token);
       this.pool.delete(token);
       log.info({ event: 'discord.pool.bot_stopping_last_unsubscribed' });
@@ -149,6 +200,8 @@ export class DiscordBotPool {
     this.refs.clear();
     this.keyToken.clear();
     this.starting.clear();
+    // Cancel every in-flight subscribe (they will find their generation moved).
+    for (const k of [...this.keyGen.keys()]) this.bump(k);
     await Promise.allSettled(
       bots.map(async (bot) => {
         try {
