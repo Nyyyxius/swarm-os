@@ -631,7 +631,10 @@ thread_name, author_id, author }` so the lead answers in the right place.
 (`connector_id` optional when the team has a single connection able to post,
 `AMBIGUOUS_CONNECTOR` otherwise), `connector.react` and `connector.create_thread`.
 Long text is **chunked by the host** at `capabilities.maxMessageLength` (never
-inside an open code fence) — `send` always receives a text that fits. Platform-
+inside an open code fence) — `send` always receives a text that fits. If a
+chunk fails after others were posted, the agent gets the ids already posted
+and where the rest starts; a provider that splits a text further should refuse
+the same way (`plugins/slack`: `SLACK_PARTIAL_SEND`). Platform-
 specific extras (file upload, Block Kit…) remain your own MCP tools
 (`<plugin>.<tool>`). The legacy `discord.*` tools are deprecated aliases.
 
@@ -653,6 +656,9 @@ approve_always, deny], summary, orchestratorName, sessionName }`. A connection
 with `inbound: false` receives `render: 'none'` (informational card, no
 controls) and the host refuses any decision coming from it. Carry
 `approvalId` (or rely on the returned card `messageId`) in your button payload.
+When a button or reaction decision passes BOTH `approvalId` and `messageId`,
+`messageId` must be the id `postApproval` returned on THIS connection (two
+connections of a team may carry the same approval on one channel).
 Report every decision with `sub.tryResolveApproval({ via, messageId |
 approvalId, text?, emoji?, actionId?, authorId, authorName })`: the host checks
 the card belongs to this connection, refuses an author outside the allow-list

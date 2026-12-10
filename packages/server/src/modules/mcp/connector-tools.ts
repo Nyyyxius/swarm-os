@@ -199,12 +199,25 @@ export async function sendOnConnection(
   const messageIds: string[] = [];
   let threadId = opts.threadId;
   for (let i = 0; i < chunks.length; i++) {
-    const res = await t.provider.send(orchId, t.connector.id, {
-      text: chunks[i]!,
-      ...(threadId ? { threadId } : {}),
-      // Only the first chunk is a native reply; the rest follow it.
-      ...(i === 0 && opts.replyTo ? { replyTo: opts.replyTo } : {}),
-    });
+    let res: Awaited<ReturnType<typeof t.provider.send>>;
+    try {
+      res = await t.provider.send(orchId, t.connector.id, {
+        text: chunks[i]!,
+        ...(threadId ? { threadId } : {}),
+        // Only the first chunk is a native reply; the rest follow it.
+        ...(i === 0 && opts.replyTo ? { replyTo: opts.replyTo } : {}),
+      });
+    } catch (err) {
+      if (messageIds.length === 0) throw err;
+      // Some chunks are already in the channel: say which, and where the
+      // unposted rest starts, so the agent resends only the rest.
+      const rest = chunks[i]!.replace(/\s+/g, ' ').trim();
+      throw new Error(
+        `${messageIds.length}/${chunks.length} chunk(s) already posted (message ids: ${messageIds.join(', ')}) — ` +
+          `do NOT resend them; resend only the rest, which starts with: «${rest.slice(0, 120)}${rest.length > 120 ? '…' : ''}». ` +
+          `Cause: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
     if (!res || !res.messageId) {
       throw new Error(
         messageIds.length > 0
@@ -282,7 +295,7 @@ export function registerConnectorTools(server: McpServer, ctxResolver: () => Too
     {
       title: 'Post a message on an external channel connection (lead, or worker in a thread)',
       description:
-        "Posts `text` on one of this team's connections. `connector_id` comes from `team.read_inbox` (`source.connector_id`) or `connector.list`; it may be omitted when the team has a single connection able to post (otherwise AMBIGUOUS_CONNECTOR lists the ids). `thread_id` posts inside that thread (use `source.thread_id`); `reply_to` attaches a native reply to that message (use `source.message_id`). Text longer than the platform limit is split automatically. The lead may post anywhere; a WORKER may post ONLY inside a thread. Errors: PERMISSION_DENIED, NO_CONNECTOR, UNKNOWN_CONNECTOR, AMBIGUOUS_CONNECTOR, UNSUPPORTED_CAPABILITY, CONNECTOR_SEND_FAILED.",
+        "Posts `text` on one of this team's connections. `connector_id` comes from `team.read_inbox` (`source.connector_id`) or `connector.list`; it may be omitted when the team has a single connection able to post (otherwise AMBIGUOUS_CONNECTOR lists the ids). `thread_id` posts inside that thread (use `source.thread_id`); `reply_to` attaches a native reply to that message (use `source.message_id`). Text longer than the platform limit is split automatically; if a split send fails midway, the error lists the chunks already posted (ids) and where the unposted rest starts — resend ONLY the rest. The lead may post anywhere; a WORKER may post ONLY inside a thread. Errors: PERMISSION_DENIED, NO_CONNECTOR, UNKNOWN_CONNECTOR, AMBIGUOUS_CONNECTOR, UNSUPPORTED_CAPABILITY, CONNECTOR_SEND_FAILED.",
       inputSchema: {
         connector_id: z.string().optional(),
         text: z.string().min(1).max(CONNECTOR_SEND_MAX_CHARS),

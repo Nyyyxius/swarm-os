@@ -105,6 +105,21 @@ describe('connector.send', () => {
     expect(provider.sent[1]!.m.replyTo).toBeUndefined();
   });
 
+  it('a send that fails after some chunks says which are posted and where the rest starts', async () => {
+    const { handlers, provider } = await setup([conn('cn_one')]);
+    const orig = provider.send.bind(provider);
+    provider.send = async (o: string, cid: string, m: ConnectorSendInput) => {
+      if (provider.sent.length >= 1) throw new Error('rate limited');
+      return orig(o, cid, m);
+    };
+    const text = `${'a'.repeat(80)}
+
+${'b'.repeat(80)}`;
+    await expect(handlers.get('connector.send')!({ text })).rejects.toThrow(
+      /CONNECTOR_SEND_FAILED: 1\/2 chunk\(s\) already posted \(message ids: m1\).*resend only the rest, which starts with: «b{80}».*rate limited/,
+    );
+  });
+
   it('AMBIGUOUS_CONNECTOR with several connections and no connector_id', async () => {
     const { handlers } = await setup([conn('cn_a', 'ops'), conn('cn_b', 'dev')]);
     await expect(handlers.get('connector.send')!({ text: 'hi' })).rejects.toThrow(/AMBIGUOUS_CONNECTOR.*cn_a.*cn_b/);
