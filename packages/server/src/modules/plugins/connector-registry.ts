@@ -625,7 +625,8 @@ export class ConnectorRegistry {
     const fn = (provider as { failure?: (o: string, c: string) => string | null } | undefined)?.failure;
     if (typeof fn !== 'function') return null;
     try {
-      return fn.call(provider, orchId, connectorId) ?? null;
+      const why: unknown = fn.call(provider, orchId, connectorId);
+      return typeof why === 'string' && why.length > 0 ? why : null;
     } catch {
       return null;
     }

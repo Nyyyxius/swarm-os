@@ -745,8 +745,9 @@ export class Spawner {
         const st = isConnectorEnabled(c) ? registry.status(orch.id, c.id, c.type) : 'unbound';
         entry.statuses[st] = (entry.statuses[st] ?? 0) + 1;
         if (st === 'error') {
-          const why = registry.failure(orch.id, c.id);
-          if (why) errors.add(why.slice(0, 300));
+          // A plugin's `failure()` is untrusted data: only a non-empty string counts.
+          const why: unknown = registry.failure(orch.id, c.id);
+          if (typeof why === 'string' && why.length > 0) errors.add(why.slice(0, 300));
         }
       }
       if (errors.size > 0) entry.errors = [...errors].slice(0, 3);

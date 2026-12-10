@@ -163,6 +163,20 @@ export class ConnectorCallFailedError extends Error {
   }
 }
 
+/**
+ * The only calls a plugin may REFUSE without a crash being charged: the ones
+ * that carry ids an agent handed over (docs/plugins.md §6.5). A throw from any
+ * other method (subscribe, notify, postApproval…) stays a crash.
+ */
+const REFUSABLE_CONNECTOR_METHODS: ReadonlySet<string> = new Set(['send', 'react', 'createThread']);
+/** A refusal message reaches an agent: bounded. */
+const MAX_REFUSAL_MESSAGE = 500;
+
+function boundRefusalMessage(msg: unknown): string {
+  const s = typeof msg === 'string' && msg.length > 0 ? msg : 'refused by the connector';
+  return s.length > MAX_REFUSAL_MESSAGE ? `${s.slice(0, MAX_REFUSAL_MESSAGE - 1)}…` : s;
+}
+
 /** A plugin connector refused the call on purpose (`connectorRefusal: true`); carries its message. */
 export class ConnectorRefusedError extends Error {
   constructor(message: string) {
@@ -207,7 +221,7 @@ export function guardConnectorProvider(
             // A deliberate refusal (e.g. THREAD_NOT_IN_CHANNEL for a forged
             // id) is an answer, not a crash: never charged to the quarantine
             // counter, and its message reaches the caller (the agent).
-            if (isConnectorRefusal(err)) {
+            if (REFUSABLE_CONNECTOR_METHODS.has(m) && isConnectorRefusal(err)) {
               refusal = err;
               return undefined;
             }
@@ -215,7 +229,7 @@ export function guardConnectorProvider(
           }
         })(),
       );
-      if (refusal) throw new ConnectorRefusedError((refusal as Error).message);
+      if (refusal) throw new ConnectorRefusedError(boundRefusalMessage((refusal as Error).message));
       if (!completed) throw new ConnectorCallFailedError(m);
       return value;
     };

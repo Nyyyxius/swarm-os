@@ -210,6 +210,68 @@ describe('connectors.register — contract v2 generic forwarding', () => {
     expect(registry.get('chat')!.failure!('o1', 'cn')).toBeNull();
   });
 
+  it('a `failure` that returns a non-string is ignored (never breaks the status route)', async () => {
+    const registry = new ConnectorRegistry();
+    const api = buildApi(['connectors'], recordingGuard([]), registry);
+    api.connectors.register('chat', {
+      apiVersion: 2,
+      capabilities: { maxMessageLength: 2000 },
+      subscribe: async () => {},
+      unsubscribe: async () => {},
+      stopAll: async () => {},
+      send: async () => null,
+      status: () => 'error',
+      failure: (() => ({ boom: 1 })) as unknown as () => string,
+    });
+    await registry.subscribe(
+      { orchId: 'o1', connectorId: 'cn', type: 'chat', config: {} },
+      { orchestratorId: 'o1', getLeadSessionId: () => null, pushToLeadInbox: () => ({ delivered: false }), notifyLead: () => {} },
+    );
+    expect(registry.failure('o1', 'cn')).toBeNull();
+  });
+
+  it('a refusal is honoured ONLY on send / react / createThread, and its message is bounded', async () => {
+    const registry = new ConnectorRegistry();
+    const charged: string[] = [];
+    const counting: PluginGuard = <A extends unknown[]>(h: string, fn: (...a: A) => unknown) =>
+      (...a: A): unknown => {
+        try {
+          const r = fn(...a);
+          return r instanceof Promise
+            ? r.catch(() => {
+                charged.push(h);
+                return undefined;
+              })
+            : r;
+        } catch {
+          charged.push(h);
+          return undefined;
+        }
+      };
+    const api = buildApi(['connectors'], counting, registry);
+    const refuse = (msg: string) => Object.assign(new Error(msg), { connectorRefusal: true });
+    api.connectors.register('chat', {
+      apiVersion: 2,
+      capabilities: { maxMessageLength: 2000 },
+      subscribe: async () => {},
+      unsubscribe: async () => {},
+      stopAll: async () => {},
+      send: async () => {
+        throw refuse(`THREAD_NOT_IN_CHANNEL: ${'x'.repeat(2000)}`);
+      },
+      postApproval: async () => {
+        throw refuse('NOT_A_REFUSABLE_CALL');
+      },
+    });
+    const guarded = registry.get('chat')!;
+    const err = await guarded.send('o1', 'cn', { text: 'x' }).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message.length).toBeLessThanOrEqual(500);
+    expect((err as Error).message).toMatch(/^THREAD_NOT_IN_CHANNEL: /);
+    await expect(guarded.postApproval!('o1', 'cn', {} as never)).rejects.toThrow(/plugin connector postApproval failed/);
+    expect(charged).toEqual(['connector.postApproval']);
+  });
+
   it('a deliberate refusal (`connectorRefusal: true`) reaches the caller verbatim and is NOT charged as a crash', async () => {
     const registry = new ConnectorRegistry();
     const charged: string[] = [];
