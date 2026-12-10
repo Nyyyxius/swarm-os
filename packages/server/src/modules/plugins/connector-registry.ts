@@ -455,6 +455,7 @@ export class ConnectorRegistry {
     // A newer subscribe of the connection owns the provider state from now on:
     // an older timed-out subscribe finishing late must not tear it down.
     this.lateSubscribes.delete(key);
+    this.latestSubscribe.set(key, { binding, sub, opts });
     return this.enqueue(this.chainKey(binding.orchId, binding.connectorId, binding.type), async () => {
       const stale = (this.gens.get(key) ?? 0) !== gen || this.providers.get(binding.type) !== reg;
       let current = true;
@@ -510,6 +511,12 @@ export class ConnectorRegistry {
   /** Timed-out subscribes still running: key → generation of that subscribe. */
   private readonly lateSubscribes = new Map<string, number>();
 
+  /** Last subscribe request of each connection (to re-apply it after a late, superseded bind). */
+  private readonly latestSubscribe = new Map<
+    string,
+    { binding: ConnectorBinding; sub: PluginOrchSubscription; opts: { isCurrent?: () => boolean } }
+  >();
+
   /**
    * A subscribe that timed out has finally settled. Unless a newer subscribe
    * of the connection took over meanwhile, ask the provider to drop whatever
@@ -524,11 +531,28 @@ export class ConnectorRegistry {
     resolved: boolean,
   ): void {
     if (this.lateSubscribes.get(key) !== gen) {
+      // Fourth review R2: a NEWER subscribe of the connection ran meanwhile,
+      // and this old one may have landed after it in the provider (overwriting
+      // it). Last generation must win: once the chain is free, drop whatever
+      // the provider holds for the connection, then re-apply the CURRENT
+      // subscribe if the connection is (still) bound.
       log.warn({
         event: 'plugins.connector_late_subscribe_superseded',
         type: binding.type,
         orchId: binding.orchId,
         connectorId: binding.connectorId,
+        note: 'late bind after a newer subscribe — re-applying the current one',
+      });
+      void this.enqueue(this.chainKey(binding.orchId, binding.connectorId, binding.type), async () => {
+        if (this.lateSubscribes.has(key)) return; // a newer timed-out subscribe settles it itself
+        await this.withOpTimeout(
+          Promise.resolve().then(() => reg.provider.unsubscribe(binding.orchId, binding.connectorId)),
+          'late cleanup unsubscribe',
+        ).catch(() => undefined);
+        const latest = this.latestSubscribe.get(key);
+        if (latest && this.isBound(binding.orchId, binding.connectorId)) {
+          void this.subscribe(latest.binding, latest.sub, latest.opts);
+        }
       });
       return;
     }
@@ -562,6 +586,7 @@ export class ConnectorRegistry {
     const type = this.bindings.get(orchId)?.get(connectorId);
     this.dropBinding(orchId, connectorId);
     this.failed.delete(key);
+    this.latestSubscribe.delete(key);
     const gen = this.bumpGen(key);
     if (!type) {
       this.purgeGen(key, gen);
@@ -630,6 +655,7 @@ export class ConnectorRegistry {
     const calls: Array<Promise<unknown>> = [];
     const bumped = new Map<string, number>();
     for (const k of [...this.gens.keys()]) if (k.startsWith(`${orchId}:`)) bumped.set(k, this.bumpGen(k));
+    for (const k of [...this.latestSubscribe.keys()]) if (k.startsWith(`${orchId}:`)) this.latestSubscribe.delete(k);
     for (const k of [...this.failed.keys()]) if (k.startsWith(`${orchId}:`)) this.failed.delete(k);
     for (const { connectorId, type } of bound) {
       const reg = this.providers.get(type);

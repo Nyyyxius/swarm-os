@@ -438,23 +438,27 @@ describe('ConnectorRegistry — subscribe finishing AFTER the op timeout (review
     expect(calls).toEqual(['sub:c1', 'unsub:c1']); // unsubscribe AFTER the real end
   });
 
-  it('a newer subscribe of the same connection keeps ownership (late end does not tear it down)', async () => {
-    const p = new FakeV2();
+  it('R2: an old subscribe landing AFTER a newer one of the same connection never wins (last generation wins)', async () => {
+    const held = new Map<string, string>(); // the plugin keeps ONE subscription per connection
     let n = 0;
-    const unsub: string[] = [];
+    const p = new FakeV2();
     p.subscribe = async (b) => {
-      if (++n === 1) await wait(100);
-      p.subs.set(`${b.orchId}:${b.connectorId}`, b);
+      const me = `sub${++n}`;
+      if ((b.config as { slow?: boolean }).slow) await wait(100);
+      held.set(b.connectorId, `${me}:${JSON.stringify(b.config)}`);
     };
-    p.unsubscribe = async (o, c) => {
-      unsub.push(`${o}:${c}`);
+    p.unsubscribe = async (_o, cid) => {
+      held.delete(cid);
     };
     const reg = new ConnectorRegistry({ opTimeoutMs: 30 });
     reg.register('chat', p, { label: 'Chat', schema: null });
-    await reg.subscribe(binding('o1', 'c1', 'chat'), fakeSub('o1', 'c1')); // times out
-    await reg.subscribe(binding('o1', 'c1', 'chat'), fakeSub('o1', 'c1')); // re-wire succeeds
-    await wait(150);
+    void reg.subscribe({ ...binding('o1', 'c1', 'chat'), config: { slow: true } }, fakeSub('o1', 'c1'));
+    await wait(40); // timed out, still running in the plugin
+    // Role edit → re-wire: unsubscribe + subscribe with the new config.
+    void reg.unsubscribe('o1', 'c1');
+    void reg.subscribe({ ...binding('o1', 'c1', 'chat'), config: { v: 'new' } }, fakeSub('o1', 'c1'));
+    await wait(200);
     expect(reg.status('o1', 'c1', 'chat')).toBe('ready');
-    expect(unsub).toEqual([]);
+    expect(held.get('c1')).toContain('"v":"new"');
   });
 });
