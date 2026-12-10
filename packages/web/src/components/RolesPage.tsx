@@ -1760,6 +1760,14 @@ function ConnectorsSection({
       setError(r.error);
       return;
     }
+    // The stored (unreadable) connections are only replaced on an explicit
+    // confirmation — the server keeps them verbatim otherwise.
+    if (
+      role.connectorsUnreadable &&
+      !confirm('Replace the unreadable stored connections of this role? The stored data will be lost.')
+    ) {
+      return;
+    }
     try {
       await onSave({ connectors: r.value });
     } catch (e) {
@@ -1806,7 +1814,8 @@ function ConnectorsSection({
           }}
         >
           ⚠ The stored connections of this role are unreadable (corrupt data): the role runs without any connection.
-          Saving connections here replaces the stored data.
+          They are kept as is (other edits of the role never touch them); saving connections here replaces them after
+          a confirmation.
         </div>
       )}
 

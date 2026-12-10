@@ -250,3 +250,32 @@ describe('migration bit (second and third reviews)', () => {
     expect(roles.get(v2.id)!.connectors[0]!.approvals).toBeUndefined();
   });
 });
+
+describe('quarantined row vs role edits (fourth review R1)', () => {
+  const RAW = '{not json "botToken":"secret"';
+  function quarantined(): string {
+    const created = roles.create({ label: 'broken' });
+    db.updateRole({ ...(db.getRole(created.id) as RoleRow), connectors_json: RAW });
+    roles.migrateConnectorsV2();
+    return created.id;
+  }
+
+  it('an edit WITHOUT connectors keeps the unreadable JSON verbatim (and the flag)', () => {
+    const id = quarantined();
+    const updated = roles.update(id, { label: 'renamed', leadPrompt: 'hi' })!;
+    expect(db.getRole(id)!.connectors_json).toBe(RAW);
+    expect(db.getRole(id)!.label).toBe('renamed');
+    expect(updated.connectorsUnreadable).toBe(true);
+    expect(roles.get(id)!.connectorsUnreadable).toBe(true);
+  });
+
+  it('an explicit connectors update replaces it on purpose', () => {
+    const id = quarantined();
+    const updated = roles.update(id, {
+      connectors: [{ id: 'cn_fixfixfix1', type: 'discord', config: { channelId: '1', botToken: 't' }, access: {} }],
+    })!;
+    expect(updated.connectorsUnreadable).toBeUndefined();
+    expect(roles.get(id)!.connectorsUnreadable).toBeUndefined();
+    expect(roles.get(id)!.connectors.map((c) => c.id)).toEqual(['cn_fixfixfix1']);
+  });
+});

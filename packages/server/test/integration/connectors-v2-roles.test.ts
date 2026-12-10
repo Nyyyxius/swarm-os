@@ -336,4 +336,15 @@ describe('REST: post-review fixes (I2, F4, F7)', () => {
     expect(evilCopy.status).toBe(400);
     expect(evilCopy.body.code).toBe('SECRET_REENTRY_REQUIRED');
   });
+
+  it('R1: PATCH of another field never erases a quarantined (unreadable) connectors_json', async () => {
+    const created = await call('POST', '/roles', { label: 'q' });
+    const id = created.body.role.id as string;
+    const raw = '{not json "botToken":"secret"';
+    stack.db.updateRole({ ...stack.db.getRole(id)!, connectors_json: raw });
+    const res = await call('PATCH', `/roles/${id}`, { label: 'q2' });
+    expect(res.status).toBe(200);
+    expect(res.body.role.connectorsUnreadable).toBe(true);
+    expect(stack.db.getRole(id)!.connectors_json).toBe(raw);
+  });
 });

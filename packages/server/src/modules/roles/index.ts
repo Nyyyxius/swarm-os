@@ -1052,7 +1052,28 @@ export class RoleStore {
         patch.workerMcpTools !== undefined ? patch.workerMcpTools : existing.workerMcpTools,
       updatedAt: new Date().toISOString(),
     };
-    this.db.updateRole(roleToRow(updated));
+    const nextRow = roleToRow(updated);
+    if (existing.connectorsUnreadable) {
+      if (patch.connectors === undefined) {
+        // Fourth review R1: a QUARANTINED `connectors_json` (unreadable — the
+        // only copy an operator could repair by hand) is written back verbatim
+        // by any edit that does not explicitly replace the connections.
+        nextRow.connectors_json = this.db.getRole(id)?.connectors_json ?? nextRow.connectors_json;
+      } else {
+        log.warn({
+          event: 'roles.connectors_unreadable_replaced',
+          roleId: id,
+          connectors: updated.connectors.length,
+          note: 'unreadable stored connections replaced by an explicit connections update',
+        });
+      }
+    }
+    this.db.updateRole(nextRow);
+    if (existing.connectorsUnreadable && patch.connectors === undefined) {
+      updated.connectorsUnreadable = true;
+    } else {
+      delete updated.connectorsUnreadable;
+    }
     // Hot re-wire hook (decision 4): only when the connectors actually changed,
     // so an unrelated edit (label, prompt…) never touches live subscriptions.
     if (
