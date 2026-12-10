@@ -113,6 +113,13 @@ export class V1ProviderAdapter implements ChannelConnectorProviderV2 {
     this.bound.set(b.orchId, b.connectorId);
     try {
       await this.inner.subscribeOrch(b.config, sub);
+      if (!this.bound.has(b.orchId)) {
+        // Detached (team destroyed / restarted) while the plugin call ran:
+        // the detach's unsubscribeOrch landed BEFORE this bind — undo it.
+        await Promise.resolve()
+          .then(() => this.inner.unsubscribeOrch(b.orchId))
+          .catch(() => undefined);
+      }
     } catch (err) {
       // Review N1: a FAILED subscribe must not leave this connection "bound"
       // here — otherwise the next connection of the type stays refused
@@ -193,6 +200,14 @@ function normalizeCapabilities(raw: unknown): ConnectorCapabilities {
     if (c[k] === true) out[k] = true;
   }
   return out;
+}
+
+/** A queued connector operation exceeded the registry's per-operation cap. */
+export class ConnectorOpTimeoutError extends Error {
+  constructor(what: string, ms: number) {
+    super(`connector ${what} timed out after ${ms}ms`);
+    this.name = 'ConnectorOpTimeoutError';
+  }
 }
 
 /** Default cap of one queued connector operation (subscribe / unsubscribe). */
@@ -400,7 +415,7 @@ export class ConnectorRegistry {
     let timer: NodeJS.Timeout | undefined;
     const t = new Promise<never>((_, reject) => {
       timer = setTimeout(
-        () => reject(new Error(`connector ${what} timed out after ${this.opTimeoutMs}ms`)),
+        () => reject(new ConnectorOpTimeoutError(what, this.opTimeoutMs)),
         this.opTimeoutMs,
       );
       timer.unref?.();
@@ -437,6 +452,9 @@ export class ConnectorRegistry {
     m.set(binding.connectorId, binding.type);
     this.failed.delete(key);
     const gen = this.bumpGen(key);
+    // A newer subscribe of the connection owns the provider state from now on:
+    // an older timed-out subscribe finishing late must not tear it down.
+    this.lateSubscribes.delete(key);
     return this.enqueue(this.chainKey(binding.orchId, binding.connectorId, binding.type), async () => {
       const stale = (this.gens.get(key) ?? 0) !== gen || this.providers.get(binding.type) !== reg;
       let current = true;
@@ -452,17 +470,27 @@ export class ConnectorRegistry {
         log.debug({ event: 'plugins.connector_subscribe_skipped', type: binding.type, orchId: binding.orchId, connectorId: binding.connectorId });
         return;
       }
+      const original = Promise.resolve().then(() => reg.provider.subscribe(binding, sub));
       try {
-        await this.withOpTimeout(Promise.resolve(reg.provider.subscribe(binding, sub)), 'subscribe');
+        await this.withOpTimeout(original, 'subscribe');
       } catch (err) {
         if ((this.gens.get(key) ?? 0) === gen) {
           this.dropBinding(binding.orchId, binding.connectorId);
           this.failed.set(key, { type: binding.type, error: err instanceof Error ? err.message : String(err) });
         }
-        // Review N1: a v2 provider may hold partial state from the failed (or
-        // timed-out) subscribe — ask it to release it (best-effort, bounded).
-        // The v1 adapter already cleaned up its side before rethrowing.
-        if (!(reg.provider instanceof V1ProviderAdapter)) {
+        if (err instanceof ConnectorOpTimeoutError) {
+          // Reviews N5/N6: the provider call is still running. Release what it
+          // binds AFTER it really ends (chained on the original promise) —
+          // an unsubscribe sent now would land before the late bind.
+          this.lateSubscribes.set(key, gen);
+          void original.then(
+            () => this.releaseLateSubscribe(reg, binding, key, gen, true),
+            () => this.releaseLateSubscribe(reg, binding, key, gen, false),
+          );
+        } else if (!(reg.provider instanceof V1ProviderAdapter)) {
+          // Review N1: a v2 provider may hold partial state from the failed
+          // subscribe — ask it to release it (best-effort, bounded). The v1
+          // adapter already cleaned up its side before rethrowing.
           await this.withOpTimeout(
             Promise.resolve().then(() => reg.provider.unsubscribe(binding.orchId, binding.connectorId)),
             'cleanup unsubscribe',
@@ -477,6 +505,49 @@ export class ConnectorRegistry {
         });
       }
     });
+  }
+
+  /** Timed-out subscribes still running: key → generation of that subscribe. */
+  private readonly lateSubscribes = new Map<string, number>();
+
+  /**
+   * A subscribe that timed out has finally settled. Unless a newer subscribe
+   * of the connection took over meanwhile, ask the provider to drop whatever
+   * it bound (queued on the connection's chain, bounded) — no phantom
+   * subscription on the plugin side nor in the v1 adapter.
+   */
+  private releaseLateSubscribe(
+    reg: Registered,
+    binding: ConnectorBinding,
+    key: string,
+    gen: number,
+    resolved: boolean,
+  ): void {
+    if (this.lateSubscribes.get(key) !== gen) {
+      log.warn({
+        event: 'plugins.connector_late_subscribe_superseded',
+        type: binding.type,
+        orchId: binding.orchId,
+        connectorId: binding.connectorId,
+      });
+      return;
+    }
+    this.lateSubscribes.delete(key);
+    log.info({
+      event: 'plugins.connector_late_subscribe_released',
+      type: binding.type,
+      orchId: binding.orchId,
+      connectorId: binding.connectorId,
+      resolved,
+    });
+    // A v1 subscribe that rejected late was already cleaned by the adapter.
+    if (!resolved && reg.provider instanceof V1ProviderAdapter) return;
+    void this.enqueue(this.chainKey(binding.orchId, binding.connectorId, binding.type), () =>
+      this.withOpTimeout(
+        Promise.resolve().then(() => reg.provider.unsubscribe(binding.orchId, binding.connectorId)),
+        'late cleanup unsubscribe',
+      ).catch(() => undefined),
+    );
   }
 
   private dropBinding(orchId: string, connectorId: string): void {

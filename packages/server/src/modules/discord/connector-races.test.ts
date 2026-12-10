@@ -131,3 +131,22 @@ describe('Discord pool — unsubscribe during the Gateway start (I4)', () => {
     expect(live).toEqual(['C']);
   });
 });
+
+describe('Discord connector — Gateway start longer than the op timeout (review 3)', () => {
+  it('the late start is released: no reference, bot stopped, no subscription', async () => {
+    const pool = new TestPool();
+    pool.delay = 120;
+    const reg = new ConnectorRegistry({ opTimeoutMs: 30 });
+    reg.register('discord', new DiscordConnectorProvider(pool), {
+      label: 'Discord',
+      schema: DISCORD_CONNECTOR_SCHEMA,
+      builtin: true,
+    });
+    await reg.subscribe(binding('o1', 'c1', 'T'), sub('o1', 'c1'));
+    expect(reg.status('o1', 'c1', 'discord')).toBe('error');
+    await flush(250);
+    expect(pool.refCount('T')).toBe(0);
+    expect(pool.bots[0]!.stopped).toBe(true);
+    expect([...pool.bots[0]!.subs]).toEqual([]);
+  });
+});

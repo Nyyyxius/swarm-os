@@ -381,3 +381,80 @@ describe('ConnectorRegistry — second review (N1, N3, generations)', () => {
     expect([...gens.keys()].filter((k) => k.startsWith('o1:'))).toEqual([]);
   });
 });
+
+describe('ConnectorRegistry — subscribe finishing AFTER the op timeout (review 3: N5, N6)', () => {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it('N5 v1: the late bind is released after it really ends; the second connection can take over', async () => {
+    const bound = new Map<string, unknown>();
+    const reg = new ConnectorRegistry({ opTimeoutMs: 30 });
+    reg.register(
+      'slack',
+      {
+        async subscribeOrch(cfg, s) {
+          if ((cfg as { slow?: boolean }).slow) await wait(100);
+          bound.set(s.orchestratorId, cfg);
+        },
+        async unsubscribeOrch(orchId) {
+          bound.delete(orchId);
+        },
+        async stopAll() {},
+      },
+      { label: 'Slack', schema: null },
+    );
+    void reg.subscribe({ ...binding('o1', 'c1', 'slack'), config: { slow: true } }, fakeSub('o1', 'c1'));
+    void reg.subscribe(binding('o1', 'c2', 'slack'), fakeSub('o1', 'c2'));
+    await wait(250); // c1 timed out at 30 ms, finished at 100 ms, then released
+    expect(reg.status('o1', 'c1', 'slack')).toBe('error');
+    expect(bound.has('o1')).toBe(false); // no phantom on the plugin side
+    // Operator removes c1: the re-wire retries c2, which is no longer refused.
+    void reg.unsubscribe('o1', 'c1');
+    void reg.unsubscribe('o1', 'c2');
+    await reg.subscribe(binding('o1', 'c2', 'slack'), fakeSub('o1', 'c2'));
+    expect(reg.status('o1', 'c2', 'slack')).toBe('ready');
+    expect(bound.has('o1')).toBe(true);
+  });
+
+  it('N6 v2: the plugin is unsubscribed AFTER the late subscribe completes (no leak past destroy)', async () => {
+    const held = new Set<string>();
+    const calls: string[] = [];
+    const p = new FakeV2();
+    p.subscribe = async (b) => {
+      await wait(100);
+      calls.push(`sub:${b.connectorId}`);
+      held.add(b.connectorId);
+    };
+    p.unsubscribe = async (_o, cid) => {
+      calls.push(`unsub:${cid}`);
+      held.delete(cid);
+    };
+    const reg = new ConnectorRegistry({ opTimeoutMs: 30 });
+    reg.register('chat', p, { label: 'Chat', schema: null });
+    void reg.subscribe(binding('o1', 'c1', 'chat'), fakeSub('o1', 'c1'));
+    await wait(40);
+    await reg.unsubscribeAll('o1'); // team destroyed while the plugin call still runs
+    await wait(150);
+    expect(held.has('c1')).toBe(false);
+    expect(calls).toEqual(['sub:c1', 'unsub:c1']); // unsubscribe AFTER the real end
+  });
+
+  it('a newer subscribe of the same connection keeps ownership (late end does not tear it down)', async () => {
+    const p = new FakeV2();
+    let n = 0;
+    const unsub: string[] = [];
+    p.subscribe = async (b) => {
+      if (++n === 1) await wait(100);
+      p.subs.set(`${b.orchId}:${b.connectorId}`, b);
+    };
+    p.unsubscribe = async (o, c) => {
+      unsub.push(`${o}:${c}`);
+    };
+    const reg = new ConnectorRegistry({ opTimeoutMs: 30 });
+    reg.register('chat', p, { label: 'Chat', schema: null });
+    await reg.subscribe(binding('o1', 'c1', 'chat'), fakeSub('o1', 'c1')); // times out
+    await reg.subscribe(binding('o1', 'c1', 'chat'), fakeSub('o1', 'c1')); // re-wire succeeds
+    await wait(150);
+    expect(reg.status('o1', 'c1', 'chat')).toBe('ready');
+    expect(unsub).toEqual([]);
+  });
+});
