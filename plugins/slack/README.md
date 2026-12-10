@@ -76,7 +76,8 @@ Un seul plugin à la fois peut fournir le type `slack`. Si `slack-bridge` est ac
 2. **Plugins › slack › ENABLE** (capacité `connectors`).
 
 Les connexions Slack existantes des rôles sont reprises telles quelles : leur champ `channel` est lu
-comme `channelId`. Les équipes en cours sont reliées à chaud. Ouvrez ensuite chaque connexion pour
+comme `channelId`. Une **nouvelle** connexion, ou une ancienne qu'on modifie dans l'éditeur, doit
+renseigner `channelId`, car le formulaire l'exige. Les équipes en cours sont reliées à chaud. Ouvrez ensuite chaque connexion pour
 renseigner sa liste blanche : les connexions d'avant la v2 ont été migrées en « ouvert à tous »,
 avec un bandeau rouge.
 
@@ -141,7 +142,10 @@ avec un bandeau rouge.
 > plusieurs équipes d'une même instance peuvent partager la même app sans problème : le plugin
 > ouvre **une seule** socket par app (repérée par l'id d'app `A…` contenu dans le jeton `xapp-`),
 > même si les connexions utilisent deux app tokens différents de cette app. La même app installée
-> dans deux workspaces fonctionne aussi : un bot token par workspace, routage par workspace et canal.
+> dans deux workspaces fonctionne aussi, avec un bot token par workspace. Les messages sont routés
+> par **id de canal** : un canal Slack Connect partagé entre deux workspaces garde le même id, et
+> chaque connexion liée à ce canal reçoit le message une fois. La réaction ⏳ est posée par le bot de
+> l'installation qui a reçu l'événement.
 
 ---
 
@@ -244,8 +248,28 @@ Les jetons ne sont jamais écrits dans les journaux. Les événements du plugin 
   rafraîchissement périodique de la socket par Slack ne déclenche aucun rattrapage. Après un
   redémarrage de swarm-os, aucun rattrapage n'a lieu.
 - Un message long est découpé en plusieurs messages Slack de 4 000 caractères au plus, après
-  conversion en mrkdwn. Il n'est jamais renvoyé automatiquement après un délai dépassé, pour
-  éviter les doublons : l'outil répond par une erreur et l'agent décide.
+  conversion en mrkdwn. Il n'est jamais renvoyé automatiquement après un délai dépassé ou un 429,
+  pour éviter les doublons. Si l'envoi échoue au milieu, l'erreur
+  (`SLACK_PARTIAL_SEND`, ou `n/m chunk(s) already posted` côté hôte) indique combien de morceaux
+  sont déjà postés, avec leur `ts`, et par quoi commence le texte non posté. L'agent renvoie
+  seulement la suite. Les cartes d'approbation et les notifications ne sont pas relancées non plus :
+  après une erreur passagère, l'hôte se rabat sur le notifier d'instance.
+- **Enterprise Grid : non testé.** Le routage par id de canal ne dépend pas du `team_id` renvoyé
+  par `auth.test`. Une installation au niveau de l'organisation devrait donc recevoir les messages,
+  mais rien n'a été vérifié sur une vraie organisation Grid (ids `W…`, `enterprise_id`, canaux
+  partagés entre workspaces).
+- **Un second app token de la même app n'est vérifié qu'à l'usage.** Deux jetons `xapp-` de la même
+  app partagent une socket, ouverte avec le premier. Un second jeton erroné mais portant le bon id
+  d'app (`A…`) s'affiche donc `ready`, et n'échoue que le jour où la socket bascule sur lui, quand
+  les connexions du premier jeton disparaissent : statut `error` « the app token is invalid ».
+  Utilisez « Tester » après avoir saisi un nouveau jeton.
+- **Sans le scope `users:read`, deux contrôles sont sautés**, avec un seul avertissement dans les
+  logs (`slack.app_check_skipped`, `slack.optional_call_failed`) :
+  - la cohérence entre l'app token et le bot token (`bots.info`) : une paire incohérente reste
+    sourde, sans risque de sécurité ;
+  - la détection des réactions posées par un autre bot (`users.info`) : sur une connexion *Allow
+    everyone*, un autre bot pourrait décider une carte avec ✅. Gardez `users:read` (il est dans le
+    manifest) et une liste blanche explicite.
 - Les pièces jointes ne sont pas téléchargées. Le lien `url_private` exige le bot token, que
   l'agent n'a pas.
 - Après un rechargement du plugin, une carte d'approbation encore ouverte reste décidable, mais

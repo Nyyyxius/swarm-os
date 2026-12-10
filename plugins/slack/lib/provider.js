@@ -83,6 +83,13 @@ export function parseConfig(config) {
   if (!appToken || !botToken || !channelId) {
     return { ok: false, error: 'Slack: appToken, botToken and channelId are all required' };
   }
+  // Never echo a token: only say which one is malformed.
+  if (appToken.length > 512 || !/^[A-Za-z0-9-]+$/.test(appToken)) {
+    return { ok: false, error: 'Slack: the app token is malformed (unexpected characters or length) — copy it again from Basic Information › App-Level Tokens' };
+  }
+  if (botToken.length > 512 || !/^[A-Za-z0-9-]+$/.test(botToken)) {
+    return { ok: false, error: 'Slack: the bot token is malformed (unexpected characters or length) — copy it again from OAuth & Permissions' };
+  }
   if (!appToken.startsWith('xapp-')) {
     return { ok: false, error: 'Slack: the app token must start with xapp- (Basic Information › App-Level Tokens, scope connections:write)' };
   }
@@ -97,6 +104,30 @@ export function parseConfig(config) {
     };
   }
   return { ok: true, appToken, botToken, channelId };
+}
+
+/** mrkdwn → approximately the text the agent wrote (for error snippets). @param {string} s */
+function unescapeMrkdwn(s) {
+  return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+}
+
+/**
+ * A long text was split into several Slack messages and one failed after
+ * others were posted: tell the agent exactly what is already in the channel
+ * (how many parts, their ts) and where the unposted rest starts, so it
+ * resends ONLY the rest instead of duplicating the beginning (review N3).
+ * Kept short: the host caps a refusal message at 500 characters.
+ * @param {string[]} posted @param {string[]} parts @param {unknown} err
+ */
+function partialSendRefusal(posted, parts, err) {
+  const rest = unescapeMrkdwn(parts[posted.length] ?? '').replace(/\s+/g, ' ').trim();
+  const reason = err instanceof Error ? err.message.replace(/^[A-Z_]+: /, '') : String(err);
+  return refusal(
+    'SLACK_PARTIAL_SEND',
+    `${posted.length} of ${parts.length} part(s) already posted (ts ${posted.join(', ')}); ` +
+      `do NOT resend them. Resend only the rest, which starts with: «${rest.slice(0, 120)}${rest.length > 120 ? '…' : ''}». ` +
+      `Cause: ${reason.slice(0, 120)}`,
+  );
 }
 
 /** @implements {ChannelConnectorProviderV2} */
@@ -293,28 +324,38 @@ export class SlackConnectorProvider {
     // chunked. Posted with the no-retry client: a local timeout never turns
     // into a duplicate message posted later by an SDK retry.
     const parts = chunkMrkdwn(markdownToMrkdwn(m.text), SLACK_POST_MAX);
-    /** @type {string | null} */
-    let first = null;
+    /** @type {string[]} */
+    const posted = [];
     for (const text of parts) {
-      const r = await this.call(
-        rec,
-        () =>
-          bot.post.chat.postMessage({
-            channel: rec.channelId,
-            text,
-            ...(threadTs ? { thread_ts: threadTs } : {}),
-            unfurl_links: false,
-            unfurl_media: false,
-          }),
-        'chat.postMessage',
-      );
+      /** @type {any} */
+      let r;
+      try {
+        r = await this.call(
+          rec,
+          () =>
+            bot.post.chat.postMessage({
+              channel: rec.channelId,
+              text,
+              ...(threadTs ? { thread_ts: threadTs } : {}),
+              unfurl_links: false,
+              unfurl_media: false,
+            }),
+          'chat.postMessage',
+        );
+      } catch (err) {
+        if (posted.length === 0) throw err;
+        throw partialSendRefusal(posted, parts, err);
+      }
       const ts = str(r?.ts);
-      if (!isTs(ts)) break;
+      if (!isTs(ts)) {
+        if (posted.length === 0) return null;
+        throw partialSendRefusal(posted, parts, new Error('Slack returned no message ts'));
+      }
       rec.roots.set(ts, threadTs ?? ts);
-      first ??= ts;
+      posted.push(ts);
     }
-    if (!first) return null;
-    return { messageId: first, ...(threadTs ? { threadId: threadTs } : {}) };
+    if (posted.length === 0) return null;
+    return { messageId: /** @type {string} */ (posted[0]), ...(threadTs ? { threadId: threadTs } : {}) };
   }
 
   /**
@@ -490,15 +531,20 @@ export class SlackConnectorProvider {
     const cfg = parseConfig(config);
     if (!cfg.ok) return { ok: false, error: cfg.error };
     const bot = this.deps.createWeb(cfg.botToken);
+    // Both tokens are checked, and both failures reported: an invalid app
+    // token must not hide behind an invalid bot token.
+    /** @type {string[]} */
+    const errors = [];
     /** @type {any} */
-    let id;
+    let id = null;
     try {
       id = await withTimeout(Promise.resolve(bot.auth.test()), CALL_TIMEOUT_MS, 'auth.test');
     } catch (err) {
-      return { ok: false, error: describeSlackError(err, { which: 'bot token' }) };
+      errors.push(describeSlackError(err, { which: 'bot token' }));
     }
+    const shaped = appIdFromToken(cfg.appToken);
     /** @type {string | null} */
-    let appId = appIdFromToken(cfg.appToken);
+    let appId = shaped;
     try {
       const open = await withTimeout(
         Promise.resolve(this.deps.createWeb(cfg.appToken).apps.connections.open({})),
@@ -507,8 +553,10 @@ export class SlackConnectorProvider {
       );
       appId = appIdFromSocketUrl(open?.url) ?? appId;
     } catch (err) {
-      return { ok: false, error: describeSlackError(err, { which: 'app token' }) };
+      const why = describeSlackError(err, { which: 'app token' });
+      errors.push(shaped ? why : `${why} (the app token does not have the usual xapp-<n>-A…-<n>-<secret> shape)`);
     }
+    if (errors.length > 0) return { ok: false, error: errors.join(' · ') };
     // Both tokens must belong to the same app (else the socket of the app
     // token never sees this bot's channel).
     if (appId && id?.bot_id) {

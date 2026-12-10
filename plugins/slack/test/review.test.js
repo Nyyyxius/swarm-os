@@ -1,7 +1,7 @@
 // Fixes of the plugin review (I1–I6, minors). Each test reproduces the
 // reported failure with the SDK doubles of fakes.js, then pins the fix.
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { harness, fakeSub, binding, slackError, flush, nextTs, BOT_USER } from './fakes.js';
 import { tsFromMs, compareTs } from '../lib/app.js';
 import { markdownToMrkdwn, approvalCard, chunkMrkdwn, truncateMrkdwn } from '../lib/format.js';
@@ -189,17 +189,117 @@ describe('I4 — one socket per Slack APP', () => {
     expect(h.provider.status('o1', 'c1')).toBe('ready');
   });
 
-  it('same app in two workspaces: events are routed by workspace + channel', async () => {
+  it('same app in two workspaces, different channels: each event reaches its channel only', async () => {
     const h = harness();
     h.deps.createWeb('xoxb-team-2').auth.test.mockResolvedValue({ ok: true, user_id: 'UBOT2', bot_id: 'B2', team_id: 'T0002' });
     const s1 = fakeSub('o1', 'c1');
     const s2 = fakeSub('o2', 'c2');
     await h.provider.subscribe(binding('o1', 'c1', { appToken: T1, botToken: 'xoxb-bot-A', channelId: 'C0000AAAA' }), s1.sub);
-    await h.provider.subscribe(binding('o2', 'c2', { appToken: T1, botToken: 'xoxb-team-2', channelId: 'C0000AAAA' }), s2.sub);
+    await h.provider.subscribe(binding('o2', 'c2', { appToken: T1, botToken: 'xoxb-team-2', channelId: 'C0000BBBB' }), s2.sub);
     expect(h.sockets).toHaveLength(1);
-    await h.sockets[0].deliver('message', { type: 'message', channel: 'C0000AAAA', user: USER, ts: nextTs(), text: 'ws2' }, { team_id: 'T0002' });
+    await h.sockets[0].deliver('message', { type: 'message', channel: 'C0000BBBB', user: USER, ts: nextTs(), text: 'ws2' }, { team_id: 'T0002' });
     expect(s2.pushes).toHaveLength(1);
     expect(s1.pushes).toHaveLength(0);
+  });
+});
+
+describe('N1 — routing by channel, whatever the workspace of the bot', () => {
+  it('Slack Connect: one channel id linked from two workspaces → both connections get the message once, ⏳ by the receiving installation', async () => {
+    const h = harness();
+    const w2 = h.deps.createWeb('xoxb-bot-W2');
+    w2.auth.test.mockResolvedValue({ ok: true, user_id: 'UBOT00002', bot_id: 'B0002', team_id: 'T0002', team: 'two', user: 'bot2' });
+    const s1 = fakeSub('o1', 'c1');
+    const s2 = fakeSub('o2', 'c2');
+    await h.provider.subscribe(binding('o1', 'c1', { appToken: 'xapp-1-A', botToken: 'xoxb-bot-A', channelId: 'C0000SHAR' }), s1.sub);
+    await h.provider.subscribe(binding('o2', 'c2', { appToken: 'xapp-1-A', botToken: 'xoxb-bot-W2', channelId: 'C0000SHAR' }), s2.sub);
+    const ev = { type: 'message', channel: 'C0000SHAR', user: USER, ts: nextTs(), text: 'hello' };
+    await h.sockets[0].deliver('message', ev, { team_id: 'T0002', authorizations: [{ team_id: 'T0002' }] });
+    // Slack may also dispatch the same message for the other installation.
+    await h.sockets[0].deliver('message', ev, { team_id: 'T0001', authorizations: [{ team_id: 'T0001' }] });
+    await flush();
+    expect(s1.pushes).toHaveLength(1);
+    expect(s2.pushes).toHaveLength(1);
+    expect(w2.reactions.add).toHaveBeenCalledTimes(1);
+    expect(h.web('xoxb-bot-A').reactions.add).not.toHaveBeenCalled();
+  });
+
+  it('Enterprise Grid (hypothesis, untested on a real Grid): bot team E…, envelope team T… → still delivered', async () => {
+    const h = harness();
+    h.deps.createWeb('xoxb-bot-A').auth.test.mockResolvedValue({
+      ok: true,
+      user_id: 'UBOT000001',
+      bot_id: 'B0001',
+      team_id: 'E0001',
+      enterprise_id: 'E0001',
+      is_enterprise_install: true,
+    });
+    const s = fakeSub('o3', 'c3');
+    await h.provider.subscribe(binding('o3', 'c3', { appToken: 'xapp-1-A', botToken: 'xoxb-bot-A', channelId: 'C0000GRID' }), s.sub);
+    await h.sockets[0].deliver(
+      'message',
+      { type: 'message', channel: 'C0000GRID', user: USER, ts: nextTs(), text: 'grid' },
+      { team_id: 'T0009', enterprise_id: 'E0001', context_team_id: 'T0009' },
+    );
+    expect(s.pushes).toHaveLength(1);
+  });
+});
+
+describe('item 3 — a bad app token is named, not hidden by a bad bot token', () => {
+  it('status and TEST report BOTH tokens when both fail, with a hint for an unexpected xapp shape', async () => {
+    const h = harness({
+      createSocket: vi.fn((t) => {
+        const s = { appToken: t, on: vi.fn(), start: vi.fn(async () => Promise.reject(slackError('invalid_auth'))), disconnect: vi.fn(async () => {}) };
+        return s;
+      }),
+    });
+    const cfg = { appToken: 'xapp-unexpected-format', botToken: 'xoxb-bot-A', channelId: 'C0000AAAA' };
+    h.deps.createWeb('xoxb-bot-A').auth.test.mockRejectedValue(slackError('invalid_auth'));
+    h.deps.createWeb('xapp-unexpected-format').apps.connections.open.mockRejectedValue(slackError('invalid_auth'));
+    await h.provider.subscribe(binding('o1', 'c1', cfg), fakeSub('o1', 'c1').sub);
+    const why = h.provider.failure('o1', 'c1');
+    expect(why).toMatch(/the bot token is invalid/);
+    expect(why).toMatch(/the app token is invalid \(invalid_auth\) \(the app token does not have the usual xapp-/);
+    const v = await h.provider.validate(cfg);
+    expect(v.error).toMatch(/bot token is invalid.*app token is invalid/);
+  });
+
+  it('a malformed app token (control characters, absurd length) is refused locally, naming the app token, never echoed', () => {
+    const r1 = parseConfig({ appToken: 'xapp-1-A\u0007🙂', botToken: 'xoxb-1', channelId: 'C0000AAAA' });
+    expect(r1).toEqual({ ok: false, error: expect.stringMatching(/the app token is malformed/) });
+    const r2 = parseConfig({ appToken: `xapp-${'a'.repeat(4000)}`, botToken: 'xoxb-1', channelId: 'C0000AAAA' });
+    expect(r2.ok).toBe(false);
+    expect(JSON.stringify(r2)).not.toContain('aaaa');
+    expect(parseConfig({ appToken: 'xapp-1', botToken: 'xoxb-1 2', channelId: 'C0000AAAA' })).toEqual({
+      ok: false,
+      error: expect.stringMatching(/the bot token is malformed/),
+    });
+  });
+});
+
+describe('N3 — a split send failing midway', () => {
+  it('tells the agent how many parts are posted (ts) and where the unposted rest starts', async () => {
+    const h = harness();
+    await h.provider.subscribe(binding('o1', 'c1', A1), fakeSub('o1', 'c1').sub);
+    const post = h.web('xoxb-bot-A').chat.postMessage;
+    let n = 0;
+    post.mockImplementation(async (a) => {
+      n += 1;
+      if (n === 2) throw slackError('ratelimited');
+      return { ok: true, ts: nextTs(), channel: a.channel };
+    });
+    const text = `${'<'.repeat(1500)}\nSECOND-PART-START ${'x'.repeat(100)}`;
+    const err = await h.provider.send('o1', 'c1', { text }).catch((e) => e);
+    expect(err.connectorRefusal).toBe(true);
+    expect(err.message).toMatch(/^SLACK_PARTIAL_SEND: 1 of 2 part\(s\) already posted \(ts \d+\.\d+\); do NOT resend them\. Resend only the rest, which starts with: «/);
+    expect(err.message).toContain('starts with: «<<<<');
+    expect(err.message.length).toBeLessThanOrEqual(500);
+  });
+
+  it('a failure on the first part is the plain Slack refusal', async () => {
+    const h = harness();
+    await h.provider.subscribe(binding('o1', 'c1', A1), fakeSub('o1', 'c1').sub);
+    h.web('xoxb-bot-A').chat.postMessage.mockRejectedValueOnce(slackError('ratelimited'));
+    await expect(h.provider.send('o1', 'c1', { text: 'hi' })).rejects.toThrow(/^SLACK_RATELIMITED: /);
   });
 });
 

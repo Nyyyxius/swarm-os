@@ -100,7 +100,7 @@ import {
  *   token: string,
  *   web: WebLike,
  *   post: WebLike,
- *   identity: { userId: string, botId?: string, teamId?: string, team?: string, user?: string } | null,
+ *   identity: { userId: string, botId?: string, teamId?: string, enterpriseId?: string, team?: string, user?: string } | null,
  *   appId: string | null | undefined,
  *   pending: Promise<any> | null,
  *   error: unknown,
@@ -157,6 +157,32 @@ export function compareTs(a, b) {
 /** `Date.now()` as a Slack ts. @param {number} ms */
 export function tsFromMs(ms) {
   return `${Math.floor(ms / 1000)}.${String(ms % 1000).padStart(3, '0')}000`;
+}
+
+/**
+ * Which installation received an envelope: every workspace / enterprise id it
+ * names (`authorizations`, `context_team_id`, `team_id`, `enterprise_id`;
+ * interactive payloads: `team.id`, `user.team_id`, `enterprise.id`).
+ * @typedef {{ teams: Set<string>, enterprise: string }} Installation
+ * @param {any} body @param {any} ev @returns {Installation}
+ */
+export function installationOf(body, ev) {
+  const b = body ?? {};
+  const teams = new Set(
+    [
+      ...(Array.isArray(b.authorizations) ? b.authorizations.map((/** @type {any} */ a) => a?.team_id) : []),
+      b.context_team_id,
+      b.team_id,
+      b.team?.id,
+      b.user?.team_id,
+      ev?.team,
+    ]
+      .map((v) => str(v))
+      .filter(Boolean),
+  );
+  const auth0 = Array.isArray(b.authorizations) ? b.authorizations[0] : null;
+  const enterprise = str(b.enterprise_id) || str(b.context_enterprise_id) || str(auth0?.enterprise_id) || str(b.enterprise?.id);
+  return { teams, enterprise };
 }
 
 /** Connections of a channel, the one that posted card `cardTs` first. @param {Iterable<SubRecord>} recs @param {string} cardTs */
@@ -293,6 +319,7 @@ export class SlackApp {
             userId: str(r?.user_id),
             ...(r?.bot_id ? { botId: String(r.bot_id) } : {}),
             ...(r?.team_id ? { teamId: String(r.team_id) } : {}),
+            ...(r?.enterprise_id ? { enterpriseId: String(r.enterprise_id) } : {}),
             ...(r?.team ? { team: String(r.team) } : {}),
             ...(r?.user ? { user: String(r.user) } : {}),
           };
@@ -403,11 +430,16 @@ export class SlackApp {
     return 'ready';
   }
 
-  /** Why a connection is in `error`, or null. @param {SubRecord} rec */
+  /**
+   * Why a connection is in `error`, or null. When both tokens fail, both
+   * reasons are given (a bad app token must not hide behind a bad bot token).
+   * @param {SubRecord} rec
+   */
   failureOf(rec) {
-    if (rec.state === 'error') return rec.error;
-    if (this.state === 'error') return this.error;
-    return null;
+    const reasons = [];
+    if (rec.state === 'error' && rec.error) reasons.push(rec.error);
+    if (this.state === 'error' && this.error) reasons.push(this.error);
+    return reasons.length > 0 ? reasons.join(' · ') : null;
   }
 
   /**
@@ -462,6 +494,7 @@ export class SlackApp {
       if (this.subs.size > 0) this.needCatchUp = true;
       const permanent = isPermanentSlackError(err);
       this.error = describeSlackError(err, { which: 'app token' });
+      if (!this.appId) this.error += ' (the app token does not have the usual xapp-<n>-A…-<n>-<secret> shape)';
       if (permanent) {
         this.rejectedTokens.add(this.appToken);
         // Another token of the same app is configured: use it.
@@ -667,9 +700,9 @@ export class SlackApp {
       const eventId = str(args?.body?.event_id);
       if (eventId && !this.seen.add(`evt:${eventId}`)) return;
       const ev = args?.event ?? {};
-      const team = str(args?.body?.team_id) || str(ev.team);
-      if (type === 'reaction_added') await this.handleReaction(ev, team);
-      else await this.handleMessage(ev, team);
+      const inst = installationOf(args?.body, ev);
+      if (type === 'reaction_added') await this.handleReaction(ev, inst);
+      else await this.handleMessage(ev, inst);
     } catch (err) {
       this.log.warn({ event: 'slack.event_failed', type, error: errMessage(err) });
     }
@@ -682,14 +715,26 @@ export class SlackApp {
   }
 
   /**
-   * Connections of `channel` in workspace `team` (same app installed in two
-   * workspaces: a channel id is matched within its workspace).
-   * @param {string} channel @param {string} [team]
+   * Every live connection bound to `channel` — whatever the workspace of its
+   * bot. A channel id is global: a Slack Connect channel shared by two
+   * workspaces keeps ONE id, and on Enterprise Grid the envelope's team and
+   * the bot's `auth.test` team need not be the same (review N1). So nothing
+   * is filtered out; the connections whose bot belongs to the installation
+   * that received the event come FIRST (their bot resolves names and posts ⏳).
+   * @param {string} channel @param {Installation} [inst]
    */
-  recsFor(channel, team) {
+  recsFor(channel, inst) {
     const set = this.byChannel.get(channel);
     if (!set || set.size === 0) return [];
-    return [...set].filter((r) => !r.detached && (!team || !r.bot?.identity?.teamId || r.bot.identity.teamId === team));
+    const live = [...set].filter((r) => !r.detached);
+    if (!inst) return live;
+    const mine = (/** @type {SubRecord} */ r) => {
+      const id = r.bot?.identity;
+      if (!id) return false;
+      if (id.teamId && inst.teams.has(id.teamId)) return true;
+      return Boolean(inst.enterprise && (id.enterpriseId === inst.enterprise || id.teamId === inst.enterprise));
+    };
+    return [...live.filter(mine), ...live.filter((r) => !mine(r))];
   }
 
   /** @param {SubRecord} rec @param {string} userId */
@@ -736,10 +781,10 @@ export class SlackApp {
     return (await this.userInfo(web, id)).name;
   }
 
-  /** @param {any} ev @param {string} [team] */
-  async handleMessage(ev, team) {
+  /** @param {any} ev @param {Installation} [inst] */
+  async handleMessage(ev, inst) {
     const channel = str(ev?.channel);
-    const all = this.recsFor(channel, team);
+    const all = this.recsFor(channel, inst);
     if (all.length === 0) return;
     const ts = str(ev.ts);
     if (!isTs(ts)) return;
@@ -832,12 +877,12 @@ export class SlackApp {
     }
   }
 
-  /** ✅ ♾️ ❌ on an approval card. @param {any} ev @param {string} [team] */
-  async handleReaction(ev, team) {
+  /** ✅ ♾️ ❌ on an approval card. @param {any} ev @param {Installation} [inst] */
+  async handleReaction(ev, inst) {
     const item = ev?.item ?? {};
     if (item.type !== 'message') return;
     const channel = str(item.channel);
-    const recs = this.recsFor(channel, team);
+    const recs = this.recsFor(channel, inst);
     if (recs.length === 0) return;
     const user = str(ev.user);
     if (!USER_ID_RE.test(user) || this.isOwnBot(user)) return;
@@ -886,7 +931,7 @@ export class SlackApp {
       const user = str(body.user?.id);
       if (!approvalId || !isTs(cardTs) || !USER_ID_RE.test(user)) return;
       if (!this.seen.add(`click:${channel}:${cardTs}:${user}:${str(action.action_ts)}`)) return;
-      const recs = this.recsFor(channel, str(body.team?.id) || str(body.user?.team_id));
+      const recs = this.recsFor(channel, installationOf(body, {}));
       const first = recs.find((r) => r.bot);
       if (!first?.bot) return;
       const authorName = (await this.userName(first.bot.web, user)) || str(body.user?.username) || user;

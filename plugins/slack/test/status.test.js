@@ -22,7 +22,7 @@ describe('connection status', () => {
     });
     await h.provider.subscribe(binding('o1', 'cn_a', CFG_A), fakeSub('o1', 'cn_a').sub);
     expect(h.provider.status('o1', 'cn_a')).toBe('error');
-    expect(h.provider.failure('o1', 'cn_a')).toBe('Slack: the app token is invalid (invalid_auth)');
+    expect(h.provider.failure('o1', 'cn_a')).toMatch(/^Slack: the app token is invalid \(invalid_auth\)/);
     const app = h.provider.pool.appFor('xapp-1-A');
     app.tick();
     expect(app.retryTimer).toBeNull();
@@ -178,7 +178,7 @@ describe('validate (« Tester »)', () => {
     h.deps.createWeb('xoxb-bot-A').auth.test.mockRejectedValueOnce(slackError('invalid_auth'));
     expect((await h.provider.validate(CFG_A)).error).toBe('Slack: the bot token is invalid (invalid_auth)');
     h.deps.createWeb('xapp-1-A').apps.connections.open.mockRejectedValueOnce(slackError('invalid_auth'));
-    expect((await h.provider.validate(CFG_A)).error).toBe('Slack: the app token is invalid (invalid_auth)');
+    expect((await h.provider.validate(CFG_A)).error).toMatch(/^Slack: the app token is invalid \(invalid_auth\)/);
     h.deps.createWeb('xoxb-bot-A').conversations.info.mockRejectedValueOnce(slackError('channel_not_found'));
     expect((await h.provider.validate(CFG_A)).error).toMatch(/channel C0000AAAA not found/);
     h.deps.createWeb('xoxb-bot-A').conversations.info.mockResolvedValueOnce({ ok: true, channel: { name: 'ops', is_member: false } });
