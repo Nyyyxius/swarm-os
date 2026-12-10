@@ -942,7 +942,7 @@ export function buildPluginApi(
         // Crash-isolate every provider callback: a throw/rejection in the plugin's
         // connector is charged to the quarantine counter, never a fatal escape.
         const guarded = guardConnectorProvider(provider, guard);
-        return disposables.add(registry.register(type, guarded, { label, schema }));
+        return disposables.add(registry.register(type, guarded, { label, schema, owner: name }));
       },
     },
   };

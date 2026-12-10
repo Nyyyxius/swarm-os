@@ -60,12 +60,31 @@ interface RegisterMeta {
   label: string;
   schema: PluginConfigSchema | null;
   builtin?: boolean;
+  /**
+   * Name of the plugin providing the type. A type already provided by ANOTHER
+   * plugin cannot be taken over (the second enable fails with a clear error);
+   * the same plugin re-registering (reload) replaces its own provider.
+   */
+  owner?: string;
+}
+
+/** A connector type is already provided by another plugin (the enable fails, 422). */
+export class ConnectorTypeConflictError extends Error {
+  constructor(
+    readonly type: string,
+    readonly owner: string,
+  ) {
+    super(`connector type '${type}' is already provided by plugin '${owner}' — disable that plugin first`);
+    this.name = 'ConnectorTypeConflictError';
+  }
 }
 
 interface Registered {
   /** Always v2 — a v1 provider is wrapped in a `V1ProviderAdapter`. */
   provider: ChannelConnectorProviderV2;
   info: ConnectorTypeInfo;
+  /** Plugin that registered it (none for host registrations). */
+  owner?: string;
 }
 
 /** `orchId:connectorId` — THE subscription key everywhere (§4.3). */
@@ -252,12 +271,20 @@ export class ConnectorRegistry {
     if (existing?.info.builtin) {
       throw new Error(`connector type '${type}' is reserved by a built-in provider`);
     }
+    // Another plugin owns the type: refuse, and leave ITS provider untouched
+    // (pre-fix the newcomer silently replaced it, and disabling the newcomer
+    // then removed the type altogether).
+    if (existing?.owner && meta.owner && existing.owner !== meta.owner) {
+      log.warn({ event: 'plugins.connector_type_conflict', type, owner: existing.owner, refused: meta.owner });
+      throw new ConnectorTypeConflictError(type, existing.owner);
+    }
     const v2 = isConnectorProviderV2(provider);
     const wrapped: ChannelConnectorProviderV2 = v2
       ? provider
       : new V1ProviderAdapter(type, provider as ChannelConnectorProvider);
     const entry: Registered = {
       provider: wrapped,
+      ...(meta.owner ? { owner: meta.owner } : {}),
       info: {
         type,
         label: meta.label,

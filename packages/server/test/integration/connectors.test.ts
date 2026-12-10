@@ -191,3 +191,68 @@ describe('connector via the real plugin lifecycle', () => {
     expect(stack.connectorRegistry.has('fakep')).toBe(false);
   });
 });
+
+describe('two plugins declaring the same connector type', () => {
+  function writePlugin(name: string, label: string): void {
+    const dir = path.join(stack.pluginsDir, name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'plugin.json'),
+      JSON.stringify({
+        name,
+        version: '0.1.0',
+        main: 'index.js',
+        apiVersion: 1,
+        capabilities: ['connectors'],
+        connectors: [{ type: 'dup', label, schema: { type: 'object', properties: {} } }],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(dir, 'index.js'),
+      [
+        'export default {',
+        '  activate(api) {',
+        '    api.connectors.register("dup", {',
+        '      async subscribeOrch() {},',
+        '      async unsubscribeOrch() {},',
+        '      async stopAll() {},',
+        '    });',
+        '  },',
+        '};',
+        '',
+      ].join('\n'),
+    );
+  }
+
+  for (const [first, second] of [
+    ['dup-official', 'dup-example'],
+    ['dup-example', 'dup-official'],
+  ] as const) {
+    it(`${first} then ${second}: the second enable fails naming ${first}, which keeps the type`, async () => {
+      writePlugin('dup-official', 'Official');
+      writePlugin('dup-example', 'Example');
+      await stack.pluginHost.scan();
+      await stack.pluginHost.enable(first, ['connectors']);
+      expect(stack.connectorRegistry.info('dup')?.label).toBe(first === 'dup-official' ? 'Official' : 'Example');
+
+      await expect(stack.pluginHost.enable(second, ['connectors'])).rejects.toThrow(
+        new RegExp(`already provided by plugin '${first}'`),
+      );
+      const view = stack.pluginHost.list().find((p) => p.name === second);
+      expect(view?.status).toBe('error');
+      expect(view?.lastError).toMatch(new RegExp(`already provided by plugin '${first}'`));
+      // The owner is untouched.
+      expect(stack.connectorRegistry.info('dup')?.label).toBe(first === 'dup-official' ? 'Official' : 'Example');
+
+      // Disabling the refused plugin never removes the owner's type.
+      await stack.pluginHost.disable(second);
+      expect(stack.connectorRegistry.has('dup')).toBe(true);
+
+      // Once the owner is disabled, the other one can take the type.
+      await stack.pluginHost.disable(first);
+      expect(stack.connectorRegistry.has('dup')).toBe(false);
+      await stack.pluginHost.enable(second, ['connectors']);
+      expect(stack.connectorRegistry.info('dup')?.label).toBe(second === 'dup-official' ? 'Official' : 'Example');
+    });
+  }
+});

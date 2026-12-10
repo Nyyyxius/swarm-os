@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { ConnectorRegistry, V1ProviderAdapter } from './connector-registry.js';
+import { ConnectorRegistry, ConnectorTypeConflictError, V1ProviderAdapter } from './connector-registry.js';
 import type {
   ChannelConnectorProvider,
   ChannelConnectorProviderV2,
@@ -48,6 +48,27 @@ describe('ConnectorRegistry', () => {
     const types = reg.types();
     expect(types).toHaveLength(1);
     expect(types[0]).toMatchObject({ type: 'fake', label: 'Fake', builtin: false });
+  });
+
+  it('a type owned by another plugin cannot be taken over; the owner keeps it, even after the refusal', async () => {
+    const reg = new ConnectorRegistry();
+    const a = new FakeProvider();
+    const b = new FakeProvider();
+    const da = reg.register('slack', a, { label: 'A', schema: null, owner: 'slack' });
+    expect(() => reg.register('slack', b, { label: 'B', schema: null, owner: 'slack-bridge' })).toThrow(ConnectorTypeConflictError);
+    expect(() => reg.register('slack', b, { label: 'B', schema: null, owner: 'slack-bridge' })).toThrow(
+      /already provided by plugin 'slack'/,
+    );
+    expect((reg.get('slack') as V1ProviderAdapter).inner).toBe(a);
+    expect(reg.info('slack')?.label).toBe('A');
+    // The same plugin re-registering (reload) replaces its own provider.
+    const a2 = new FakeProvider();
+    reg.register('slack', a2, { label: 'A2', schema: null, owner: 'slack' });
+    expect((reg.get('slack') as V1ProviderAdapter).inner).toBe(a2);
+    da.dispose(); // stale disposable of the replaced entry: no effect
+    expect(reg.has('slack')).toBe(true);
+    await flush();
+    expect(a2.stopAllCalls).toBe(0);
   });
 
   it('fires the retroactive wirer when a provider registers', () => {

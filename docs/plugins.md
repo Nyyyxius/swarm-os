@@ -725,6 +725,11 @@ contract (one Socket Mode connection per team — not production-grade). For
 Slack in production, install the official plugin **`plugins/slack/`** (v2,
 one socket per app token). Both declare the type `slack`: enable only one.
 
+**One plugin per type.** A connector type already provided by another active
+plugin cannot be taken over: the second plugin's enable fails (HTTP 422, its
+`last_error` names the plugin that owns the type) and the owner keeps it. A
+plugin re-registering its own type (reload) is fine.
+
 ---
 
 ## 7. Agent assets

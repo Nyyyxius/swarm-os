@@ -55,6 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `examples/plugins/slack-bridge` example is described as a minimal v1
   teaching example; use `plugins/slack` in production. Both declare the
   `slack` connector type, so only one can be enabled at a time.
+- Enabling a plugin that declares a connector type already provided by
+  another active plugin now fails (422, the error names that plugin) instead
+  of silently taking the type over; the owner keeps it.
 - Discord messages sent by agents no longer notify `@here`, `@everyone` or
   roles: only user mentions are kept.
 - A `thread_id` equal to the channel itself (or a thread of another channel)
