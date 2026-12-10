@@ -84,14 +84,14 @@ const plugin = {
           // apps.connections.open is Tier 1: few retries, the watchdog takes over.
           clientOptions: { retryConfig: { retries: 3, factor: 2 }, timeout: 15_000 },
         }),
-      createWeb: (token) =>
-        new WebClient(token, {
-          logger,
-          // 429s wait for Retry-After and are retried by the SDK.
-          rejectRateLimitedCalls: false,
-          retryConfig: { retries: 2, factor: 2 },
-          timeout: 15_000,
-        }),
+      createWeb: (token, opts) =>
+        opts?.posting
+          ? // Posting (chat.postMessage): NEVER retried by the SDK — after a
+            // local timeout, a late retry would post the message twice. A
+            // 429 comes back at once as « rate limited, retry in N s ».
+            new WebClient(token, { logger, rejectRateLimitedCalls: true, retryConfig: { retries: 0 }, timeout: 15_000 })
+          : // Reads, updates, reactions: 429s wait for Retry-After, 2 retries.
+            new WebClient(token, { logger, rejectRateLimitedCalls: false, retryConfig: { retries: 2, factor: 2 }, timeout: 15_000 }),
       ackReaction: () => cfg().ackReaction !== false,
       catchUpLimit: () => clampInt(cfg().catchUpLimit, 1, 200, 50),
     });

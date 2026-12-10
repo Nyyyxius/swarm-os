@@ -23,7 +23,7 @@ describe('connection status', () => {
     await h.provider.subscribe(binding('o1', 'cn_a', CFG_A), fakeSub('o1', 'cn_a').sub);
     expect(h.provider.status('o1', 'cn_a')).toBe('error');
     expect(h.provider.failure('o1', 'cn_a')).toBe('Slack: the app token is invalid (invalid_auth)');
-    const app = h.provider.pool.apps.get('xapp-1-A');
+    const app = h.provider.pool.appFor('xapp-1-A');
     app.tick();
     expect(app.retryTimer).toBeNull();
     expect(h.sockets[0].start).toHaveBeenCalledTimes(1);
@@ -101,7 +101,7 @@ describe('connection status', () => {
     let now = 1_000_000;
     const h = harness({ now: () => now });
     await h.provider.subscribe(binding('o1', 'cn_a', CFG_A), fakeSub('o1', 'cn_a').sub);
-    const app = h.provider.pool.apps.get('xapp-1-A');
+    const app = h.provider.pool.appFor('xapp-1-A');
     h.sockets[0].emit('reconnecting');
     expect(h.provider.status('o1', 'cn_a')).toBe('connecting');
     now += 30_000;
@@ -136,7 +136,7 @@ describe('catch-up after a reconnection', () => {
         { type: 'message', user: 'UALICE001', text: 'avant', ts: seenTs },
       ],
     });
-    socket.emit('reconnecting');
+    socket.emit('close');
     socket.emit('connected');
     await flush();
     await flush();
@@ -156,7 +156,7 @@ describe('catch-up after a reconnection', () => {
     const h = harness();
     await h.provider.subscribe(binding('o1', 'cn_a', CFG_A), fakeSub('o1', 'cn_a').sub);
     h.web('xoxb-bot-A').conversations.history.mockRejectedValueOnce(slackError('ratelimited'));
-    h.sockets[0].emit('reconnecting');
+    h.sockets[0].emit('close');
     h.sockets[0].emit('connected');
     await flush();
     expect(h.deps.log.warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'slack.catch_up_failed' }));

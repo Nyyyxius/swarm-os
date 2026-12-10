@@ -27,9 +27,11 @@ Ce qu'il apporte (contrat connecteur v2, `docs/plugins.md` §6) :
 - un statut par connexion (`ready`, `connecting`, `error`) avec la raison de l'erreur, une
   reconnexion automatique et un rattrapage des messages manqués pendant une coupure.
 
-Prérequis : swarm-os avec le socle connecteurs v2, Node ≥ 22.19 (l'image Docker utilise Node 24).
-Dépendances npm : `@slack/socket-mode` 3.x, `@slack/web-api` 8.x et `undici` 8.x, en JavaScript pur,
-sans module natif.
+Prérequis : swarm-os avec le socle connecteurs v2, Node ≥ 22 (l'image Docker utilise Node 24).
+Dépendances npm : `@slack/socket-mode` 3.x, `@slack/web-api` 8.x et `undici` 7.x, en JavaScript pur,
+sans module natif. `undici` est une dépendance « peer » obligatoire de `@slack/socket-mode` 3.x, qui
+accepte les versions 7 et 8. La version 7 est retenue parce qu'elle fonctionne sur tout Node ≥ 22,
+alors que la version 8 exige Node ≥ 22.19.
 
 ---
 
@@ -64,10 +66,19 @@ curl -X POST "http://<hôte>:8787/plugins/upload?name=slack" \
 Copiez le dossier `plugins/slack` dans le répertoire des plugins (`/data/plugins/slack` dans
 l'image Docker), puis cliquez sur **Scan** dans la page Plugins (ou `POST /plugins/scan`).
 
-> Un seul plugin peut fournir le type `slack`. Désactivez l'exemple `slack-bridge` s'il est
-> installé : les connexions qu'il a créées sont reprises telles quelles, le champ `channel` étant
-> accepté comme alias de `channelId`. Ces connexions doivent tout de même recevoir un **app token
-> dédié** (voir l'avertissement de la section 2).
+### Migration depuis l'exemple `slack-bridge`
+
+Un seul plugin à la fois peut fournir le type `slack`. Si `slack-bridge` est actif, l'activation de
+`slack` est refusée (HTTP 422, `last_error` : « connector type 'slack' is already provided by plugin
+'slack-bridge' — disable that plugin first »), et l'inverse est vrai aussi. Pour migrer :
+
+1. **Plugins › slack-bridge › DISABLE** ;
+2. **Plugins › slack › ENABLE** (capacité `connectors`).
+
+Les connexions Slack existantes des rôles sont reprises telles quelles : leur champ `channel` est lu
+comme `channelId`. Les équipes en cours sont reliées à chaud. Ouvrez ensuite chaque connexion pour
+renseigner sa liste blanche : les connexions d'avant la v2 ont été migrées en « ouvert à tous »,
+avec un bandeau rouge.
 
 ---
 
@@ -96,7 +107,7 @@ l'image Docker), puis cliquez sur **Scan** dans la page Plugins (ou `POST /plugi
          - app_mentions:read   # événement app_mention
          - reactions:write     # ⏳ et connector.react
          - reactions:read      # approbation par réaction ✅ ♾️ ❌
-         - users:read          # nom des auteurs (users.info)
+         - users:read          # nom des auteurs (users.info), bots.info (contrôle app ↔ bot)
          - files:read          # détails des pièces jointes reçues
    settings:
      event_subscriptions:
@@ -125,9 +136,12 @@ l'image Docker), puis cliquez sur **Scan** dans la page Plugins (ou `POST /plugi
    Le bot doit être membre de **chaque** canal relié, y compris les canaux privés.
 
 > **Une app Slack par instance swarm-os.** Si deux instances (dev et prod, ou un autre outil)
-> utilisent le même app token, Slack répartit les événements entre elles et chacune n'en reçoit
-> qu'une partie, sans aucun message d'erreur. Créez une app par instance. En revanche, plusieurs
-> rôles et plusieurs équipes d'une même instance peuvent partager la même app sans problème.
+> utilisent la même app, Slack répartit les événements entre elles et chacune n'en reçoit qu'une
+> partie, sans aucun message d'erreur. Créez une app par instance. En revanche, plusieurs rôles et
+> plusieurs équipes d'une même instance peuvent partager la même app sans problème : le plugin
+> ouvre **une seule** socket par app (repérée par l'id d'app `A…` contenu dans le jeton `xapp-`),
+> même si les connexions utilisent deux app tokens différents de cette app. La même app installée
+> dans deux workspaces fonctionne aussi : un bot token par workspace, routage par workspace et canal.
 
 ---
 
@@ -162,7 +176,8 @@ compris les invités Slack Connect. C'est déconseillé.
 
 Cliquez sur **TEST** : le plugin vérifie le bot token (`auth.test`), l'app token
 (`apps.connections.open`, la seule méthode qu'accepte un app token ; l'URL obtenue n'est pas
-utilisée), le canal (`conversations.info`) et la présence du bot dans le canal. Il répond par
+utilisée), que les deux jetons appartiennent à la même app (`bots.info`), le canal
+(`conversations.info`) et la présence du bot dans le canal. Il répond par
 exemple `OK — bot @swarm-os · workspace acme · #ops`.
 
 Enregistrez. Les équipes du rôle qui tournent déjà sont reliées à chaud, sans redémarrage. Le
@@ -204,7 +219,9 @@ de l'erreur.
 | `the bot token must start with xoxb-` | user token (`xoxp-`) ou app token dans le champ bot token | copiez le *Bot User OAuth Token* |
 | `the app token is invalid (invalid_auth)` | app token révoqué ou erroné | régénérez-le, puis enregistrez la connexion |
 | `the bot token is invalid (invalid_auth)` | app désinstallée ou jeton erroné | réinstallez l'app et recopiez le `xoxb-` |
-| `missing scope X on the bot token` | scope absent du manifest | ajoutez le scope, puis *Reinstall to Workspace* (le jeton ne change pas) ; le statut se rétablit dans les 5 minutes |
+| `missing scope X on the bot token` (statut) | scope **requis** absent (`channels:read` / `groups:read` pour vérifier le canal) | ajoutez le scope, puis *Reinstall to Workspace* (le jeton ne change pas) ; le statut se rétablit dans les 5 minutes |
+| `SLACK_MISSING_SCOPE: … reactions:write` (réponse à un outil) | scope d'une fonction **facultative** absent (réactions, `users:read`…) | la connexion reste `ready` : seule cette fonction échoue, et l'erreur n'est journalisée qu'une fois. Ajoutez le scope et réinstallez l'app |
+| `the bot token and the app token do not belong to the same Slack app` | les deux jetons viennent de deux apps différentes | prenez le `xapp-` et le `xoxb-` de la **même** app (contrôle via `bots.info`, scope `users:read` ; sans ce scope, le contrôle est sauté) |
 | `the bot is not a member of channel C…` | bot pas invité | `/invite @swarm-os` dans le canal : le statut repasse à `ready` tout de suite |
 | `channel C… not found` | id erroné, ou canal privé sans le bot | vérifiez l'id ; pour un canal privé, invitez d'abord le bot |
 | `network error … — retrying` | pas d'accès à `slack.com` (proxy, DNS) | vérifiez la sortie réseau ; la reconnexion est automatique |
@@ -219,10 +236,16 @@ Les jetons ne sont jamais écrits dans les journaux. Les événements du plugin 
 ### Limites connues
 
 - Les messages privés (DM) et les MPIM ne sont pas gérés.
-- Le rattrapage après une coupure relit l'historique du canal (`conversations.history`), donc les
-  messages racine et les réponses diffusées dans le canal. Une réponse dans un fil plus ancien,
-  postée pendant la coupure, n'est pas rattrapée. Après un redémarrage de swarm-os, aucun
-  rattrapage n'a lieu.
+- Le rattrapage relit l'historique du canal (`conversations.history`) après une vraie coupure, ou
+  après une première connexion retardée (Slack injoignable au démarrage), depuis le dernier message
+  vu par chaque connexion. Il couvre les messages racine et les réponses diffusées dans le canal,
+  pas une réponse dans un fil plus ancien. Au-delà de « Rattrapage après reconnexion » messages,
+  les plus anciens ne sont pas relus (avertissement `slack.catch_up_truncated`). Le simple
+  rafraîchissement périodique de la socket par Slack ne déclenche aucun rattrapage. Après un
+  redémarrage de swarm-os, aucun rattrapage n'a lieu.
+- Un message long est découpé en plusieurs messages Slack de 4 000 caractères au plus, après
+  conversion en mrkdwn. Il n'est jamais renvoyé automatiquement après un délai dépassé, pour
+  éviter les doublons : l'outil répond par une erreur et l'agent décide.
 - Les pièces jointes ne sont pas téléchargées. Le lien `url_private` exige le bot token, que
   l'agent n'a pas.
 - Après un rechargement du plugin, une carte d'approbation encore ouverte reste décidable, mais

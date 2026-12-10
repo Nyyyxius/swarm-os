@@ -16,9 +16,14 @@ import { SlackAppPool } from './pool.js';
 import {
   BoundedMap,
   CHANNEL_ID_RE,
+  OnceLog,
+  appIdFromSocketUrl,
+  appIdFromToken,
+  appMismatchError,
   describeSlackError,
   errMessage,
-  isPermanentSlackError,
+  isConnectionBreaking,
+  isScopeError,
   isTs,
   refusal,
   slackErrorCode,
@@ -26,7 +31,15 @@ import {
   subKey,
   withTimeout,
 } from './util.js';
-import { approvalCard, markdownToMrkdwn, notificationMessage, plainToMrkdwn, settledCard, slackReactionName } from './format.js';
+import {
+  approvalCard,
+  chunkMrkdwn,
+  markdownToMrkdwn,
+  notificationMessage,
+  plainToMrkdwn,
+  settledCard,
+  slackReactionName,
+} from './format.js';
 
 /**
  * @typedef {import('@swarm-os/plugin-sdk').ChannelConnectorProviderV2} ChannelConnectorProviderV2
@@ -45,8 +58,13 @@ import { approvalCard, markdownToMrkdwn, notificationMessage, plainToMrkdwn, set
  * @typedef {import('./app.js').WebLike} WebLike
  */
 
-/** Slack recommends ≤ 4000 chars per message; the host chunks at this length. */
+/**
+ * The host chunks the agent's Markdown at this length; the plugin chunks
+ * again AFTER the mrkdwn conversion (escaping `& < >` can lengthen a text),
+ * so a Slack message never exceeds SLACK_POST_MAX real characters.
+ */
 export const SLACK_MAX_MESSAGE_LENGTH = 3900;
+export const SLACK_POST_MAX = 4000;
 /** How long `subscribe` waits for the first checks before returning (status says the rest). */
 const SUBSCRIBE_WAIT_MS = 20_000;
 const CALL_TIMEOUT_MS = 20_000;
@@ -72,9 +90,10 @@ export function parseConfig(config) {
     return { ok: false, error: 'Slack: the bot token must start with xoxb- (OAuth & Permissions › Bot User OAuth Token)' };
   }
   if (!CHANNEL_ID_RE.test(channelId)) {
+    // The value itself is never echoed (a token pasted in the wrong field).
     return {
       ok: false,
-      error: `Slack: "${channelId.slice(0, 24)}" is not a channel id (C… or G…; right-click the channel › Copy link, the id ends the URL)`,
+      error: 'Slack: the channel id is not a channel id (C… or G…; right-click the channel › Copy link, the id ends the URL)',
     };
   }
   return { ok: true, appToken, botToken, channelId };
@@ -101,6 +120,9 @@ export class SlackConnectorProvider {
     this.bound = new Map();
     /** Bot clients for notifications sent after a team was detached. @type {BoundedMap<WebLike>} */
     this.spareWebs = new BoundedMap(20);
+    /** Set by stopAll (plugin disabled): no new socket is ever opened after it. */
+    this.stopped = false;
+    this.once = new OnceLog();
   }
 
   /**
@@ -109,7 +131,10 @@ export class SlackConnectorProvider {
    */
   async subscribe(b, sub) {
     const key = subKey(b.orchId, b.connectorId);
+    if (this.stopped) return;
     if (this.bound.has(key)) await this.unsubscribe(b.orchId, b.connectorId);
+    // Disabled while the previous binding was being released: open nothing.
+    if (this.stopped) return;
     const cfg = parseConfig(b.config);
     /** @type {SubRecord} */
     const rec = {
@@ -162,6 +187,7 @@ export class SlackConnectorProvider {
   }
 
   async stopAll() {
+    this.stopped = true;
     for (const { rec } of this.bound.values()) rec.detached = true;
     this.bound.clear();
     await this.pool.stopAll();
@@ -192,21 +218,33 @@ export class SlackConnectorProvider {
    * carrying a clear reason (and marks the connection when it is broken).
    * @template T @param {SubRecord} rec @param {() => Promise<T>} fn @returns {Promise<T>}
    */
-  async call(rec, fn) {
+  async call(rec, fn, what = 'Slack call') {
     try {
-      return await withTimeout(Promise.resolve(fn()), CALL_TIMEOUT_MS, 'Slack call');
+      return await withTimeout(Promise.resolve(fn()), CALL_TIMEOUT_MS, what);
     } catch (err) {
-      const code = slackErrorCode(err);
-      const app = this.bound.get(rec.key)?.app;
-      if (
-        app &&
-        !rec.detached &&
-        (isPermanentSlackError(err) || code === 'not_in_channel' || code === 'channel_not_found' || code === 'is_archived')
-      ) {
-        app.markError(rec, err);
-      }
-      throw refusal(`SLACK_${String(code ?? 'error').toUpperCase()}`, describeSlackError(err, { which: 'bot token', channelId: rec.channelId }));
+      throw this.refusalFor(rec, err, what);
     }
+  }
+
+  /**
+   * A Slack error → a refusal with a clear reason. Only an error that breaks
+   * the CONNECTION (token, channel) marks it in `error`; a missing scope or
+   * permission for one optional call (reactions, replies…) is returned to the
+   * caller, naming the scope, and logged once (review I3).
+   * @param {SubRecord} rec @param {unknown} err @param {string} what
+   */
+  refusalFor(rec, err, what) {
+    const code = slackErrorCode(err);
+    const app = this.bound.get(rec.key)?.app;
+    if (app && !rec.detached && isConnectionBreaking(err)) app.markError(rec, err);
+    const reason = describeSlackError(err, { which: 'bot token', channelId: rec.channelId });
+    if (isScopeError(err)) {
+      const needed = /** @type {{ data?: { needed?: unknown } }} */ (err ?? {}).data?.needed;
+      if (this.once.first(`${what}:${code}:${String(needed ?? '')}`)) {
+        this.log.warn({ event: 'slack.optional_call_failed', call: what, code, error: reason });
+      }
+    }
+    return refusal(`SLACK_${String(code ?? 'error').toUpperCase()}`, reason);
   }
 
   /**
@@ -231,7 +269,7 @@ export class SlackConnectorProvider {
       if (c === 'thread_not_found' || c === 'message_not_found' || c === 'invalid_ts_latest' || c === 'invalid_ts_oldest') {
         throw refusal(code, `${ts} is not a message of this connection's channel`);
       }
-      throw refusal(`SLACK_${String(c ?? 'error').toUpperCase()}`, describeSlackError(err, { which: 'bot token', channelId: rec.channelId }));
+      throw this.refusalFor(rec, err, 'conversations.replies');
     }
     const first = Array.isArray(res?.messages) ? res.messages[0] : null;
     if (!first || !isTs(first.ts)) throw refusal(code, `${ts} is not a message of this connection's channel`);
@@ -251,19 +289,32 @@ export class SlackConnectorProvider {
     if (m.threadId) threadTs = await this.threadRoot(rec, m.threadId, 'THREAD_NOT_IN_CHANNEL');
     else if (m.replyTo) threadTs = await this.threadRoot(rec, m.replyTo, 'MESSAGE_NOT_IN_CHANNEL');
     const bot = /** @type {NonNullable<SubRecord['bot']>} */ (rec.bot);
-    const r = await this.call(rec, () =>
-      bot.web.chat.postMessage({
-        channel: rec.channelId,
-        text: markdownToMrkdwn(m.text),
-        ...(threadTs ? { thread_ts: threadTs } : {}),
-        unfurl_links: false,
-        unfurl_media: false,
-      }),
-    );
-    const ts = str(r?.ts);
-    if (!isTs(ts)) return null;
-    rec.roots.set(ts, threadTs ?? ts);
-    return { messageId: ts, ...(threadTs ? { threadId: threadTs } : {}) };
+    // Chunk the CONVERTED text: escaping can make it longer than what the host
+    // chunked. Posted with the no-retry client: a local timeout never turns
+    // into a duplicate message posted later by an SDK retry.
+    const parts = chunkMrkdwn(markdownToMrkdwn(m.text), SLACK_POST_MAX);
+    /** @type {string | null} */
+    let first = null;
+    for (const text of parts) {
+      const r = await this.call(
+        rec,
+        () =>
+          bot.post.chat.postMessage({
+            channel: rec.channelId,
+            text,
+            ...(threadTs ? { thread_ts: threadTs } : {}),
+            unfurl_links: false,
+            unfurl_media: false,
+          }),
+        'chat.postMessage',
+      );
+      const ts = str(r?.ts);
+      if (!isTs(ts)) break;
+      rec.roots.set(ts, threadTs ?? ts);
+      first ??= ts;
+    }
+    if (!first) return null;
+    return { messageId: first, ...(threadTs ? { threadId: threadTs } : {}) };
   }
 
   /**
@@ -283,7 +334,7 @@ export class SlackConnectorProvider {
     }
     const bot = /** @type {NonNullable<SubRecord['bot']>} */ (rec.bot);
     try {
-      await this.call(rec, () => bot.web.reactions.add({ channel: rec.channelId, timestamp: messageId, name }));
+      await this.call(rec, () => bot.web.reactions.add({ channel: rec.channelId, timestamp: messageId, name }), 'reactions.add');
     } catch (err) {
       if (/already_reacted/i.test(errMessage(err))) return;
       throw err;
@@ -302,13 +353,19 @@ export class SlackConnectorProvider {
     const title = `🧵 *${plainToMrkdwn(String(opts.name ?? '').slice(0, 100))}*`;
     if (opts.fromMessageId) {
       const root = await this.threadRoot(rec, opts.fromMessageId, 'MESSAGE_NOT_IN_CHANNEL');
-      const r = await this.call(rec, () =>
-        bot.web.chat.postMessage({ channel: rec.channelId, thread_ts: root, text: title, unfurl_links: false }),
+      const r = await this.call(
+        rec,
+        () => bot.post.chat.postMessage({ channel: rec.channelId, thread_ts: root, text: title, unfurl_links: false }),
+        'chat.postMessage',
       );
       if (isTs(r?.ts)) rec.roots.set(String(r.ts), root);
       return { threadId: root, threadName: opts.name };
     }
-    const r = await this.call(rec, () => bot.web.chat.postMessage({ channel: rec.channelId, text: title, unfurl_links: false }));
+    const r = await this.call(
+      rec,
+      () => bot.post.chat.postMessage({ channel: rec.channelId, text: title, unfurl_links: false }),
+      'chat.postMessage',
+    );
     const ts = str(r?.ts);
     if (!isTs(ts)) throw refusal('SLACK_ERROR', 'Slack returned no message ts');
     rec.roots.set(ts, ts);
@@ -326,14 +383,14 @@ export class SlackConnectorProvider {
     let channel = '';
     const rec = this.live(orchId, connectorId);
     if (rec && rec.state !== 'error' && rec.bot) {
-      web = rec.bot.web;
+      web = rec.bot.post;
       channel = rec.channelId;
     } else if (!rec && binding) {
       const cfg = parseConfig(binding.config);
       if (!cfg.ok) return false;
       web = this.spareWebs.get(cfg.botToken) ?? null;
       if (!web) {
-        web = this.deps.createWeb(cfg.botToken);
+        web = this.deps.createWeb(cfg.botToken, { posting: true });
         this.spareWebs.set(cfg.botToken, web);
       }
       channel = cfg.channelId;
@@ -363,7 +420,7 @@ export class SlackConnectorProvider {
     const rec = this.live(orchId, connectorId);
     if (!rec || rec.state === 'error' || !rec.bot) return null;
     const card = approvalCard(prompt);
-    const web = rec.bot.web;
+    const web = rec.bot.post;
     try {
       const r = await withTimeout(
         Promise.resolve(web.chat.postMessage({ channel: rec.channelId, text: card.text, blocks: card.blocks, unfurl_links: false })),
@@ -440,10 +497,29 @@ export class SlackConnectorProvider {
     } catch (err) {
       return { ok: false, error: describeSlackError(err, { which: 'bot token' }) };
     }
+    /** @type {string | null} */
+    let appId = appIdFromToken(cfg.appToken);
     try {
-      await withTimeout(Promise.resolve(this.deps.createWeb(cfg.appToken).apps.connections.open({})), CALL_TIMEOUT_MS, 'apps.connections.open');
+      const open = await withTimeout(
+        Promise.resolve(this.deps.createWeb(cfg.appToken).apps.connections.open({})),
+        CALL_TIMEOUT_MS,
+        'apps.connections.open',
+      );
+      appId = appIdFromSocketUrl(open?.url) ?? appId;
     } catch (err) {
       return { ok: false, error: describeSlackError(err, { which: 'app token' }) };
+    }
+    // Both tokens must belong to the same app (else the socket of the app
+    // token never sees this bot's channel).
+    if (appId && id?.bot_id) {
+      try {
+        const info = await withTimeout(Promise.resolve(bot.bots.info({ bot: id.bot_id })), CALL_TIMEOUT_MS, 'bots.info');
+        const botApp = str(info?.bot?.app_id);
+        if (botApp && botApp !== appId) return { ok: false, error: describeSlackError(appMismatchError(botApp, appId)) };
+      } catch (err) {
+        if (!isScopeError(err)) return { ok: false, error: describeSlackError(err, { which: 'bot token' }) };
+        // users:read missing: the app check is skipped (reported below by the status of a live connection).
+      }
     }
     /** @type {any} */
     let ch;

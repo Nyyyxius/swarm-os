@@ -12,12 +12,12 @@
     "README.md"
   ],
   "engines": {
-    "node": ">=22.19"
+    "node": ">=22"
   },
   "dependencies": {
     "@slack/socket-mode": "^3.2.0",
     "@slack/web-api": "^8.7.0",
-    "undici": "^8.0.0"
+    "undici": "^7.16.0"
   },
   "devDependencies": {
     "@swarm-os/plugin-sdk": "^0.1.0"

@@ -22,6 +22,44 @@ export function isTs(v) {
 /** Public (`C…`) or private (`G…`, older) channel id. DMs (`D…`) are not supported. */
 export const CHANNEL_ID_RE = /^[CG][A-Z0-9]{6,}$/;
 
+/**
+ * The Slack app id carried by an app-level token: `xapp-<n>-<APP_ID>-<n>-<secret>`.
+ * Null when the token does not have that shape (the pool then keys by token).
+ * @param {string} appToken
+ */
+export function appIdFromToken(appToken) {
+  const m = /^xapp-\d+-(A[A-Z0-9]{4,})-/.exec(String(appToken ?? ''));
+  return m ? (m[1] ?? null) : null;
+}
+
+/** The `app_id` query parameter of an `apps.connections.open` URL, or null. @param {unknown} url */
+export function appIdFromSocketUrl(url) {
+  const m = /[?&]app_id=(A[A-Z0-9]{4,})/.exec(String(url ?? ''));
+  return m ? (m[1] ?? null) : null;
+}
+
+/** Error for a bot token that belongs to another Slack app than the app token. */
+export function appMismatchError(botAppId, appId) {
+  return Object.assign(new Error('app_mismatch'), {
+    data: { error: 'app_mismatch' },
+    slackReason: `Slack: the bot token and the app token do not belong to the same Slack app (bot token: app ${botAppId}, app token: app ${appId}) — use the tokens of one app`,
+  });
+}
+
+/**
+ * Remember what was already logged: a missing scope on an optional call is
+ * worth ONE warning, not one per message.
+ */
+export class OnceLog {
+  constructor(max = 500) {
+    this.seen = new BoundedSet(max);
+  }
+  /** True the first time `key` is seen. @param {string} key */
+  first(key) {
+    return this.seen.add(key);
+  }
+}
+
 /** Slack user ids: `U…` or (Enterprise Grid) `W…`. */
 export const USER_ID_RE = /^[UW][A-Z0-9]{6,}$/;
 
@@ -131,6 +169,7 @@ function neededScope(err) {
 
 /** Errors that a retry will not fix (the operator must change the config). */
 const PERMANENT = new Set([
+  'app_mismatch',
   'invalid_auth',
   'not_authed',
   'account_inactive',
@@ -157,6 +196,8 @@ export function isPermanentSlackError(err) {
  * @returns {string}
  */
 export function describeSlackError(err, ctx = {}) {
+  const own = /** @type {{ slackReason?: unknown }} */ (err ?? {}).slackReason;
+  if (typeof own === 'string') return own;
   const code = slackErrorCode(err);
   const which = ctx.which ?? 'token';
   const ch = ctx.channelId ? ` ${ctx.channelId}` : '';
@@ -183,8 +224,10 @@ export function describeSlackError(err, ctx = {}) {
     case 'is_archived':
       return `Slack: channel${ch} is archived`;
     case 'ratelimited':
-    case 'slack_webapi_rate_limited_error':
-      return 'Slack: rate limited, retrying later';
+    case 'slack_webapi_rate_limited_error': {
+      const after = /** @type {{ retryAfter?: unknown }} */ (err ?? {}).retryAfter;
+      return typeof after === 'number' ? `Slack: rate limited, retry in ${after} s` : 'Slack: rate limited, retry later';
+    }
     case 'team_disabled':
     case 'user_removed_from_team':
       return `Slack: the workspace or the bot user is disabled (${code})`;
@@ -198,4 +241,28 @@ export function describeSlackError(err, ctx = {}) {
 /** @param {unknown} err */
 export function errMessage(err) {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** Is this a missing-scope / permission error (an optional feature is off, the connection is fine)? @param {unknown} err */
+export function isScopeError(err) {
+  const code = slackErrorCode(err);
+  return code === 'missing_scope' || code === 'no_permission';
+}
+
+/** Errors that mean the CONNECTION is broken (token, channel), not just one call. @param {unknown} err */
+export function isConnectionBreaking(err) {
+  const code = slackErrorCode(err);
+  return (
+    code === 'invalid_auth' ||
+    code === 'not_authed' ||
+    code === 'account_inactive' ||
+    code === 'token_revoked' ||
+    code === 'token_expired' ||
+    code === 'not_allowed_token_type' ||
+    code === 'team_disabled' ||
+    code === 'user_removed_from_team' ||
+    code === 'not_in_channel' ||
+    code === 'channel_not_found' ||
+    code === 'is_archived'
+  );
 }

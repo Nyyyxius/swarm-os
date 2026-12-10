@@ -41,9 +41,89 @@ export function plainToMrkdwn(s) {
   return defuseWords(escapeText(String(s ?? '')));
 }
 
-/** @param {string} s @param {number} max */
+/** Plain text only (before escaping). @param {string} s @param {number} max */
 export function truncate(s, max) {
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+/**
+ * Where to cut mrkdwn at most `n` chars in: on a space when one is near, and
+ * never inside an entity (`&amp;`) nor a `<…>` link / mention.
+ * @param {string} s @param {number} n
+ */
+function safeCut(s, n) {
+  if (s.length <= n) return s.length;
+  let cut = n;
+  const space = s.lastIndexOf(' ', n);
+  if (space >= n * 0.6) cut = space;
+  const head = s.slice(0, cut);
+  const amp = head.lastIndexOf('&');
+  if (amp >= 0 && amp > head.length - 6 && !head.slice(amp).includes(';')) cut = amp;
+  const lt = s.slice(0, cut).lastIndexOf('<');
+  if (lt >= 0 && lt > s.slice(0, cut).lastIndexOf('>') && lt > 0) cut = lt;
+  return Math.max(1, cut);
+}
+
+/** Number of code-fence lines in mrkdwn. @param {string} s */
+function fenceCount(s) {
+  return (s.match(/^\s*```/gm) ?? []).length;
+}
+
+/**
+ * Truncate mrkdwn to `max` chars without breaking an entity, a link, or a
+ * code block (an open fence is closed).
+ * @param {string} s @param {number} max
+ */
+export function truncateMrkdwn(s, max) {
+  if (s.length <= max) return s;
+  let t = s.slice(0, safeCut(s, max - 5)) + '…';
+  if (fenceCount(t) % 2 === 1) t += '\n```';
+  return t;
+}
+
+/**
+ * Split mrkdwn into messages of at most `max` REAL characters (after
+ * escaping), on line boundaries first; a code block cut in two is closed and
+ * reopened; entities and `<…>` tokens are never split.
+ * @param {string} text @param {number} [max]
+ * @returns {string[]}
+ */
+export function chunkMrkdwn(text, max = 4000) {
+  if (text.length <= max) return [text];
+  const FENCE = '```';
+  /** @type {string[]} */
+  const out = [];
+  let cur = '';
+  let inFence = false;
+  const flush = () => {
+    if (cur && cur !== FENCE) out.push(inFence ? `${cur}\n${FENCE}` : cur);
+    cur = inFence ? FENCE : '';
+  };
+  for (const original of text.split('\n')) {
+    let line = original;
+    const isFence = /^\s*```/.test(original);
+    for (;;) {
+      // Keep room for the closing fence a cut inside a code block needs.
+      const reserve = inFence ? FENCE.length + 1 : 0;
+      const room = max - reserve - (cur ? cur.length + 1 : 0);
+      if (line.length <= room) {
+        cur = cur ? `${cur}\n${line}` : line;
+        break;
+      }
+      if (cur && cur !== FENCE && room < max / 4) {
+        flush();
+        continue;
+      }
+      const cut = safeCut(line, Math.max(1, room));
+      cur = cur ? `${cur}\n${line.slice(0, cut)}` : line.slice(0, cut);
+      line = line.slice(cut).replace(/^ /, '');
+      flush();
+      if (!line) break;
+    }
+    if (isFence) inFence = !inFence;
+  }
+  if (cur && cur !== FENCE) out.push(cur);
+  return out.filter((c) => c.trim().length > 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -310,12 +390,12 @@ export function decisionEmojiForReaction(name) {
  * @returns {{ text: string; blocks: object[]; head: string }}
  */
 export function approvalCard(p) {
-  const head = truncate(
+  const head = truncateMrkdwn(
     `🔐 *Approbation requise* — ${plainToMrkdwn(p.orchestratorName)} :: ${plainToMrkdwn(p.sessionName)}\n` +
       markdownToMrkdwn(p.summary),
     SECTION_MAX,
   );
-  const body = truncate(markdownToMrkdwn(p.text), SECTION_MAX);
+  const body = truncateMrkdwn(markdownToMrkdwn(p.text), SECTION_MAX);
   /** @type {object[]} */
   const blocks = [{ type: 'section', text: { type: 'mrkdwn', text: body } }];
   const decides = p.render !== 'none' && Array.isArray(p.actions) && p.actions.length > 0;
@@ -361,7 +441,7 @@ export function settledCard(head, outcome) {
     text: o,
     blocks: [
       { type: 'section', text: { type: 'mrkdwn', text: head || '🔐 *Approbation*' } },
-      { type: 'context', elements: [{ type: 'mrkdwn', text: truncate(o, SECTION_MAX) }] },
+      { type: 'context', elements: [{ type: 'mrkdwn', text: truncateMrkdwn(o, SECTION_MAX) }] },
     ],
   };
 }
@@ -438,7 +518,7 @@ export function notificationMessage(n) {
   /** @type {object[]} */
   const blocks = [{ type: 'section', text: { type: 'mrkdwn', text: `*${title}* — ${plainToMrkdwn(where)}` } }];
   if (n.message) {
-    blocks.push({ type: 'section', text: { type: 'mrkdwn', text: truncate(plainToMrkdwn(n.message), SECTION_MAX) } });
+    blocks.push({ type: 'section', text: { type: 'mrkdwn', text: truncateMrkdwn(plainToMrkdwn(n.message), SECTION_MAX) } });
   }
   if (fields.length > 0) blocks.push({ type: 'section', fields });
   if (kind === 'session.approval_requested') {

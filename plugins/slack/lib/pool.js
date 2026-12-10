@@ -1,13 +1,25 @@
 /**
- * Pool of Slack apps keyed by APP TOKEN: one Socket Mode connection per app
- * token, refcounted by the connections that use it (each connection is one
+ * Pool of Slack apps keyed by APP ID: one Socket Mode connection per Slack
+ * app, refcounted by the connections that use it (each connection is one
  * `SubRecord`, key `orchId:connectorId`). The socket stops when its last
  * connection leaves; the next subscribe opens a fresh one.
+ *
+ * The app id is read from the `xapp-<n>-<APP_ID>-…` token, so two app-level
+ * tokens of the SAME app share one socket (two sockets of one app would split
+ * its events between them). A token of another shape falls back to a key by
+ * token.
  */
 
 import { SlackApp } from './app.js';
+import { appIdFromToken } from './util.js';
 
 /** @typedef {import('./app.js').SlackDeps} SlackDeps @typedef {import('./app.js').SubRecord} SubRecord */
+
+/** Pool key of an app token. @param {string} appToken */
+export function poolKey(appToken) {
+  const appId = appIdFromToken(appToken);
+  return appId ? `app:${appId}` : `token:${appToken}`;
+}
 
 export class SlackAppPool {
   /** @param {SlackDeps} deps */
@@ -19,10 +31,11 @@ export class SlackAppPool {
 
   /** Bind `rec` to the app of its token (created on first use). @param {SubRecord} rec */
   attach(rec) {
-    let app = this.apps.get(rec.appToken);
+    const key = poolKey(rec.appToken);
+    let app = this.apps.get(key);
     if (!app) {
-      app = new SlackApp(rec.appToken, this.deps);
-      this.apps.set(rec.appToken, app);
+      app = new SlackApp(rec.appToken, this.deps, appIdFromToken(rec.appToken));
+      this.apps.set(key, app);
     }
     app.addSub(rec);
     return app;
@@ -36,14 +49,19 @@ export class SlackAppPool {
     if (!app) return;
     app.removeSub(rec.key);
     if (app.subs.size > 0) return;
-    if (this.apps.get(rec.appToken) === app) this.apps.delete(rec.appToken);
+    for (const [k, a] of this.apps) if (a === app) this.apps.delete(k);
     this.deps.log.info({ event: 'slack.pool.app_stopping_last_unsubscribed' });
     await app.stop();
   }
 
-  /** Connections holding `appToken` (tests / diagnostics). @param {string} appToken */
+  /** Connections held by the app of `appToken` (tests / diagnostics). @param {string} appToken */
   refCount(appToken) {
-    return this.apps.get(appToken)?.subs.size ?? 0;
+    return this.apps.get(poolKey(appToken))?.subs.size ?? 0;
+  }
+
+  /** The app serving `appToken`, if any. @param {string} appToken */
+  appFor(appToken) {
+    return this.apps.get(poolKey(appToken)) ?? null;
   }
 
   /** Live apps (= Socket Mode connections). */

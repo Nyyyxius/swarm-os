@@ -1,39 +1,47 @@
 /**
- * SlackApp — ONE Socket Mode connection for one app token, shared by every
- * connection (team × channel) that uses it.
+ * SlackApp — ONE Socket Mode connection per Slack APP, shared by every
+ * connection (team × channel) that uses that app.
  *
  * Why one: Slack does not broadcast an event to every Socket Mode connection
- * of an app, it hands it to ONE of them. Two sockets on the same app token
- * would each see about half of the messages (the bug of the v1
- * `slack-bridge` example). So the pool keys apps by app token and this class
- * routes every event itself: by channel, then to every connection bound to
- * that channel (fan-out — two teams on one channel both get the message).
+ * of an app, it hands it to ONE of them. Two sockets of the same app (even
+ * opened with two different `xapp-` tokens of that app) would each see about
+ * half of the messages — the bug of the v1 `slack-bridge` example. So the pool
+ * keys apps by app id (read from the `xapp-` token) and this class routes
+ * every event itself: by channel (and workspace), then to every connection
+ * bound to that channel (fan-out — two teams on one channel both get it).
  *
  * Responsibilities:
  *  - lifecycle of the socket: start, status, retry with backoff, a watchdog
- *    that restarts it if the SDK's own reconnection gave up, clear errors;
- *  - per connection: bot identity (`auth.test`) and channel checks
- *    (`conversations.info`, membership), re-checked later when they fail for
- *    a reason the operator can fix (bot invited, scope added);
+ *    that restarts it if the SDK's own reconnection gave up, clear errors,
+ *    switch to another token of the same app when the current one is removed
+ *    or rejected;
+ *  - per connection: bot identity (`auth.test`), bot ↔ app consistency
+ *    (`bots.info`), channel checks (`conversations.info`, membership),
+ *    re-checked later when they fail for a reason the operator can fix;
  *  - inbound: messages of the channel and its threads + `app_mention`, own and
  *    bot messages ignored, early allow-list reject, names resolved
  *    (`users.info`, cached), ⏳ acknowledgement when the host delivered;
  *  - approvals: buttons (`interactive`), ✅ ♾️ ❌ reactions and replies in the
- *    card's thread → `sub.tryResolveApproval`, then the card is updated;
- *  - catch-up: after a reconnection, `conversations.history` since the last
- *    seen ts of each connection, bounded.
+ *    card's thread → `sub.tryResolveApproval` (the connection that posted the
+ *    card first), then the card is updated;
+ *  - catch-up: after a lost connection, or after a first connection that came
+ *    late (failed start), `conversations.history` since the last ts seen by
+ *    each connection — frozen at the moment of the reconnection — bounded.
  *
- * Nothing here may throw into the SDK's event emitter or the host: every
- * handler acks first, then runs inside a try/catch.
+ * Nothing here may throw into the SDK's event emitter or the host. An event
+ * received while the app is stopping is NOT acked, so Slack redelivers it.
  */
 
 import {
   BoundedMap,
   BoundedSet,
+  OnceLog,
   USER_ID_RE,
+  appMismatchError,
   describeSlackError,
   errMessage,
   isPermanentSlackError,
+  isScopeError,
   isTs,
   slackErrorCode,
   str,
@@ -60,6 +68,7 @@ import {
  * @typedef {{
  *   auth: { test(a?: object): Promise<any> },
  *   apps: { connections: { open(a?: object): Promise<any> } },
+ *   bots: { info(a: object): Promise<any> },
  *   chat: { postMessage(a: object): Promise<any>, update(a: object): Promise<any>, postEphemeral(a: object): Promise<any> },
  *   conversations: { info(a: object): Promise<any>, history(a: object): Promise<any>, replies(a: object): Promise<any> },
  *   reactions: { add(a: object): Promise<any> },
@@ -71,12 +80,15 @@ import {
  *   on(event: string, cb: (...a: any[]) => unknown): unknown,
  *   start(): Promise<unknown>,
  *   disconnect(): Promise<void>,
+ *   websocket?: unknown,
  * }} SocketLike
  *
+ * `createWeb(token, { posting: true })` must return a client that never
+ * retries by itself (no duplicate post after a local timeout).
  * @typedef {{
  *   log: Logger,
  *   createSocket(appToken: string): SocketLike,
- *   createWeb(token: string): WebLike,
+ *   createWeb(token: string, opts?: { posting?: boolean }): WebLike,
  *   ackReaction?: () => boolean,
  *   catchUpLimit?: () => number,
  *   now?: () => number,
@@ -87,7 +99,9 @@ import {
  * @typedef {{
  *   token: string,
  *   web: WebLike,
+ *   post: WebLike,
  *   identity: { userId: string, botId?: string, teamId?: string, team?: string, user?: string } | null,
+ *   appId: string | null | undefined,
  *   pending: Promise<any> | null,
  *   error: unknown,
  * }} BotEntry
@@ -115,7 +129,7 @@ import {
 
 /** Message subtypes a human posts; every other one (edits, deletes, joins, bots…) is ignored. */
 const HUMAN_SUBTYPES = new Set([undefined, '', 'file_share', 'thread_broadcast', 'me_message']);
-/** Bot-token errors that only a config change fixes: no automatic re-check. */
+/** Errors that only a config change fixes: no automatic re-check. */
 const TOKEN_ERRORS = new Set([
   'invalid_auth',
   'not_authed',
@@ -123,6 +137,7 @@ const TOKEN_ERRORS = new Set([
   'token_revoked',
   'token_expired',
   'not_allowed_token_type',
+  'app_mismatch',
 ]);
 const HOURGLASS = 'hourglass_flowing_sand';
 const CALL_TIMEOUT_MS = 20_000;
@@ -144,10 +159,21 @@ export function tsFromMs(ms) {
   return `${Math.floor(ms / 1000)}.${String(ms % 1000).padStart(3, '0')}000`;
 }
 
+/** Connections of a channel, the one that posted card `cardTs` first. @param {Iterable<SubRecord>} recs @param {string} cardTs */
+function cardOwnerFirst(recs, cardTs) {
+  const list = [...recs];
+  return [...list.filter((r) => r.cards.has(cardTs)), ...list.filter((r) => !r.cards.has(cardTs))];
+}
+
 export class SlackApp {
-  /** @param {string} appToken @param {SlackDeps} deps */
-  constructor(appToken, deps) {
+  /**
+   * @param {string} appToken token the socket opens with (other tokens of the same app may join)
+   * @param {SlackDeps} deps
+   * @param {string | null} [appId] Slack app id, when known from the token
+   */
+  constructor(appToken, deps, appId = null) {
     this.appToken = appToken;
+    this.appId = appId;
     this.deps = deps;
     this.log = deps.log;
     this.now = deps.now ?? (() => Date.now());
@@ -159,9 +185,17 @@ export class SlackApp {
     /** @type {SocketLike | null} */
     this.socket = null;
     this.stopped = false;
-    /** The socket was connected, then lost: catch up at the next `connected`. */
-    this.lostConnection = false;
+    /**
+     * Something may have been missed since the last connection (socket lost,
+     * or the start failed while connections were already waiting): catch up
+     * at the next `connected`. A plain socket refresh (Slack's periodic
+     * `disconnect: warning` — the old socket keeps delivering until the new
+     * one is up) does not set it.
+     */
+    this.needCatchUp = false;
     this.everConnected = false;
+    /** @type {Set<string>} app tokens rejected for good (another one of the app may work). */
+    this.rejectedTokens = new Set();
     /** @type {Promise<void> | null} */
     this.startPromise = null;
     /** @type {ReturnType<typeof setTimeout> | null} */
@@ -176,8 +210,9 @@ export class SlackApp {
     this.bots = new Map();
     /** Dedupe of envelopes, messages (`message` + `app_mention` share a ts), clicks. */
     this.seen = new BoundedSet(5000);
-    /** @type {BoundedMap<{ name: string, at: number }>} */
+    /** @type {BoundedMap<{ name: string, isBot: boolean, at: number }>} */
     this.users = new BoundedMap(2000);
+    this.once = new OnceLog();
     const every = deps.watchdogMs ?? 30_000;
     /** @type {ReturnType<typeof setInterval> | null} */
     this.watchdog = every > 0 ? setInterval(() => this.tick(), every) : null;
@@ -200,6 +235,10 @@ export class SlackApp {
     rec.bot = this.botFor(rec.botToken);
     // The catch-up window of a new connection starts now.
     rec.lastSeenTs = tsFromMs(this.now());
+    // A token that was rejected may have been fixed (re-entered): give it a chance.
+    if (rec.appToken !== this.appToken && this.permanentError && !this.rejectedTokens.has(rec.appToken)) {
+      void this.switchToken(rec.appToken);
+    }
   }
 
   /** @param {string} key */
@@ -214,13 +253,26 @@ export class SlackApp {
     set?.delete(rec);
     if (set && set.size === 0) this.byChannel.delete(rec.channelId);
     if (![...this.subs.values()].some((r) => r.botToken === rec.botToken)) this.bots.delete(rec.botToken);
+    // The socket's token is no longer configured anywhere: move to one that is.
+    if (this.subs.size > 0 && ![...this.subs.values()].some((r) => r.appToken === this.appToken)) {
+      const next = [...this.subs.values()][0]?.appToken;
+      if (next) void this.switchToken(next);
+    }
   }
 
   /** @param {string} token @returns {BotEntry} */
   botFor(token) {
     let entry = this.bots.get(token);
     if (!entry) {
-      entry = { token, web: this.deps.createWeb(token), identity: null, pending: null, error: null };
+      entry = {
+        token,
+        web: this.deps.createWeb(token),
+        post: this.deps.createWeb(token, { posting: true }),
+        identity: null,
+        appId: undefined,
+        pending: null,
+        error: null,
+      };
       this.bots.set(token, entry);
     }
     return entry;
@@ -259,8 +311,30 @@ export class SlackApp {
   }
 
   /**
-   * Check the bot token and the channel of one connection. Never throws: the
-   * outcome is the record's `state` / `error`.
+   * The Slack app the bot token belongs to (`bots.info`, scope users:read),
+   * or null when it cannot be told (scope missing: the check is skipped).
+   * @param {BotEntry} bot
+   */
+  async botAppId(bot) {
+    if (bot.appId !== undefined) return bot.appId;
+    const botId = bot.identity?.botId;
+    if (!botId) return null;
+    try {
+      const r = await withTimeout(Promise.resolve(bot.web.bots.info({ bot: botId })), CALL_TIMEOUT_MS, 'bots.info');
+      bot.appId = str(r?.bot?.app_id) || null;
+    } catch (err) {
+      if (!isScopeError(err)) throw err;
+      bot.appId = null;
+      if (this.once.first(`bots.info:${slackErrorCode(err)}`)) {
+        this.log.warn({ event: 'slack.app_check_skipped', error: describeSlackError(err, { which: 'bot token' }) });
+      }
+    }
+    return bot.appId;
+  }
+
+  /**
+   * Check the bot token, that it belongs to this app, and the channel of one
+   * connection. Never throws: the outcome is the record's `state` / `error`.
    * @param {SubRecord} rec
    */
   async verify(rec) {
@@ -270,6 +344,10 @@ export class SlackApp {
     const bot = rec.bot;
     try {
       await this.identify(bot);
+      if (this.appId) {
+        const botApp = await this.botAppId(bot);
+        if (botApp && botApp !== this.appId) throw appMismatchError(botApp, this.appId);
+      }
       const info = await withTimeout(
         Promise.resolve(bot.web.conversations.info({ channel: rec.channelId })),
         CALL_TIMEOUT_MS,
@@ -290,9 +368,9 @@ export class SlackApp {
   }
 
   /**
-   * A connection is broken (bad token, missing scope, bot not in the channel…):
-   * status `error` with a clear reason, re-checked later unless only a new
-   * token can fix it.
+   * A connection is broken (bad token, wrong app, missing required scope, bot
+   * not in the channel…): status `error` with a clear reason, re-checked later
+   * unless only a config change can fix it.
    * @param {SubRecord} rec @param {unknown} err
    */
   markError(rec, err) {
@@ -332,6 +410,18 @@ export class SlackApp {
     return null;
   }
 
+  /**
+   * Log a non-fatal problem of an optional feature (a missing scope for
+   * reactions, users.info…) once per kind, not once per message.
+   * @param {string} what @param {unknown} err
+   */
+  noteOnce(what, err) {
+    const code = slackErrorCode(err) ?? 'error';
+    const needed = /** @type {{ data?: { needed?: unknown } }} */ (err ?? {}).data?.needed;
+    if (!this.once.first(`${what}:${code}:${String(needed ?? '')}`)) return;
+    this.log.warn({ event: 'slack.optional_call_failed', call: what, code, error: describeSlackError(err, { which: 'bot token' }) });
+  }
+
   // -------------------------------------------------------------------------
   // Socket lifecycle
   // -------------------------------------------------------------------------
@@ -367,13 +457,48 @@ export class SlackApp {
       this.onConnected();
     } catch (err) {
       if (this.stopped) return;
-      this.permanentError = isPermanentSlackError(err);
+      // Connections may already be waiting: what they miss until the first
+      // connection must be caught up then (review I2).
+      if (this.subs.size > 0) this.needCatchUp = true;
+      const permanent = isPermanentSlackError(err);
       this.error = describeSlackError(err, { which: 'app token' });
-      if (!this.permanentError) this.error += ' — retrying';
+      if (permanent) {
+        this.rejectedTokens.add(this.appToken);
+        // Another token of the same app is configured: use it.
+        const other = [...this.subs.values()].map((r) => r.appToken).find((t) => !this.rejectedTokens.has(t));
+        if (other) {
+          this.log.warn({ event: 'slack.socket_token_rejected_switching', code: slackErrorCode(err) });
+          void this.switchToken(other);
+          return;
+        }
+      }
+      this.permanentError = permanent;
+      if (!permanent) this.error += ' — retrying';
       this.setState('error');
       this.log.warn({ event: 'slack.socket_start_failed', code: slackErrorCode(err), error: this.error });
-      if (!this.permanentError) this.scheduleRetry();
+      if (!permanent) this.scheduleRetry();
     }
+  }
+
+  /** Reopen the socket with another app token of the same app. @param {string} token */
+  async switchToken(token) {
+    if (this.stopped || token === this.appToken) return;
+    const old = this.socket;
+    this.socket = null;
+    this.appToken = token;
+    this.permanentError = false;
+    this.error = null;
+    if (this.state === 'ready') this.needCatchUp = true;
+    this.setState('connecting');
+    if (old) {
+      try {
+        await withTimeout(Promise.resolve(old.disconnect()), 5000, 'socket disconnect');
+      } catch (err) {
+        this.log.warn({ event: 'slack.socket_disconnect_failed', error: errMessage(err) });
+      }
+    }
+    if (this.startPromise) await this.startPromise.catch(() => undefined);
+    await this.ensureStarted();
   }
 
   scheduleRetry() {
@@ -402,17 +527,26 @@ export class SlackApp {
 
   /** @param {SocketLike} socket */
   wire(socket) {
+    // Lifecycle events of a socket we replaced (token switch) are ignored.
+    const current = () => !this.stopped && this.socket === socket;
     socket.on('connected', () => {
-      if (!this.stopped) this.onConnected();
+      if (current()) this.onConnected();
     });
     socket.on('reconnecting', () => {
-      if (this.stopped) return;
-      if (this.state === 'ready') this.lostConnection = true;
-      this.setState('connecting');
+      // Also emitted for Slack's periodic refresh, where nothing is lost: the
+      // loss itself is detected on `close` of the ACTIVE websocket.
+      if (current()) this.setState('connecting');
+    });
+    socket.on('close', (/** @type {unknown} */ ws) => {
+      if (!current()) return;
+      const active = socket.websocket;
+      if (active !== undefined && ws !== undefined && ws !== active) return; // a retiring socket
+      if (this.state === 'ready' || this.everConnected) this.needCatchUp = true;
+      if (this.state !== 'error') this.setState('connecting');
     });
     socket.on('disconnected', () => {
-      if (this.stopped || this.permanentError) return;
-      if (this.state === 'ready') this.lostConnection = true;
+      if (!current() || this.permanentError) return;
+      if (this.state === 'ready') this.needCatchUp = true;
       if (this.state !== 'error') this.setState('connecting');
     });
     socket.on('message', (/** @type {any} */ a) => this.onEvent(a, 'message'));
@@ -422,15 +556,21 @@ export class SlackApp {
   }
 
   onConnected() {
-    const catchUp = this.lostConnection;
-    this.lostConnection = false;
+    // Freeze every connection's window NOW, before any live event of the new
+    // socket advances it (review I1).
+    /** @type {Map<SubRecord, string> | null} */
+    const snapshot = this.needCatchUp
+      ? new Map([...this.subs.values()].filter((r) => r.lastSeenTs).map((r) => [r, /** @type {string} */ (r.lastSeenTs)]))
+      : null;
+    this.needCatchUp = false;
     if (this.state !== 'ready') this.log.info({ event: 'slack.socket_connected', reconnect: this.everConnected });
     this.everConnected = true;
     this.error = null;
     this.permanentError = false;
+    this.rejectedTokens.clear();
     this.retryDelay = 0;
     this.setState('ready');
-    if (catchUp) void this.catchUp();
+    if (snapshot && snapshot.size > 0) void this.catchUp(snapshot);
   }
 
   async stop() {
@@ -454,43 +594,60 @@ export class SlackApp {
   }
 
   // -------------------------------------------------------------------------
-  // Catch-up after a reconnection
+  // Catch-up
   // -------------------------------------------------------------------------
 
-  async catchUp() {
+  /**
+   * Re-read what each connection may have missed, from its frozen window.
+   * Connections run in parallel; their messages go through the normal
+   * pipeline (dedupe by channel:ts drops what already arrived live).
+   * @param {Map<SubRecord, string>} snapshot
+   */
+  async catchUp(snapshot) {
     const limit = Math.max(1, Math.min(200, Math.floor(this.deps.catchUpLimit?.() ?? 50)));
-    for (const rec of [...this.subs.values()]) {
-      if (rec.detached || rec.state !== 'ready' || !rec.bot || !rec.lastSeenTs) continue;
-      try {
-        const r = await withTimeout(
-          Promise.resolve(
-            rec.bot.web.conversations.history({ channel: rec.channelId, oldest: rec.lastSeenTs, inclusive: false, limit }),
-          ),
-          CALL_TIMEOUT_MS,
-          'conversations.history',
-        );
-        const msgs = (Array.isArray(r?.messages) ? r.messages : [])
-          .filter((/** @type {any} */ m) => m && isTs(m.ts))
-          .sort((/** @type {any} */ a, /** @type {any} */ b) => compareTs(a.ts, b.ts));
-        if (msgs.length > 0) {
-          this.log.info({
-            event: 'slack.catch_up',
+    await Promise.all(
+      [...snapshot].map(async ([rec, oldest]) => {
+        if (rec.detached || rec.state !== 'ready' || !rec.bot) return;
+        try {
+          const r = await withTimeout(
+            Promise.resolve(rec.bot.web.conversations.history({ channel: rec.channelId, oldest, inclusive: false, limit })),
+            CALL_TIMEOUT_MS,
+            'conversations.history',
+          );
+          const raw = Array.isArray(r?.messages) ? r.messages : [];
+          const msgs = raw
+            .filter((/** @type {any} */ m) => m && isTs(m.ts))
+            .sort((/** @type {any} */ a, /** @type {any} */ b) => compareTs(a.ts, b.ts));
+          if (raw.length >= limit || r?.has_more === true) {
+            this.log.warn({
+              event: 'slack.catch_up_truncated',
+              orchId: rec.orchId,
+              connectorId: rec.connectorId,
+              channelId: rec.channelId,
+              limit,
+              note: 'more messages were missed than catchUpLimit: the oldest ones are not replayed',
+            });
+          }
+          if (msgs.length > 0) {
+            this.log.info({
+              event: 'slack.catch_up',
+              orchId: rec.orchId,
+              connectorId: rec.connectorId,
+              channelId: rec.channelId,
+              count: msgs.length,
+            });
+          }
+          for (const m of msgs) await this.handleMessage({ ...m, channel: rec.channelId });
+        } catch (err) {
+          this.log.warn({
+            event: 'slack.catch_up_failed',
             orchId: rec.orchId,
             connectorId: rec.connectorId,
-            channelId: rec.channelId,
-            count: msgs.length,
+            error: describeSlackError(err, { which: 'bot token', channelId: rec.channelId }),
           });
         }
-        for (const m of msgs) await this.handleMessage({ ...m, channel: rec.channelId });
-      } catch (err) {
-        this.log.warn({
-          event: 'slack.catch_up_failed',
-          orchId: rec.orchId,
-          connectorId: rec.connectorId,
-          error: describeSlackError(err, { which: 'bot token', channelId: rec.channelId }),
-        });
-      }
-    }
+      }),
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -499,18 +656,20 @@ export class SlackApp {
 
   /** @param {any} args @param {'message' | 'app_mention' | 'reaction_added'} type */
   async onEvent(args, type) {
+    // Stopping: do NOT ack — Slack redelivers the envelope to the live socket.
+    if (this.stopped) return;
     try {
       await args?.ack?.();
     } catch {
       /* the envelope will be retried by Slack; dedupe catches it */
     }
-    if (this.stopped) return;
     try {
       const eventId = str(args?.body?.event_id);
       if (eventId && !this.seen.add(`evt:${eventId}`)) return;
       const ev = args?.event ?? {};
-      if (type === 'reaction_added') await this.handleReaction(ev);
-      else await this.handleMessage(ev);
+      const team = str(args?.body?.team_id) || str(ev.team);
+      if (type === 'reaction_added') await this.handleReaction(ev, team);
+      else await this.handleMessage(ev, team);
     } catch (err) {
       this.log.warn({ event: 'slack.event_failed', type, error: errMessage(err) });
     }
@@ -520,6 +679,17 @@ export class SlackApp {
   isOwnBot(userId) {
     for (const b of this.bots.values()) if (b.identity?.userId === userId) return true;
     return false;
+  }
+
+  /**
+   * Connections of `channel` in workspace `team` (same app installed in two
+   * workspaces: a channel id is matched within its workspace).
+   * @param {string} channel @param {string} [team]
+   */
+  recsFor(channel, team) {
+    const set = this.byChannel.get(channel);
+    if (!set || set.size === 0) return [];
+    return [...set].filter((r) => !r.detached && (!team || !r.bot?.identity?.teamId || r.bot.identity.teamId === team));
   }
 
   /** @param {SubRecord} rec @param {string} userId */
@@ -537,38 +707,50 @@ export class SlackApp {
     return this.users.get(id)?.name;
   }
 
-  /** Display name of a user (`users.info`, cached 1 h). Falls back to the id. @param {WebLike} web @param {string} id */
-  async userName(web, id) {
+  /**
+   * Display name and bot flag of a user (`users.info`, cached 1 h). Falls back
+   * to the id (bot flag unknown → false) when the scope is missing.
+   * @param {WebLike} web @param {string} id
+   */
+  async userInfo(web, id) {
     const hit = this.users.get(id);
-    if (hit && this.now() - hit.at < USER_TTL_MS) return hit.name;
+    if (hit && this.now() - hit.at < USER_TTL_MS) return hit;
     try {
       const r = await withTimeout(Promise.resolve(web.users.info({ user: id })), 10_000, 'users.info');
       const u = r?.user ?? {};
       const name = str(u.profile?.display_name) || str(u.real_name) || str(u.profile?.real_name) || str(u.name) || id;
-      this.users.set(id, { name, at: this.now() });
-      return name;
-    } catch {
-      // No scope / transient: remember the id for a few minutes, never block delivery.
-      this.users.set(id, { name: id, at: this.now() - USER_TTL_MS + 300_000 });
-      return id;
+      const entry = { name, isBot: u.is_bot === true || id === 'USLACKBOT', at: this.now() };
+      this.users.set(id, entry);
+      return entry;
+    } catch (err) {
+      this.noteOnce('users.info', err);
+      // Remember the id for a few minutes, never block delivery.
+      const entry = { name: id, isBot: false, at: this.now() - USER_TTL_MS + 300_000 };
+      this.users.set(id, entry);
+      return entry;
     }
   }
 
-  /** @param {any} ev */
-  async handleMessage(ev) {
+  /** @param {WebLike} web @param {string} id */
+  async userName(web, id) {
+    return (await this.userInfo(web, id)).name;
+  }
+
+  /** @param {any} ev @param {string} [team] */
+  async handleMessage(ev, team) {
     const channel = str(ev?.channel);
-    const recs = this.byChannel.get(channel);
-    if (!recs || recs.size === 0) return;
+    const all = this.recsFor(channel, team);
+    if (all.length === 0) return;
     const ts = str(ev.ts);
     if (!isTs(ts)) return;
     const threadTs = isTs(ev.thread_ts) && ev.thread_ts !== ts ? String(ev.thread_ts) : undefined;
-    for (const rec of recs) {
+    for (const rec of all) {
       rec.roots.set(ts, threadTs ?? ts);
       if (!rec.lastSeenTs || compareTs(ts, rec.lastSeenTs) > 0) rec.lastSeenTs = ts;
     }
     // Our bot was just invited: re-check the connections of this channel.
     if ((ev.subtype === 'channel_join' || ev.subtype === 'group_join') && this.isOwnBot(str(ev.user))) {
-      for (const rec of recs) if (rec.state === 'error') void this.verify(rec);
+      for (const rec of all) if (rec.state === 'error') void this.verify(rec);
       return;
     }
     if (!this.seen.add(`msg:${channel}:${ts}`)) return; // `message` + `app_mention`, retries, catch-up
@@ -579,7 +761,7 @@ export class SlackApp {
     if (!USER_ID_RE.test(user) || this.isOwnBot(user)) return;
 
     // Early reject (before users.info and the rest): the host re-checks anyway.
-    const candidates = [...recs].filter((r) => !r.detached && r.bot && this.allowed(r, user));
+    const candidates = all.filter((r) => r.bot && this.allowed(r, user));
     if (candidates.length === 0) {
       this.log.info({ event: 'slack.author_not_allowed', channelId: channel, authorId: user });
       return;
@@ -589,6 +771,20 @@ export class SlackApp {
     const mentions = mentionedUserIds(ev.text).slice(0, 10);
     await Promise.all(mentions.map((id) => this.userName(web, id)));
     const text = renderInboundText(ev.text, (id) => this.cachedName(id));
+
+    // A reply in the thread of an approval card may DECIDE it. A consumed
+    // decision reaches NO lead inbox, through no connection (review M2).
+    if (threadTs) {
+      for (const rec of cardOwnerFirst(candidates, threadTs)) {
+        if (rec.detached) continue;
+        const d = this.decide(rec, { via: 'reply', messageId: threadTs, text, authorId: user, authorName });
+        if (d.consumed) {
+          await this.afterDecision(rec, { cardTs: threadTs, user, authorName, result: d, via: 'reply' });
+          return;
+        }
+      }
+    }
+
     const files = describeFiles(ev.files);
     const content = [text.trim(), files.lines.length > 0 ? `Attachments:\n${files.lines.join('\n')}` : '']
       .filter(Boolean)
@@ -599,14 +795,6 @@ export class SlackApp {
     let acked = null;
     for (const rec of candidates) {
       if (rec.detached) continue;
-      // A reply in the thread of an approval card may DECIDE it.
-      if (threadTs) {
-        const d = this.decide(rec, { via: 'reply', messageId: threadTs, text, authorId: user, authorName });
-        if (d.consumed) {
-          await this.afterDecision(rec, { cardTs: threadTs, user, authorName, result: d, via: 'reply' });
-          continue; // a consumed decision never reaches the lead
-        }
-      }
       let delivered = false;
       try {
         const res = rec.sub.pushToLeadInbox(content, {
@@ -639,34 +827,37 @@ export class SlackApp {
       void Promise.resolve()
         .then(() => /** @type {BotEntry} */ (rec.bot).web.reactions.add({ channel, timestamp: ts, name: HOURGLASS }))
         .catch((/** @type {unknown} */ err) => {
-          if (slackErrorCode(err) !== 'already_reacted') {
-            this.log.warn({ event: 'slack.ack_reaction_failed', channelId: channel, code: slackErrorCode(err) });
-          }
+          if (slackErrorCode(err) !== 'already_reacted') this.noteOnce('reactions.add', err);
         });
     }
   }
 
-  /** ✅ ♾️ ❌ on an approval card. @param {any} ev */
-  async handleReaction(ev) {
+  /** ✅ ♾️ ❌ on an approval card. @param {any} ev @param {string} [team] */
+  async handleReaction(ev, team) {
     const item = ev?.item ?? {};
     if (item.type !== 'message') return;
     const channel = str(item.channel);
-    const recs = this.byChannel.get(channel);
-    if (!recs || recs.size === 0) return;
+    const recs = this.recsFor(channel, team);
+    if (recs.length === 0) return;
     const user = str(ev.user);
     if (!USER_ID_RE.test(user) || this.isOwnBot(user)) return;
     const emoji = decisionEmojiForReaction(ev.reaction);
     const cardTs = str(item.ts);
     if (!emoji || !isTs(cardTs)) return;
-    if (!this.seen.add(`react:${channel}:${cardTs}:${user}:${ev.reaction}`)) return;
-    const first = [...recs].find((r) => r.bot);
+    if (!this.seen.add(`react:${channel}:${cardTs}:${user}:${ev.reaction}:${str(ev.event_ts)}`)) return;
+    const first = recs.find((r) => r.bot);
     if (!first?.bot) return;
-    const authorName = await this.userName(first.bot.web, user);
-    for (const rec of recs) {
+    const who = await this.userInfo(first.bot.web, user);
+    // Never a decision from another bot (§6.5) — e.g. an agent's own Slack MCP.
+    if (who.isBot) {
+      this.log.info({ event: 'slack.bot_reaction_ignored', channelId: channel, authorId: user });
+      return;
+    }
+    for (const rec of cardOwnerFirst(recs, cardTs)) {
       if (rec.detached) continue;
-      const d = this.decide(rec, { via: 'reaction', messageId: cardTs, emoji, authorId: user, authorName });
+      const d = this.decide(rec, { via: 'reaction', messageId: cardTs, emoji, authorId: user, authorName: who.name });
       if (d.consumed) {
-        await this.afterDecision(rec, { cardTs, user, authorName, result: d, via: 'reaction' });
+        await this.afterDecision(rec, { cardTs, user, authorName: who.name, result: d, via: 'reaction' });
         return;
       }
     }
@@ -674,12 +865,13 @@ export class SlackApp {
 
   /** Button click on an approval card (Block Kit, Socket Mode `interactive`). @param {any} args */
   async onInteractive(args) {
+    // Stopping: do NOT ack — Slack redelivers the click to the live socket.
+    if (this.stopped) return;
     try {
       await args?.ack?.(); // < 3 s, before anything else
     } catch {
       /* retried by Slack; dedupe below */
     }
-    if (this.stopped) return;
     try {
       const body = args?.body ?? {};
       if (body.type !== 'block_actions') return;
@@ -694,12 +886,12 @@ export class SlackApp {
       const user = str(body.user?.id);
       if (!approvalId || !isTs(cardTs) || !USER_ID_RE.test(user)) return;
       if (!this.seen.add(`click:${channel}:${cardTs}:${user}:${str(action.action_ts)}`)) return;
-      const recs = this.byChannel.get(channel);
-      if (!recs || recs.size === 0) return;
-      const first = [...recs].find((r) => r.bot);
+      const recs = this.recsFor(channel, str(body.team?.id) || str(body.user?.team_id));
+      const first = recs.find((r) => r.bot);
       if (!first?.bot) return;
       const authorName = (await this.userName(first.bot.web, user)) || str(body.user?.username) || user;
-      for (const rec of recs) {
+      // The connection that posted THIS card decides (review I6).
+      for (const rec of cardOwnerFirst(recs, cardTs)) {
         if (rec.detached) continue;
         const d = this.decide(rec, { via: 'button', approvalId, messageId: cardTs, actionId, authorId: user, authorName });
         if (d.consumed) {
@@ -738,8 +930,8 @@ export class SlackApp {
    * @param {{ cardTs: string, user: string, authorName: string, result: ApprovalDecisionResult, via: 'reply' | 'reaction' | 'button' }} o
    */
   async afterDecision(rec, o) {
-    const web = rec.bot?.web;
-    if (!web) return;
+    const bot = rec.bot;
+    if (!bot) return;
     if (o.result.refused) {
       this.log.info({ event: 'slack.approval_refused', orchId: rec.orchId, connectorId: rec.connectorId, authorId: o.user, via: o.via });
       await this.ephemeral(
@@ -758,14 +950,14 @@ export class SlackApp {
     this.log.info({ event: 'slack.approval_decided', orchId: rec.orchId, connectorId: rec.connectorId, via: o.via });
     try {
       const card = rec.cards.get(o.cardTs);
-      await web.chat.update({ channel: rec.channelId, ts: o.cardTs, ...settledCard(card?.head, line) });
+      await bot.web.chat.update({ channel: rec.channelId, ts: o.cardTs, ...settledCard(card?.head, line) });
       rec.cards.delete(o.cardTs);
     } catch (err) {
       this.log.warn({ event: 'slack.card_update_failed', connectorId: rec.connectorId, code: slackErrorCode(err) });
     }
     if (o.via === 'reply' && o.result.confirmation) {
       try {
-        await web.chat.postMessage({ channel: rec.channelId, thread_ts: o.cardTs, text: plainToMrkdwn(o.result.confirmation) });
+        await bot.post.chat.postMessage({ channel: rec.channelId, thread_ts: o.cardTs, text: plainToMrkdwn(o.result.confirmation) });
       } catch (err) {
         this.log.warn({ event: 'slack.confirmation_failed', connectorId: rec.connectorId, code: slackErrorCode(err) });
       }

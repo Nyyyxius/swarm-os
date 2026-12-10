@@ -68,6 +68,7 @@ export function fakeWeb() {
       test: vi.fn(async () => ({ ok: true, user_id: BOT_USER, bot_id: 'B0001', team_id: 'T0001', team: 'acme', user: 'swarm-os' })),
     },
     apps: { connections: { open: vi.fn(async () => ({ ok: true, url: 'wss://example.invalid/socket' })) } },
+    bots: { info: vi.fn(async (a) => ({ ok: true, bot: { id: a.bot, app_id: 'A0APPONE' } })) },
     chat: {
       postMessage: vi.fn(async (a) => ({ ok: true, ts: nextTs(), channel: a.channel })),
       update: vi.fn(async () => ({ ok: true })),
