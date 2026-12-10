@@ -145,7 +145,7 @@ import {
   summarizeRequest,
 } from '../../modules/approvals/prompting.js';
 import type { RoleApprovalSettings } from '../../modules/roles/index.js';
-import { notifyApprovalRequested } from '../../modules/approvals/discord-notify.js';
+import { notifyApprovalRequested } from '../../modules/approvals/channel-notify.js';
 
 const log = withModule('hooks');
 

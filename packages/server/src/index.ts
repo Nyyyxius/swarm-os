@@ -81,6 +81,7 @@ import {
   DISCORD_CONNECTOR_SCHEMA,
 } from './modules/plugins/connector-registry.js';
 import { eventBus } from './events.js';
+import { startApprovalSettlement } from './modules/approvals/settle.js';
 import {
   rehydrateMailbox,
   mailboxJanitor,
@@ -488,6 +489,16 @@ const spawner = new Spawner(config, {
 // Give the skills subsystem a live-orchestrator lookup so the REST + MCP scope
 // activation paths can fire the HOT channel (docs/internal/skills/plan-skills-importables.md §2.2).
 skillsSubsystem?.setOrchestratorLookup((id) => spawner.get(id) ?? null);
+
+// Connectors v2 — once an approval is decided (anywhere), settle the cards
+// still open on the OTHER connections of the team (§4.7). Never throws.
+if (approvalStore) {
+  startApprovalSettlement({
+    spawner,
+    store: approvalStore,
+    onEvent: (cb) => eventBus.onEvent(cb),
+  });
+}
 
 // Lot 16 — give the board a way to price a card's assignee. Late-wired for the
 // same reason as the lookup above: the store is opened at boot, ~160 lines

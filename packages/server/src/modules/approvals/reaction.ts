@@ -61,7 +61,7 @@ const APPROVE_ALWAYS_EMOJI = '♾'; // ♾ (base of ♾️, U+267E)
 const DENY_EMOJI = '❌'; // ❌
 
 /** Map an emoji name → decision, or `null` when it is not one of our three. */
-function decisionForEmoji(emoji: string | null | undefined): ReactionDecision | null {
+export function decisionForEmoji(emoji: string | null | undefined): ReactionDecision | null {
   if (typeof emoji !== 'string' || emoji.length === 0) return null;
   const normalized = emoji.replace(VS16, '');
   if (normalized === APPROVE_EMOJI) return { decision: 'approve', dontAskAgain: false };

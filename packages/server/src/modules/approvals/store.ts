@@ -187,6 +187,25 @@ function clampText(v: unknown): string {
   return s.length > MAX_TEXT_LEN ? s.slice(0, MAX_TEXT_LEN) : s;
 }
 
+/** One approval card posted on one connection (connectors v2). */
+export interface ApprovalCard {
+  approvalId: string;
+  orchestratorId: string;
+  connectorId: string;
+  messageId: string;
+  postedAt: number;
+  settledAt: number | null;
+}
+
+interface ApprovalCardRow {
+  approval_id: string;
+  orchestrator_id: string;
+  connector_id: string;
+  message_id: string;
+  posted_at: number;
+  settled_at: number | null;
+}
+
 export class ApprovalStore {
   private readonly db: Db;
   private readonly eventBus: SwarmEventBus | null;
@@ -203,6 +222,10 @@ export class ApprovalStore {
   private readonly expiredPendingStmt;
   private readonly setDiscordMsgIdStmt;
   private readonly getByDiscordMsgIdStmt;
+  private readonly insertCardStmt;
+  private readonly getByCardStmt;
+  private readonly listCardsStmt;
+  private readonly settleCardStmt;
 
   constructor(swarmDb: SwarmDb, opts: { eventBus?: SwarmEventBus } = {}) {
     this.db = swarmDb.db;
@@ -252,6 +275,26 @@ export class ApprovalStore {
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_approvals_discord_msg ON approval_requests(discord_message_id)',
     );
+
+    // Connectors v2 (§4.2 / §4.7): one approval may be posted on SEVERAL
+    // connections, so the single `discord_message_id` column no longer fits.
+    // One row per posted card; correlation of a reply/reaction/button goes
+    // through `(connector_id, message_id)`. `settled_at` marks a card already
+    // closed (the one the decision came from, or one `settleApproval` updated).
+    // `discord_message_id` above stays written for the first Discord card and
+    // read as a fallback for cards posted before this table existed.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS approval_messages (
+        approval_id      TEXT NOT NULL,
+        orchestrator_id  TEXT NOT NULL,
+        connector_id     TEXT NOT NULL,
+        message_id       TEXT NOT NULL,
+        posted_at        INTEGER NOT NULL,
+        settled_at       INTEGER,
+        PRIMARY KEY (approval_id, connector_id, message_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_approval_messages_card ON approval_messages(connector_id, message_id);
+    `);
 
     this.getRequestStmt = this.db.prepare<[string], RequestRow>(
       'SELECT * FROM approval_requests WHERE id = ?',
@@ -315,6 +358,22 @@ export class ApprovalStore {
     // but the caller always knows which team's channel the reply came from).
     this.getByDiscordMsgIdStmt = this.db.prepare<[string, string], RequestRow>(
       'SELECT * FROM approval_requests WHERE orchestrator_id = ? AND discord_message_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
+    );
+    this.insertCardStmt = this.db.prepare<[string, string, string, string, number]>(
+      'INSERT OR IGNORE INTO approval_messages (approval_id, orchestrator_id, connector_id, message_id, posted_at) VALUES (?, ?, ?, ?, ?)',
+    );
+    // Scoped by orch AND connection: a platform message id is only unique
+    // within its platform (a Slack `ts` within its channel).
+    this.getByCardStmt = this.db.prepare<[string, string, string], RequestRow>(`
+      SELECT r.* FROM approval_messages m JOIN approval_requests r ON r.id = m.approval_id
+      WHERE m.orchestrator_id = ? AND m.connector_id = ? AND m.message_id = ?
+      ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1
+    `);
+    this.listCardsStmt = this.db.prepare<[string], ApprovalCardRow>(
+      'SELECT * FROM approval_messages WHERE approval_id = ? ORDER BY posted_at ASC, rowid ASC',
+    );
+    this.settleCardStmt = this.db.prepare<[number, string, string]>(
+      'UPDATE approval_messages SET settled_at = ? WHERE approval_id = ? AND connector_id = ? AND settled_at IS NULL',
     );
   }
 
@@ -646,6 +705,83 @@ export class ApprovalStore {
     }
   }
 
+  /**
+   * Connectors v2: remember one card posted for `approvalId` on connection
+   * `connectorId`. Idempotent. Never throws; `true` on success.
+   */
+  addApprovalMessage(input: {
+    approvalId: string;
+    orchestratorId: string;
+    connectorId: string;
+    messageId: string;
+  }): boolean {
+    try {
+      if (!input.approvalId || !input.connectorId || !input.messageId) return false;
+      this.insertCardStmt.run(
+        input.approvalId,
+        input.orchestratorId,
+        input.connectorId,
+        input.messageId,
+        Date.now(),
+      );
+      return true;
+    } catch (err) {
+      log.warn({ event: 'approvals.add_card_failed', approvalId: input.approvalId, error: String(err) });
+      return false;
+    }
+  }
+
+  /**
+   * Connectors v2: the approval whose card `messageId` was posted on
+   * `connectorId` for team `orchestratorId` (any status), or `null`.
+   */
+  findByConnectorMessage(
+    orchestratorId: string,
+    connectorId: string,
+    messageId: string,
+  ): ApprovalRequest | null {
+    try {
+      if (!orchestratorId || !connectorId || !messageId) return null;
+      const row = this.getByCardStmt.get(orchestratorId, connectorId, messageId);
+      return row ? this.rowToRequest(row) : null;
+    } catch (err) {
+      log.warn({ event: 'approvals.find_by_card_failed', error: String(err) });
+      return null;
+    }
+  }
+
+  /** Every card posted for one approval, oldest first. `[]` on failure. */
+  listApprovalMessages(approvalId: string): ApprovalCard[] {
+    try {
+      return this.listCardsStmt.all(approvalId).map((r) => ({
+        approvalId: r.approval_id,
+        orchestratorId: r.orchestrator_id,
+        connectorId: r.connector_id,
+        messageId: r.message_id,
+        postedAt: r.posted_at,
+        settledAt: r.settled_at,
+      }));
+    } catch (err) {
+      log.warn({ event: 'approvals.list_cards_failed', approvalId, error: String(err) });
+      return [];
+    }
+  }
+
+  /**
+   * Mark the cards of `approvalId` on `connectorId` as settled (the decision
+   * came from there, or `settleApproval` updated them). Returns how many rows
+   * changed — `0` means another path settled them first, which is what makes
+   * settlement idempotent under races. Never throws.
+   */
+  markApprovalMessagesSettled(approvalId: string, connectorId: string): number {
+    try {
+      return this.settleCardStmt.run(Date.now(), approvalId, connectorId).changes;
+    } catch (err) {
+      log.warn({ event: 'approvals.settle_card_failed', approvalId, error: String(err) });
+      return 0;
+    }
+  }
+
   /** Pending approvals, optionally scoped to one team. Oldest first. `[]` on failure. */
   listPending(orchestratorId?: string): ApprovalRequest[] {
     try {
@@ -719,6 +855,7 @@ export class ApprovalStore {
       this.db.transaction(() => {
         this.db.exec('DELETE FROM approval_requests');
         this.db.exec('DELETE FROM approval_events');
+        this.db.exec('DELETE FROM approval_messages');
       })();
       log.info({ event: 'approvals.purged' });
     } catch (err) {

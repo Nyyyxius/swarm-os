@@ -510,7 +510,7 @@ export interface ChannelConnectorProvider {
    * P5 (approval gate) — OPTIONAL outbound seam. Post `text` to the channel the
    * given orch is bound to and return the posted message id, or `null` when this
    * provider/orch cannot post (not bound, gateway down, no id). The server's
-   * approval hook (`modules/approvals/discord-notify.ts`) calls this to route the
+   * approval hook (`modules/approvals/channel-notify.ts`, via the v1 adapter) calls this to route the
    * "approval requested" message through a plugin-owned channel (e.g. the
    * `discord-agent` connector) and persist the returned id so a native *reply*
    * can later be correlated back to the approval. Additive: providers that omit

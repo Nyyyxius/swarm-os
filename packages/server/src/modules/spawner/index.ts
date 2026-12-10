@@ -42,8 +42,7 @@ import type { GraphStore } from '../codegraph/store.js';
 import type { ApprovalStore } from '../approvals/store.js';
 import type { SkillsSubsystem } from '../skills/index.js';
 import type { SkillFragment } from '../orchestrator/preamble.js';
-import { buildApprovalReplyResolver } from '../approvals/reply.js';
-import { buildApprovalReactionResolver } from '../approvals/reaction.js';
+import { buildChannelApprovalResolver } from '../approvals/channel-resolver.js';
 import { isIdle, pushToLeadInbox, emitMailboxMessage } from '../orchestrator/messaging.js';
 
 const log = withModule('spawner');
@@ -450,14 +449,15 @@ export class Spawner {
     const approvalStore = this.approvals;
     const approvalsEnabled = (): boolean =>
       approvalStore != null && (this.features == null || this.features().approvals !== false);
-    const replyResolver = approvalStore
-      ? buildApprovalReplyResolver({ spawner: this, store: approvalStore, orchestratorId: orch.id })
-      : null;
-    const reactionResolver = approvalStore
-      ? buildApprovalReactionResolver({
+    // Connectors v2: ONE resolver for replies, reactions and buttons,
+    // correlated per connection and gated by the connection's allow-list.
+    const resolver = approvalStore
+      ? buildChannelApprovalResolver({
           spawner: this,
           store: approvalStore,
           orchestratorId: orch.id,
+          getConnector: () => state.connector,
+          isEnabled: approvalsEnabled,
         })
       : null;
     return {
@@ -538,15 +538,34 @@ export class Spawner {
           log.debug({ event: 'spawner.notify_lead_line_busy', orchId: orch.id, sessionId: lead.id });
         }
       },
-      // P4: a native Discord reply on this orch's channel resolves the matching
-      // pending approval (via the shared core) instead of landing in the lead
-      // inbox — but ONLY while approvals is enabled (D9), decided per call.
-      tryConsumeApprovalReply: (input) =>
-        replyResolver && approvalsEnabled() ? replyResolver(input) : { consumed: false },
-      // P5: sibling resolver for ✅/♾️/❌ reactions on the approval card. Same
-      // call-time toggle. (The built-in bot posts no reactions; a plugin may.)
-      tryConsumeApprovalReaction: (input) =>
-        reactionResolver && approvalsEnabled() ? reactionResolver(input) : { consumed: false },
+      // v2 unified resolver (reply | reaction | button). Approvals enabled
+      // is decided per call (D9); the author must be allow-listed.
+      tryResolveApproval: (input) => (resolver ? resolver(input) : { consumed: false }),
+      // P4 façade: a native reply on this connection resolves the matching
+      // pending approval instead of landing in the lead inbox.
+      tryConsumeApprovalReply: (input) => {
+        if (!resolver) return { consumed: false };
+        const r = resolver({
+          via: 'reply',
+          messageId: input.referenceMessageId,
+          text: input.content,
+          ...(input.authorId ? { authorId: input.authorId } : {}),
+          authorName: input.author,
+        });
+        return { consumed: r.consumed, ...(r.confirmation ? { confirmation: r.confirmation } : {}) };
+      },
+      // P5 façade: ✅/♾️/❌ reactions on an approval card.
+      tryConsumeApprovalReaction: (input) => {
+        if (!resolver) return { consumed: false };
+        const r = resolver({
+          via: 'reaction',
+          messageId: input.messageId,
+          ...(input.emoji ? { emoji: input.emoji } : {}),
+          ...(input.reactorId ? { authorId: input.reactorId } : {}),
+          authorName: input.reactor,
+        });
+        return { consumed: r.consumed, ...(r.confirmation ? { confirmation: r.confirmation } : {}) };
+      },
     };
   }
 
