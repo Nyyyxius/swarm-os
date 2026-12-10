@@ -20,6 +20,7 @@ import {
   type PluginConfigSchema,
 } from '../../modules/plugins/config-schema.js';
 import type { ConnectorTypeInfo } from '../../modules/plugins/connector-registry.js';
+import type { ConnectorValidateResult } from '../../modules/plugins/api-types.js';
 import { DISCORD_CONNECTOR_SCHEMA } from '../../modules/plugins/connector-registry.js';
 
 /**
@@ -32,7 +33,17 @@ export interface ConnectorTypeLookup {
   has(type: string): boolean;
   schemaFor(type: string): PluginConfigSchema | null;
   types(): ConnectorTypeInfo[];
+  /** Connectors v2 — the type's provider, for the « Tester » button (optional). */
+  get?(type: string): { validate?(config: Record<string, unknown>): Promise<ConnectorValidateResult> } | null;
 }
+
+/**
+ * Connectors v2 — live status of a role's connections across its running
+ * teams (`GET /roles/:id/connectors/status`). Supplied by the Spawner.
+ */
+export type ConnectorStatusLookup = (
+  roleId: string,
+) => Record<string, { teams: number; statuses: Record<string, number> }>;
 
 /**
  * Narrow view of the `ProviderRegistry` this route needs: "is this a provider id
@@ -756,6 +767,8 @@ export function createRolesRouter(
    * failed, or a test that does not wire it) reads as 0 everywhere.
    */
   cronCounts?: () => Map<string, number>,
+  /** Connectors v2 — live connection status per role (optional). */
+  connectorStatus?: ConnectorStatusLookup,
 ): Router {
   const router = Router();
 
@@ -831,6 +844,61 @@ export function createRolesRouter(
   // any plugin-provided types). Drives the generic connector form in the UI.
   router.get('/connector-types', (_req: Request, res: Response) => {
     res.json({ connectorTypes: connectorRegistry?.types() ?? [] });
+  });
+
+  // Connectors v2 — « Tester » button: check a connection's credentials
+  // through the type's `validate` (Discord: the bot token against the API),
+  // binding nothing. Body `{ config, roleId?, connectorId? }`: when the form
+  // still shows masked secrets, `roleId`+`connectorId` name the stored
+  // connection whose secrets fill in the sentinels (same rule as the PATCH).
+  router.post(
+    '/connector-types/:type/validate',
+    async (req: Request<{ type: string }>, res: Response) => {
+      const type = req.params.type;
+      const provider = connectorRegistry?.get?.(type) ?? null;
+      if (!connectorRegistry?.has(type) || !provider) {
+        res.status(404).json({ error: `connector type '${type}' has no registered provider`, code: 'UNKNOWN_CONNECTOR_TYPE' });
+        return;
+      }
+      if (typeof provider.validate !== 'function') {
+        res.status(501).json({ error: `connector type '${type}' cannot be tested`, code: 'UNSUPPORTED_CAPABILITY' });
+        return;
+      }
+      const body = (req.body ?? {}) as { config?: unknown; roleId?: unknown; connectorId?: unknown };
+      if (body.config == null || typeof body.config !== 'object' || Array.isArray(body.config)) {
+        res.status(400).json({ error: 'config must be an object' });
+        return;
+      }
+      let config = { ...(body.config as Record<string, unknown>) };
+      if (typeof body.roleId === 'string' && typeof body.connectorId === 'string') {
+        const prev = store.get(body.roleId)?.connectors.find((c) => c.id === body.connectorId && c.type === type);
+        const schema = type === 'discord' ? (connectorRegistry.schemaFor(type) ?? DISCORD_CONNECTOR_SCHEMA) : connectorRegistry.schemaFor(type);
+        if (prev) config = mergeConfigForWrite(schema, config, prev.config);
+      }
+      try {
+        const result = await provider.validate(config);
+        res.json({ result: { ok: result?.ok === true, ...(result?.identity ? { identity: result.identity } : {}), ...(result?.error ? { error: result.error } : {}) } });
+      } catch (err) {
+        res.json({ result: { ok: false, error: err instanceof Error ? err.message : String(err) } });
+      }
+    },
+  );
+
+  // Connectors v2 — live status of each connection of a role, aggregated over
+  // its running teams (`{ [connectorId]: { teams, statuses: {ready: n…} } }`).
+  router.get('/roles/:id/connectors/status', (req: Request<{ id: string }>, res: Response) => {
+    const role = store.get(req.params.id);
+    if (!role) {
+      res.status(404).json({ error: 'not found' });
+      return;
+    }
+    let status: ReturnType<ConnectorStatusLookup> = {};
+    try {
+      status = connectorStatus?.(role.id) ?? {};
+    } catch {
+      status = {};
+    }
+    res.json({ status });
   });
 
   router.post('/roles', (req: Request, res: Response) => {

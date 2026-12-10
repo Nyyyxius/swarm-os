@@ -177,3 +177,45 @@ describe('REST: role connections (connectors v2)', () => {
     expect(bad.status).toBe(400);
   });
 });
+
+describe('REST: « Tester » and live status (connectors v2 step 8)', () => {
+  it('validates through the provider, filling masked secrets from the stored connection', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    stack.connectorRegistry.register(
+      'chat',
+      {
+        apiVersion: 2,
+        capabilities: { maxMessageLength: 2000 },
+        subscribe: async () => {},
+        unsubscribe: async () => {},
+        stopAll: async () => {},
+        send: async () => null,
+        validate: async (config: Record<string, unknown>) => {
+          seen.push(config);
+          return config.botToken === 'tok-real' ? { ok: true, identity: 'bot @x' } : { ok: false, error: 'bad token' };
+        },
+      },
+      { label: 'Chat', schema },
+    );
+    const created = await call('POST', '/roles', {
+      label: 'v',
+      connectors: [{ type: 'chat', config: { channel: 'C', botToken: 'tok-real' } }],
+    });
+    const c = created.body.role.connectors[0] as { id: string };
+    const ok = await call('POST', '/connector-types/chat/validate', {
+      config: { channel: 'C', botToken: PASSWORD_SENTINEL },
+      roleId: created.body.role.id,
+      connectorId: c.id,
+    });
+    expect(ok.status).toBe(200);
+    expect(ok.body.result).toEqual({ ok: true, identity: 'bot @x' });
+    const bad = await call('POST', '/connector-types/chat/validate', { config: { channel: 'C', botToken: 'nope' } });
+    expect(bad.body.result).toEqual({ ok: false, error: 'bad token' });
+    const unknown = await call('POST', '/connector-types/zzz/validate', { config: {} });
+    expect(unknown.status).toBe(404);
+
+    const st = await call('GET', `/roles/${created.body.role.id}/connectors/status`);
+    expect(st.status).toBe(200);
+    expect(st.body.status[c.id]).toEqual({ teams: 0, statuses: {} });
+  });
+});

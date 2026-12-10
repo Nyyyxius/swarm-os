@@ -675,6 +675,31 @@ export class Spawner {
   }
 
   /**
+   * Live status of a role's connections over its running teams
+   * (`GET /roles/:id/connectors/status`): per connection, how many teams and
+   * how many of them per status (`ready`, `connecting`, `error`, `unbound`).
+   */
+  connectorStatusForRole(
+    roleId: string,
+  ): Record<string, { teams: number; statuses: Record<string, number> }> {
+    const out: Record<string, { teams: number; statuses: Record<string, number> }> = {};
+    const registry = this.connectorRegistry;
+    if (!registry || !this.roleStore) return out;
+    const role = this.roleStore.get(roleId);
+    if (!role) return out;
+    const teams = this.listActive().filter((o) => o.roleId === roleId && o.status === 'running');
+    for (const c of role.connectors) {
+      const entry = { teams: teams.length, statuses: {} as Record<string, number> };
+      for (const orch of teams) {
+        const st = isConnectorEnabled(c) ? registry.status(orch.id, c.id, c.type) : 'unbound';
+        entry.statuses[st] = (entry.statuses[st] ?? 0) + 1;
+      }
+      out[c.id] = entry;
+    }
+    return out;
+  }
+
+  /**
    * The live connection record wired for `(orchId, connectorId)`, or null.
    * Read by the MCP `connector.*` tools and the approval / notification
    * fan-outs so they act on exactly what is bound.
