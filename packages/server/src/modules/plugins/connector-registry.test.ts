@@ -300,3 +300,84 @@ describe('ConnectorRegistry — post-review races (B1, I5)', () => {
     expect(reg.isBound('o1', 'c1')).toBe(false);
   });
 });
+
+describe('ConnectorRegistry — second review (N1, N3, generations)', () => {
+  it('N1 v1: a FAILED first connection does not keep the type "bound"; the second takes over once it is removed', async () => {
+    const bound = new Map<string, unknown>();
+    const unsubscribed: string[] = [];
+    const reg = new ConnectorRegistry();
+    reg.register(
+      'slack',
+      {
+        async subscribeOrch(cfg, s) {
+          if ((cfg as { bad?: boolean }).bad) throw new Error('bad token');
+          bound.set(s.orchestratorId, cfg);
+        },
+        async unsubscribeOrch(orchId) {
+          unsubscribed.push(orchId);
+          bound.delete(orchId);
+        },
+        async stopAll() {},
+      },
+      { label: 'Slack', schema: null },
+    );
+    await reg.subscribe({ ...binding('o1', 'c1', 'slack'), config: { bad: true } }, fakeSub('o1', 'c1'));
+    // The plugin was asked to release its partial state.
+    expect(unsubscribed).toEqual(['o1']);
+    expect(reg.status('o1', 'c1', 'slack')).toBe('error');
+    // c2 is NOT refused: the failed c1 no longer holds the type.
+    await reg.subscribe(binding('o1', 'c2', 'slack'), fakeSub('o1', 'c2'));
+    expect(reg.status('o1', 'c2', 'slack')).toBe('ready');
+    expect(bound.has('o1')).toBe(true);
+  });
+
+  it('N1 v2: a subscribe that throws gets a best-effort unsubscribe so the plugin frees its partial state', async () => {
+    const reg = new ConnectorRegistry();
+    const p = new FakeV2();
+    p.subscribe = async () => {
+      throw new Error('socket opened, then auth failed');
+    };
+    reg.register('chat', p, { label: 'Chat', schema: null });
+    await reg.subscribe(binding('o1', 'c1', 'chat'), fakeSub('o1', 'c1'));
+    expect(p.unsubscribed).toEqual(['o1:c1']);
+    expect(reg.status('o1', 'c1', 'chat')).toBe('error');
+  });
+
+  it('N3: an operation that never settles is timed out, marked failed, and the queue moves on', async () => {
+    const reg = new ConnectorRegistry({ opTimeoutMs: 30 });
+    const p = new FakeV2();
+    let calls = 0;
+    p.subscribe = (b) => {
+      calls++;
+      if (calls === 1) return new Promise<void>(() => {}); // hangs forever
+      p.subs.set(`${b.orchId}:${b.connectorId}`, b);
+      return Promise.resolve();
+    };
+    reg.register('chat', p, { label: 'Chat', schema: null });
+    void reg.subscribe(binding('o1', 'c1', 'chat'), fakeSub('o1', 'c1'));
+    const second = reg.subscribe({ ...binding('o1', 'c1', 'chat'), config: { v: 2 } }, fakeSub('o1', 'c1'));
+    await second;
+    expect(p.subs.get('o1:c1')?.config).toEqual({ v: 2 });
+    expect(reg.status('o1', 'c1', 'chat')).toBe('ready');
+
+    const reg2 = new ConnectorRegistry({ opTimeoutMs: 30 });
+    const hang = new FakeV2();
+    hang.subscribe = () => new Promise<void>(() => {});
+    reg2.register('chat', hang, { label: 'Chat', schema: null });
+    await reg2.subscribe(binding('o1', 'c1', 'chat'), fakeSub('o1', 'c1'));
+    expect(reg2.status('o1', 'c1', 'chat')).toBe('error');
+    expect(reg2.failure('o1', 'c1')).toMatch(/timed out/);
+  });
+
+  it('generations are purged when a connection is unsubscribed or the team is destroyed', async () => {
+    const reg = new ConnectorRegistry();
+    reg.register('chat', new FakeV2(), { label: 'Chat', schema: null });
+    const gens = (reg as unknown as { gens: Map<string, number> }).gens;
+    await reg.subscribe(binding('o1', 'c1', 'chat'), fakeSub('o1', 'c1'));
+    await reg.subscribe(binding('o1', 'c2', 'chat'), fakeSub('o1', 'c2'));
+    await reg.unsubscribe('o1', 'c1');
+    expect(gens.has('o1:c1')).toBe(false);
+    await reg.unsubscribeAll('o1');
+    expect([...gens.keys()].filter((k) => k.startsWith('o1:'))).toEqual([]);
+  });
+});

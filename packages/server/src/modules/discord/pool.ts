@@ -51,10 +51,18 @@ export class DiscordBotPool {
   /** token → number of subscribes currently awaiting that token's start. */
   private readonly pendingByToken = new Map<string, number>();
 
+  /** One monotonic counter (see ConnectorRegistry.bumpGen): entries can be purged safely. */
+  private genCounter = 0;
+
   private bump(key: string): number {
-    const g = (this.keyGen.get(key) ?? 0) + 1;
+    const g = ++this.genCounter;
     this.keyGen.set(key, g);
     return g;
+  }
+
+  /** Forget a released key's generation (no per-(team, connection) leak). */
+  private purge(key: string, gen: number): void {
+    if (this.keyGen.get(key) === gen && !this.keyToken.has(key)) this.keyGen.delete(key);
   }
 
   /**
@@ -109,8 +117,9 @@ export class DiscordBotPool {
   /** Detach ONE connection of an orch (connectors v2). Also cancels a pending start. */
   async unsubscribe(orchId: string, connectorId: string): Promise<void> {
     const key = poolKey(orchId, connectorId);
-    this.bump(key);
+    const gen = this.bump(key);
     await this.releaseKey(key);
+    this.purge(key, gen);
   }
 
   /** Stop + drop `token`'s bot when no subscription holds it and none awaits it. */
@@ -133,9 +142,11 @@ export class DiscordBotPool {
    * on that token will reopen a fresh Gateway connection.
    */
   async unsubscribeOrch(orchId: string): Promise<void> {
-    for (const k of [...this.keyGen.keys()]) if (k.startsWith(`${orchId}:`)) this.bump(k);
+    const bumped = new Map<string, number>();
+    for (const k of [...this.keyGen.keys()]) if (k.startsWith(`${orchId}:`)) bumped.set(k, this.bump(k));
     const keys = [...this.keyToken.keys()].filter((k) => k.startsWith(`${orchId}:`));
     for (const k of keys) await this.releaseKey(k);
+    for (const [k, g] of bumped) this.purge(k, g);
   }
 
   private async releaseKey(key: string): Promise<void> {

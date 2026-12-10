@@ -111,7 +111,20 @@ export class V1ProviderAdapter implements ChannelConnectorProviderV2 {
       throw new V1SecondConnectionError(this.type, current);
     }
     this.bound.set(b.orchId, b.connectorId);
-    await this.inner.subscribeOrch(b.config, sub);
+    try {
+      await this.inner.subscribeOrch(b.config, sub);
+    } catch (err) {
+      // Review N1: a FAILED subscribe must not leave this connection "bound"
+      // here — otherwise the next connection of the type stays refused
+      // forever. Release the plugin's partial state too (best-effort).
+      if (this.bound.get(b.orchId) === b.connectorId) {
+        this.bound.delete(b.orchId);
+        await Promise.resolve()
+          .then(() => this.inner.unsubscribeOrch(b.orchId))
+          .catch(() => undefined);
+      }
+      throw err;
+    }
   }
 
   async unsubscribe(orchId: string, connectorId: string): Promise<void> {
@@ -182,8 +195,19 @@ function normalizeCapabilities(raw: unknown): ConnectorCapabilities {
   return out;
 }
 
+/** Default cap of one queued connector operation (subscribe / unsubscribe). */
+export const DEFAULT_CONNECTOR_OP_TIMEOUT_MS = 60_000;
+
 export class ConnectorRegistry {
   private readonly providers = new Map<string, Registered>();
+  private readonly opTimeoutMs: number;
+
+  constructor(opts: { opTimeoutMs?: number } = {}) {
+    this.opTimeoutMs =
+      typeof opts.opTimeoutMs === 'number' && opts.opTimeoutMs > 0
+        ? opts.opTimeoutMs
+        : DEFAULT_CONNECTOR_OP_TIMEOUT_MS;
+  }
   /** orchId → (connectorId → type): what is currently bound, per connection. */
   private readonly bindings = new Map<string, Map<string, string>>();
   /**
@@ -349,10 +373,41 @@ export class ConnectorRegistry {
     return settled;
   }
 
+  /**
+   * Generations come from ONE monotonic counter (not per-key `+1`), so an
+   * entry can be purged once its connection is gone without a later
+   * subscribe ever reusing a value a stale queued op still holds.
+   */
+  private genCounter = 0;
+
   private bumpGen(key: string): number {
-    const g = (this.gens.get(key) ?? 0) + 1;
+    const g = ++this.genCounter;
     this.gens.set(key, g);
     return g;
+  }
+
+  /** Forget `key`'s generation if it is still `gen` (connection gone — no leak). */
+  private purgeGen(key: string, gen: number): void {
+    if (this.gens.get(key) === gen) this.gens.delete(key);
+  }
+
+  /**
+   * Bound one provider operation (review N3): a subscribe/unsubscribe that
+   * never settles must not block its key's chain forever. On expiry the
+   * operation is treated as FAILED and the chain moves on.
+   */
+  private withOpTimeout<T>(p: Promise<T>, what: string): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    const t = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`connector ${what} timed out after ${this.opTimeoutMs}ms`)),
+        this.opTimeoutMs,
+      );
+      timer.unref?.();
+    });
+    return Promise.race([p, t]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
   }
 
   /**
@@ -398,11 +453,20 @@ export class ConnectorRegistry {
         return;
       }
       try {
-        await reg.provider.subscribe(binding, sub);
+        await this.withOpTimeout(Promise.resolve(reg.provider.subscribe(binding, sub)), 'subscribe');
       } catch (err) {
         if ((this.gens.get(key) ?? 0) === gen) {
           this.dropBinding(binding.orchId, binding.connectorId);
           this.failed.set(key, { type: binding.type, error: err instanceof Error ? err.message : String(err) });
+        }
+        // Review N1: a v2 provider may hold partial state from the failed (or
+        // timed-out) subscribe — ask it to release it (best-effort, bounded).
+        // The v1 adapter already cleaned up its side before rethrowing.
+        if (!(reg.provider instanceof V1ProviderAdapter)) {
+          await this.withOpTimeout(
+            Promise.resolve().then(() => reg.provider.unsubscribe(binding.orchId, binding.connectorId)),
+            'cleanup unsubscribe',
+          ).catch(() => undefined);
         }
         log.warn({
           event: 'plugins.connector_subscribe_failed',
@@ -427,13 +491,19 @@ export class ConnectorRegistry {
     const type = this.bindings.get(orchId)?.get(connectorId);
     this.dropBinding(orchId, connectorId);
     this.failed.delete(key);
-    this.bumpGen(key);
-    if (!type) return Promise.resolve();
+    const gen = this.bumpGen(key);
+    if (!type) {
+      this.purgeGen(key, gen);
+      return Promise.resolve();
+    }
     const reg = this.providers.get(type);
-    if (!reg) return Promise.resolve();
+    if (!reg) {
+      this.purgeGen(key, gen);
+      return Promise.resolve();
+    }
     return this.enqueue(this.chainKey(orchId, connectorId, type), async () => {
       try {
-        await reg.provider.unsubscribe(orchId, connectorId);
+        await this.withOpTimeout(Promise.resolve(reg.provider.unsubscribe(orchId, connectorId)), 'unsubscribe');
       } catch (err) {
         log.warn({
           event: 'plugins.connector_unsubscribe_failed',
@@ -442,6 +512,8 @@ export class ConnectorRegistry {
           connectorId,
           error: err instanceof Error ? err.message : String(err),
         });
+      } finally {
+        this.purgeGen(key, gen);
       }
     });
   }
@@ -485,20 +557,32 @@ export class ConnectorRegistry {
     const bound = this.boundConnectors(orchId);
     this.bindings.delete(orchId);
     const calls: Array<Promise<unknown>> = [];
-    for (const k of [...this.gens.keys()]) if (k.startsWith(`${orchId}:`)) this.bumpGen(k);
+    const bumped = new Map<string, number>();
+    for (const k of [...this.gens.keys()]) if (k.startsWith(`${orchId}:`)) bumped.set(k, this.bumpGen(k));
     for (const k of [...this.failed.keys()]) if (k.startsWith(`${orchId}:`)) this.failed.delete(k);
     for (const { connectorId, type } of bound) {
       const reg = this.providers.get(type);
       if (!reg || reg.provider instanceof V1ProviderAdapter) continue;
-      calls.push(this.enqueue(subKey(orchId, connectorId), () => reg.provider.unsubscribe(orchId, connectorId)));
+      calls.push(
+        this.enqueue(subKey(orchId, connectorId), () =>
+          this.withOpTimeout(Promise.resolve(reg.provider.unsubscribe(orchId, connectorId)), 'unsubscribe'),
+        ),
+      );
     }
     for (const [type, reg] of this.providers) {
       if (reg.provider instanceof V1ProviderAdapter) {
         const adapter = reg.provider;
-        calls.push(this.enqueue(`${orchId}:@v1:${type}`, () => adapter.detachOrch(orchId)));
+        calls.push(
+          this.enqueue(`${orchId}:@v1:${type}`, () =>
+            this.withOpTimeout(Promise.resolve(adapter.detachOrch(orchId)), 'detach'),
+          ),
+        );
       }
     }
-    return Promise.allSettled(calls).then(() => undefined);
+    // Team gone: forget its generations once its operations ran (no leak).
+    return Promise.allSettled(calls).then(() => {
+      for (const [k, g] of bumped) this.purgeGen(k, g);
+    });
   }
 }
 

@@ -355,7 +355,7 @@ const discordBotPool = new DiscordBotPool();
 // `discord.send_message` still routes via the pool directly). Plugin-provided
 // connector types register here at enable, and the Spawner consults it to wire
 // each role's connectors at create/resume.
-const connectorRegistry = new ConnectorRegistry();
+const connectorRegistry = new ConnectorRegistry({ opTimeoutMs: config.connectorOpTimeoutMs });
 connectorRegistry.register(
   'discord',
   new DiscordConnectorProvider(discordBotPool, {

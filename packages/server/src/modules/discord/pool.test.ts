@@ -249,3 +249,16 @@ describe('DiscordBotService — two subscriptions of one orch on two channels', 
     expect(subs.size).toBe(0);
   });
 });
+
+describe('DiscordBotPool — generations purged (second review)', () => {
+  it('forgets a key once released (connection or team)', async () => {
+    const pool = new TestPool();
+    const keyGen = (pool as unknown as { keyGen: Map<string, number> }).keyGen;
+    await pool.subscribeOrch('tok', makeSubscription({ connectorId: 'cn_a' }));
+    await pool.subscribeOrch('tok', makeSubscription({ connectorId: 'cn_b' }));
+    await pool.unsubscribe('orch-1', 'cn_a');
+    expect(keyGen.has('orch-1:cn_a')).toBe(false);
+    await pool.unsubscribeOrch('orch-1');
+    expect([...keyGen.keys()]).toEqual([]);
+  });
+});

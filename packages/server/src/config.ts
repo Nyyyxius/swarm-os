@@ -407,6 +407,13 @@ export interface Config {
    */
   notifyQuietAfterBootMs: number;
   /**
+   * Connectors v2: cap (ms) of ONE queued channel-connector operation
+   * (subscribe / unsubscribe). A provider call that never settles is then
+   * marked failed and its connection's queue moves on. Default 60000ms. Env
+   * `SWARM_OS_CONNECTOR_OP_TIMEOUT_MS`.
+   */
+  connectorOpTimeoutMs: number;
+  /**
    * Transport for agent processes. When `ssh`, claude is launched on the host
    * VM via SSH instead of inside this process' namespace. See `AgentTransport`.
    * Env: `SWARM_OS_AGENT_TRANSPORT`, default `local`.
@@ -1044,6 +1051,7 @@ export function loadConfig(): Config {
   const autoResume = autoResumeEnv === undefined ? true : autoResumeEnv !== 'false';
   const resumeStaggerMs = intEnv('SWARM_OS_RESUME_STAGGER_MS', 150);
   const notifyQuietAfterBootMs = intEnv('SWARM_OS_NOTIFY_QUIET_AFTER_BOOT_MS', 60_000);
+  const connectorOpTimeoutMs = intEnv('SWARM_OS_CONNECTOR_OP_TIMEOUT_MS', 60_000);
 
   // Agent transport selector (default `local` for backwards-compatibility).
   // When `ssh`, the orchestrator opens `ssh -tt <target>` and runs claude on
@@ -1242,6 +1250,7 @@ export function loadConfig(): Config {
     autoResume,
     resumeStaggerMs,
     notifyQuietAfterBootMs,
+    connectorOpTimeoutMs,
     agentTransport,
     hostOs,
     sshTarget,
