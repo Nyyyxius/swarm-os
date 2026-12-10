@@ -41,6 +41,13 @@ export class DiscordBotPool {
    * brand-new token share one Gateway connection attempt instead of racing.
    */
   private readonly starting = new Map<string, Promise<DiscordBotService | null>>();
+  /** Last start failure per token (cleared on success) — surfaced as the connection's error. */
+  private readonly startErrors = new Map<string, string>();
+
+  /** Why the last Gateway start of `token` failed, or null. */
+  lastStartError(token: string): string | null {
+    return this.startErrors.get(token) ?? null;
+  }
   /**
    * Generation per subscription key, bumped by every subscribe / unsubscribe
    * (I4). A subscribe that awaited a Gateway start and finds its generation
@@ -246,14 +253,14 @@ export class DiscordBotPool {
     const bot = this.createBot(token);
     try {
       await bot.start();
+      this.startErrors.delete(token);
       this.pool.set(token, bot);
       log.info({ event: 'discord.pool.bot_started' });
       return bot;
     } catch (err) {
-      log.warn({
-        event: 'discord.pool.bot_start_failed',
-        error: err instanceof Error ? err.message : String(err),
-      });
+      const error = err instanceof Error ? err.message : String(err);
+      this.startErrors.set(token, error);
+      log.warn({ event: 'discord.pool.bot_start_failed', error });
       try {
         await bot.stop();
       } catch {

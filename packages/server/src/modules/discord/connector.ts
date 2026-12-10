@@ -48,6 +48,8 @@ interface DiscordBindingState {
   botToken?: string;
   /** Gateway outcome for bot connections. */
   gateway: 'none' | 'connecting' | 'ready' | 'error';
+  /** Why the Gateway failed (status `error`), e.g. an invalid bot token. */
+  error?: string;
 }
 
 function str(v: unknown): string | undefined {
@@ -119,6 +121,21 @@ export class DiscordConnectorProvider implements ChannelConnectorProviderV2 {
     // The binding may have been dropped while the Gateway was starting.
     if (this.bindings.get(k) !== state) return;
     state.gateway = bot ? 'ready' : 'error';
+    if (!bot) {
+      state.error = this.pool.lastStartError(state.botToken) ?? 'Discord Gateway did not start';
+      log.warn({
+        event: 'discord.connector.gateway_failed',
+        orchId: b.orchId,
+        connectorId: b.connectorId,
+        error: state.error,
+      });
+    }
+  }
+
+  /** Why a connection is in `error` (Gateway start failure), or null. */
+  failure(orchId: string, connectorId: string): string | null {
+    const st = this.bindings.get(key(orchId, connectorId));
+    return st?.gateway === 'error' ? (st.error ?? null) : null;
   }
 
   async unsubscribe(orchId: string, connectorId: string): Promise<void> {

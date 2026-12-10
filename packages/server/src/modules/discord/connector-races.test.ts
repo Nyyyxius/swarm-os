@@ -150,3 +150,29 @@ describe('Discord connector — Gateway start longer than the op timeout (review
     expect([...pool.bots[0]!.subs]).toEqual([]);
   });
 });
+
+describe('Discord connector — Gateway start failure (invalid token)', () => {
+  it('the connection is in error with the clear reason', async () => {
+    class FailingPool extends TestPool {
+      protected override createBot(token: string): DiscordBotService {
+        const b = new FakeBot(token);
+        b.start = async () => {
+          throw new Error('Discord login failed: the bot token is invalid (check it in the Discord developer portal)');
+        };
+        this.bots.push(b);
+        return b;
+      }
+    }
+    const pool = new FailingPool();
+    const reg = new ConnectorRegistry();
+    reg.register('discord', new DiscordConnectorProvider(pool), {
+      label: 'Discord',
+      schema: DISCORD_CONNECTOR_SCHEMA,
+      builtin: true,
+    });
+    await reg.subscribe(binding('o1', 'c1', 'BAD'), sub('o1', 'c1'));
+    expect(reg.status('o1', 'c1', 'discord')).toBe('error');
+    expect(reg.failure('o1', 'c1')).toMatch(/bot token is invalid/);
+    expect(pool.refCount('BAD')).toBe(0);
+  });
+});

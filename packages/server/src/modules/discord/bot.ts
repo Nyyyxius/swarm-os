@@ -153,6 +153,19 @@ export interface DiscordBotServiceOptions {
   sendTimeoutMs?: number;
 }
 
+/** A clear message for a failed Discord login (invalid token, missing intents…). */
+export function describeLoginError(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code;
+  const msg = err instanceof Error ? err.message : String(err);
+  if (code === 'TokenInvalid' || /invalid token/i.test(msg)) {
+    return 'Discord login failed: the bot token is invalid (check it in the Discord developer portal)';
+  }
+  if (code === 'DisallowedIntents' || /disallowed intents/i.test(msg)) {
+    return 'Discord login failed: privileged intents not enabled (enable MESSAGE CONTENT INTENT for the bot)';
+  }
+  return `Discord login failed: ${msg}`;
+}
+
 export class DiscordBotService {
   private readonly client: Client;
   private readonly token: string;
@@ -201,16 +214,31 @@ export class DiscordBotService {
     this.client.on('shardError', (err) => {
       log.warn({ event: 'discord.bot.shard_error', error: err.message });
     });
+    let timer: NodeJS.Timeout | undefined;
+    const onReady = (): void => {
+      if (timer) clearTimeout(timer);
+      readyResolve();
+    };
+    let readyResolve!: () => void;
     const readyPromise = new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      readyResolve = resolve;
+      timer = setTimeout(() => {
         reject(new Error(`discord bot did not emit 'ready' within ${READY_TIMEOUT_MS}ms`));
       }, READY_TIMEOUT_MS);
-      this.client.once('clientReady', () => {
-        clearTimeout(timer);
-        resolve();
-      });
+      this.client.once('clientReady', onReady);
     });
-    await this.client.login(this.token);
+    // Never an unhandled rejection (pre-existing bug on master): with an
+    // invalid token `login` throws first and nothing awaited `readyPromise`,
+    // whose timer then rejected ~15 s later. Marked handled here; the real
+    // outcome is still observed through the `await` below.
+    readyPromise.catch(() => undefined);
+    try {
+      await this.client.login(this.token);
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      this.client.off('clientReady', onReady);
+      throw new Error(describeLoginError(err));
+    }
     await readyPromise;
     this.ready = true;
     log.info({

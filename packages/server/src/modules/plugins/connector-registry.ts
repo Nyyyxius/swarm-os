@@ -616,7 +616,19 @@ export class ConnectorRegistry {
 
   /** Last subscribe failure of a connection, or null. */
   failure(orchId: string, connectorId: string): string | null {
-    return this.failed.get(subKey(orchId, connectorId))?.error ?? null;
+    const own = this.failed.get(subKey(orchId, connectorId))?.error;
+    if (own) return own;
+    // A provider may keep a bound connection in `error` with its own reason
+    // (built-in Discord: Gateway start failed, e.g. an invalid bot token).
+    const type = this.bindings.get(orchId)?.get(connectorId);
+    const provider = type ? this.providers.get(type)?.provider : undefined;
+    const fn = (provider as { failure?: (o: string, c: string) => string | null } | undefined)?.failure;
+    if (typeof fn !== 'function') return null;
+    try {
+      return fn.call(provider, orchId, connectorId) ?? null;
+    } catch {
+      return null;
+    }
   }
 
   /** Is `(orchId, connectorId)` currently bound? */

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import type { Message } from 'discord.js';
-import { DiscordBotService, type OrchSubscription } from './bot.js';
+import { DiscordBotService, describeLoginError, type OrchSubscription } from './bot.js';
 import { Mailbox } from '../orchestrator/mailbox.js';
 
 /**
@@ -749,3 +749,39 @@ describe('DiscordBotService — thread_id must be a thread of the bound channel 
   });
 });
 
+
+describe('DiscordBotService.start — invalid token (bug present on master)', () => {
+  it('rejects at once with a clear message and leaves no unhandled rejection behind', async () => {
+    vi.useFakeTimers();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (r: unknown): void => {
+      unhandled.push(r);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const bot = new DiscordBotService({ token: 'bad-token' });
+      const client = (bot as unknown as { client: Record<string, unknown> }).client;
+      client.login = async () => {
+        throw Object.assign(new Error('An invalid token was provided.'), { code: 'TokenInvalid' });
+      };
+      await expect(bot.start()).rejects.toThrow(/bot token is invalid/);
+      await vi.advanceTimersByTimeAsync(20_000); // past READY_TIMEOUT_MS
+      vi.useRealTimers();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+      await bot.stop();
+    } finally {
+      vi.useRealTimers();
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+});
+
+describe('describeLoginError', () => {
+  it('maps the common Discord login failures to clear messages', () => {
+    expect(describeLoginError(Object.assign(new Error('x'), { code: 'DisallowedIntents' }))).toMatch(
+      /MESSAGE CONTENT INTENT/,
+    );
+    expect(describeLoginError(new Error('socket hang up'))).toBe('Discord login failed: socket hang up');
+  });
+});
