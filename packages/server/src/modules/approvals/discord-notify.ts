@@ -87,9 +87,9 @@ export async function notifyApprovalRequested(args: {
       for (const connector of role.connectors) {
         if (connector.type === 'discord') continue; // built-in → handled below
         const provider = registry.get(connector.type);
-        if (!provider?.sendToOrchChannel) continue;
+        if (!provider) continue;
         const text = buildApprovalText(orch, session, approval);
-        const res = await provider.sendToOrchChannel(orch.id, text);
+        const res = await provider.send(orch.id, connector.id, { text });
         if (res?.messageId) {
           const persisted = store.setDiscordMessageId(approval.id, res.messageId);
           log.info({

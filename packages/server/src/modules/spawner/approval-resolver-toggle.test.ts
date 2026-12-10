@@ -22,7 +22,7 @@ import { Spawner } from './index.js';
 import { ApprovalStore } from '../approvals/store.js';
 import type { Config } from '../../config.js';
 import type { RoleStore, Role } from '../roles/index.js';
-import type { ConnectorRegistry } from '../plugins/connector-registry.js';
+import { ConnectorRegistry } from '../plugins/connector-registry.js';
 import type { PluginOrchSubscription, ChannelConnectorProvider } from '../plugins/api-types.js';
 import type { FeatureName } from '../features/registry.js';
 
@@ -70,7 +70,9 @@ function fakeRole(): Role {
   return {
     id: 'role-1',
     label: 'R',
-    connectors: [{ type: 'discord', botToken: 't', channelId: 'c' }],
+    connectors: [
+      { id: 'cn_disc000001', type: 'discord', config: { botToken: 't', channelId: 'c' }, access: { allowAll: true } },
+    ],
     workerCount: 0,
     approval: null,
   } as unknown as Role;
@@ -120,12 +122,8 @@ describe('Spawner — approval resolver honours the feature toggle at call time'
       unsubscribeOrch: async () => {},
       stopAll: async () => {},
     };
-    const connectorRegistry = {
-      setRetroactiveWirer: () => {},
-      get: (type: string) => (type === 'discord' ? provider : null),
-      unsubscribeAll: async () => {},
-      stopAll: async () => {},
-    } as unknown as ConnectorRegistry;
+    const connectorRegistry = new ConnectorRegistry();
+    connectorRegistry.register('discord', provider, { label: 'Discord', schema: null });
     const roleStore = { get: (id: string) => (id === 'role-1' ? fakeRole() : null) } as unknown as RoleStore;
 
     spawner = new Spawner(makeConfig(), {

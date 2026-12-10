@@ -19,7 +19,14 @@ import { CallLedger } from '../metrics/call-usage.js';
 import { NoOpNotifier } from '../notify/null.js';
 import { NoOpPersistence } from '../orchestrator/persistence.js';
 import type { RoleStore, Role, Connector } from '../roles/index.js';
-import { connectorConfig, connectorString, isDiscordConnector } from '../roles/index.js';
+import {
+  connectorConfig,
+  connectorString,
+  isDiscordConnector,
+  isConnectorEnabled,
+  isConnectorInbound,
+  isAuthorAllowed,
+} from '../roles/index.js';
 import type { SessionRow } from '../db/index.js';
 import type { DiscordBotPool } from '../discord/pool.js';
 import type { ConnectorRegistry } from '../plugins/connector-registry.js';
@@ -232,6 +239,13 @@ export interface SpawnerDeps {
   skills?: SkillsSubsystem;
 }
 
+/** One wired connection of one orchestrator (see `Spawner.wired`). */
+interface WiredConnection {
+  type: string;
+  fingerprint: string;
+  state: { connector: Connector };
+}
+
 export class Spawner {
   private readonly orchestrators = new Map<string, Orchestrator>();
   private readonly pluginTools: (() => readonly PluginToolSummary[]) | null;
@@ -334,32 +348,96 @@ export class Spawner {
     // Retro-wire live orchestrators when a connector provider registers late
     // (a plugin enabled while teams are already running — red-team I1).
     this.connectorRegistry?.setRetroactiveWirer((type) => this.retroWireConnectorType(type));
-  }
-
-  /**
-   * Subscribe an orchestrator to every connector its role carries whose type
-   * has a registered provider (J4 — generalisation of the old `wireDiscordBot`).
-   * Fire-and-forget: a provider's `subscribeOrch` may lazily open a network
-   * connection (a few seconds for Discord's Gateway), so `create()` stays
-   * synchronous and the orch serves traffic while the connector wires up.
-   */
-  private wireConnectors(orch: Orchestrator, role: Role | null): void {
-    if (!this.connectorRegistry || !role) return;
-    for (const connector of role.connectors) {
-      this.subscribeConnector(orch, connector);
+    // Hot differential re-wire when a role's connections change (decision 4).
+    // Duck-typed: test doubles of RoleStore may not implement the hook.
+    if (typeof this.roleStore?.onConnectorsChanged === 'function') {
+      this.roleStore.onConnectorsChanged((roleId) => this.rewireRole(roleId));
     }
   }
 
   /**
-   * Subscribe ONE connector. Builds the provider-agnostic
-   * `PluginOrchSubscription` (the inbound bridge: `pushToLeadInbox` reuses
-   * `mailbox.push` + `emitMailboxMessage` + idle wake; `notifyLead` wakes the
-   * lead PTY on demand) and hands it to the type's provider. Skips silently when
-   * no provider is registered for the type.
+   * Live connections per orchestrator (connectors v2): orchId → connectorId →
+   * what was wired. `fingerprint` covers what a provider sees at subscribe
+   * time (type + config); `state.connector` is the LIVE connection record the
+   * subscription reads at call time (allow-list, inbound switch, label…), so an
+   * edit of those fields applies without a re-subscribe.
+   */
+  private readonly wired = new Map<string, Map<string, WiredConnection>>();
+
+  /**
+   * Subscribe an orchestrator to every ENABLED connection its role carries whose
+   * type has a registered provider (J4 generalisation of `wireDiscordBot`, keyed
+   * by `(orchId, connectorId)` since connectors v2). Fire-and-forget: a
+   * provider's `subscribe` may lazily open a network connection (a few seconds
+   * for Discord's Gateway), so `create()` stays synchronous and the orch serves
+   * traffic while the connector wires up.
+   */
+  private wireConnectors(orch: Orchestrator, role: Role | null): void {
+    if (!this.connectorRegistry || !role) return;
+    for (const connector of role.connectors) {
+      if (!isConnectorEnabled(connector)) continue;
+      this.subscribeConnector(orch, connector);
+    }
+  }
+
+  /** Fingerprint of what a provider sees at subscribe time. */
+  private static connectorFingerprint(c: Connector): string {
+    return JSON.stringify({ type: c.type, config: c.config ?? {} });
+  }
+
+  /**
+   * Subscribe ONE connection. Builds the provider-agnostic
+   * `PluginOrchSubscription` (the inbound bridge: `pushToLeadInbox` applies the
+   * connection's inbound switch + allow-list, then reuses `mailbox.push` +
+   * `emitMailboxMessage` + idle wake; `notifyLead` wakes the lead PTY on demand)
+   * and hands it to the type's provider through the registry. Skips silently
+   * when no provider is registered for the type.
    */
   private subscribeConnector(orch: Orchestrator, connector: Connector): void {
-    const provider = this.connectorRegistry?.get(connector.type);
-    if (!provider) return;
+    const registry = this.connectorRegistry;
+    if (!registry || !registry.has(connector.type)) return;
+    const state: { connector: Connector } = { connector };
+    let perOrch = this.wired.get(orch.id);
+    if (!perOrch) {
+      perOrch = new Map();
+      this.wired.set(orch.id, perOrch);
+    }
+    perOrch.set(connector.id, {
+      type: connector.type,
+      fingerprint: Spawner.connectorFingerprint(connector),
+      state,
+    });
+    const sub = this.buildConnectorSubscription(orch, state);
+    const binding = {
+      orchId: orch.id,
+      connectorId: connector.id,
+      type: connector.type,
+      ...(connector.label ? { label: connector.label } : {}),
+      config: connectorConfig(connector),
+    };
+    void registry.subscribe(binding, sub).catch((err: unknown) => {
+      log.warn({
+        event: 'spawner.connector_subscribe_failed',
+        orchId: orch.id,
+        type: connector.type,
+        connectorId: connector.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  }
+
+  /**
+   * Build the subscription handed to a provider for one connection. Every
+   * callback reads `state.connector` LIVE, so a hot edit of the allow-list or
+   * of the inbound switch applies to the very next message.
+   */
+  private buildConnectorSubscription(
+    orch: Orchestrator,
+    state: { connector: Connector },
+  ): PluginOrchSubscription {
+    const type = state.connector.type;
+    const connectorId = state.connector.id;
+    const isV1 = this.connectorRegistry?.info(type)?.apiVersion === 1;
     // Approval reply/reaction resolvers (docs/builtin-features.md D9). Built ONCE
     // per subscription (they close over this orch id) when the store came up at
     // boot, then attached UNCONDITIONALLY below so a subscription wired while
@@ -381,35 +459,67 @@ export class Spawner {
           orchestratorId: orch.id,
         })
       : null;
-    const sub: PluginOrchSubscription = {
+    return {
       orchestratorId: orch.id,
+      connectorId,
+      connectorType: type,
+      ...(state.connector.label ? { label: state.connector.label } : {}),
       getLeadSessionId: () => orch.leadSessionId,
+      isAuthorAllowed: (authorId) => isAuthorAllowed(state.connector, authorId),
       pushToLeadInbox: (content, meta) => {
+        const c = state.connector;
+        // Host-enforced gates (decision 2): a provider cannot bypass them.
+        if (!isConnectorInbound(c)) {
+          log.debug({ event: 'spawner.connector_inbound_disabled', orchId: orch.id, connectorId });
+          return { delivered: false, reason: 'inbound_disabled' };
+        }
+        if (!isAuthorAllowed(c, meta?.authorId)) {
+          log.info({
+            event: 'spawner.connector_inbound_refused',
+            orchId: orch.id,
+            connectorId,
+            type,
+            authorId: meta?.authorId ?? null,
+            note: 'author not on the connection allow-list',
+          });
+          return { delivered: false, reason: 'not_allowed' };
+        }
         try {
           pushToLeadInbox(
             orch,
-            meta?.from ?? `connector:${connector.type}`,
+            meta?.from ?? `connector:${type}`,
             content,
             {
               maxMessageSizeBytes: this.config.maxMessageSizeBytes,
               idleThresholdMs: this.config.idleThresholdMs,
             },
             {
-              sourceKind: meta?.sourceKind,
-              sourceMessageId: meta?.sourceMessageId,
+              // The HOST stamps the origin: a v2 provider cannot forge its
+              // kind. A v1 provider keeps its own (e.g. `discord-agent`
+              // reports 'discord' so the lead's `discord_message_id` alias
+              // keeps working).
+              sourceKind: isV1 ? (meta?.sourceKind ?? type) : type,
+              sourceMessageId: meta?.messageId ?? meta?.sourceMessageId,
               threadId: meta?.threadId,
               threadName: meta?.threadName,
+              connectorId,
+              ...(meta?.authorId ? { authorId: meta.authorId } : {}),
+              ...(meta?.authorName ? { authorName: meta.authorName } : {}),
             },
           );
+          return { delivered: true };
         } catch (err) {
           // Inbound delivery to a dead/oversize lead must never crash the
           // connector — log and drop (24/7 safety).
           log.warn({
             event: 'spawner.connector_push_failed',
             orchId: orch.id,
-            type: connector.type,
+            type,
+            connectorId,
             error: err instanceof Error ? err.message : String(err),
           });
+          const code = (err as { code?: unknown }).code;
+          return { delivered: false, reason: code === 'RECIPIENT_NOT_ACTIVE' ? 'no_lead' : 'error' };
         }
       },
       notifyLead: () => {
@@ -437,21 +547,13 @@ export class Spawner {
       tryConsumeApprovalReaction: (input) =>
         reactionResolver && approvalsEnabled() ? reactionResolver(input) : { consumed: false },
     };
-    void Promise.resolve()
-      .then(() => provider.subscribeOrch(connectorConfig(connector), sub))
-      .catch((err: unknown) => {
-        log.warn({
-          event: 'spawner.connector_subscribe_failed',
-          orchId: orch.id,
-          type: connector.type,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      });
   }
 
   /**
    * Wire every already-live orchestrator whose role carries `type` (red-team
    * I1). Called by the `ConnectorRegistry` when a provider registers late.
+   * Connectors v2: EVERY enabled connection of the type is wired (pre-v2 a
+   * `find` wired only the first one).
    */
   private retroWireConnectorType(type: string): void {
     if (!this.roleStore) return;
@@ -460,11 +562,95 @@ export class Spawner {
       const roleId = orch.roleId;
       if (!roleId) continue;
       const role = this.roleStore.get(roleId);
-      const connector = role?.connectors.find((c) => c.type === type);
-      if (!connector) continue;
-      this.subscribeConnector(orch, connector);
-      log.info({ event: 'spawner.connector_retro_wired', orchId: orch.id, type });
+      const connectors = (role?.connectors ?? []).filter(
+        (c) => c.type === type && isConnectorEnabled(c),
+      );
+      for (const connector of connectors) {
+        if (this.connectorRegistry?.isBound(orch.id, connector.id)) continue;
+        this.subscribeConnector(orch, connector);
+        log.info({
+          event: 'spawner.connector_retro_wired',
+          orchId: orch.id,
+          type,
+          connectorId: connector.id,
+        });
+      }
     }
+  }
+
+  /**
+   * Differential HOT re-wire of every live team of `roleId` after its
+   * connections changed (decision 4): subscribe the new ones, unsubscribe the
+   * removed/disabled ones, re-subscribe those whose type+config changed (a new
+   * token or channel), and update the live record of the others in place.
+   * Per-connection operations are chained (unsubscribe THEN subscribe) so a
+   * provider never sees the new binding before the old one is gone. Never
+   * throws.
+   */
+  rewireRole(roleId: string): void {
+    const registry = this.connectorRegistry;
+    if (!registry || !this.roleStore) return;
+    let role: Role | null = null;
+    try {
+      role = this.roleStore.get(roleId);
+    } catch {
+      role = null;
+    }
+    const desired = new Map<string, Connector>();
+    for (const c of role?.connectors ?? []) if (isConnectorEnabled(c)) desired.set(c.id, c);
+    for (const orch of this.listActive()) {
+      if (orch.roleId !== roleId || orch.status !== 'running') continue;
+      try {
+        const current = this.wired.get(orch.id) ?? new Map<string, WiredConnection>();
+        for (const [cid, w] of [...current]) {
+          if (desired.has(cid)) continue;
+          current.delete(cid);
+          void registry.unsubscribe(orch.id, cid);
+          log.info({ event: 'spawner.connector_unwired', orchId: orch.id, connectorId: cid, type: w.type });
+        }
+        for (const [cid, c] of desired) {
+          const w = current.get(cid);
+          if (w && w.fingerprint === Spawner.connectorFingerprint(c) && registry.isBound(orch.id, cid)) {
+            w.state.connector = c; // live fields (allow-list, inbound, label…)
+            continue;
+          }
+          if (w) {
+            // Config changed: detach the old binding first, then re-subscribe.
+            current.delete(cid);
+            void registry
+              .unsubscribe(orch.id, cid)
+              .then(() => this.subscribeConnector(orch, c))
+              .catch(() => undefined);
+            log.info({ event: 'spawner.connector_rewired', orchId: orch.id, connectorId: cid, type: c.type });
+            continue;
+          }
+          this.subscribeConnector(orch, c);
+          log.info({ event: 'spawner.connector_wired_hot', orchId: orch.id, connectorId: cid, type: c.type });
+        }
+      } catch (err) {
+        log.warn({
+          event: 'spawner.connector_rewire_failed',
+          orchId: orch.id,
+          roleId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  /**
+   * The live connection record wired for `(orchId, connectorId)`, or null.
+   * Read by the MCP `connector.*` tools and the approval / notification
+   * fan-outs so they act on exactly what is bound.
+   */
+  wiredConnection(orchId: string, connectorId: string): Connector | null {
+    return this.wired.get(orchId)?.get(connectorId)?.state.connector ?? null;
+  }
+
+  /** Every connection wired for `orchId` (live records). */
+  wiredConnections(orchId: string): Connector[] {
+    const m = this.wired.get(orchId);
+    return m ? [...m.values()].map((w) => w.state.connector) : [];
   }
 
   /**
@@ -474,6 +660,7 @@ export class Spawner {
    * back-compat path where only a pool was injected.
    */
   private unsubscribeConnectors(orchId: string): void {
+    this.wired.delete(orchId);
     if (this.connectorRegistry) {
       void this.connectorRegistry.unsubscribeAll(orchId);
       return;

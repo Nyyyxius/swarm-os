@@ -74,7 +74,8 @@ import {
   type TeamView,
   type CronView,
   type PluginToolDef,
-  type ChannelConnectorProvider,
+  type AnyChannelConnectorProvider,
+  isConnectorProviderV2,
   PluginDisabledError,
   PluginCapabilityError,
 } from './api-types.js';
@@ -129,6 +130,72 @@ export interface PluginApiDeps {
   scheduleTimezone?: string;
   /** Transport-aware base path for this plugin's agentAssets (or null). */
   agentAssetsBasePath?: string | null;
+}
+
+/**
+ * Methods of a connector provider, declared ONCE. The guarded reconstruction
+ * below forwards every method of these lists that the plugin implements — a
+ * method added to the contract but missing here would be silently dropped
+ * (the cause of the repeated "silently dropped" warnings pre-v2), so the lists
+ * live next to the contract's shape and nowhere else.
+ */
+const V1_CONNECTOR_METHODS = ['subscribeOrch', 'unsubscribeOrch', 'stopAll', 'sendToOrchChannel'] as const;
+const V2_CONNECTOR_ASYNC_METHODS = [
+  'subscribe',
+  'unsubscribe',
+  'stopAll',
+  'send',
+  'react',
+  'createThread',
+  'notify',
+  'postApproval',
+  'settleApproval',
+  'validate',
+] as const;
+const V2_CONNECTOR_SYNC_METHODS = ['status'] as const;
+
+/**
+ * Rebuild a plugin's connector provider with every method wrapped in the
+ * host's `guard()` (crash → quarantine counter, never an escape). A guarded
+ * call that threw resolves to `undefined` — callers treat that as "failed".
+ * Optional methods are forwarded ONLY when implemented, so their absence stays
+ * detectable (`provider.react === undefined` → `UNSUPPORTED_CAPABILITY`).
+ */
+export function guardConnectorProvider(
+  provider: AnyChannelConnectorProvider,
+  guard: PluginGuard,
+): AnyChannelConnectorProvider {
+  const src = provider as unknown as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  const v2 = isConnectorProviderV2(provider);
+  const asyncMethods: readonly string[] = v2 ? V2_CONNECTOR_ASYNC_METHODS : V1_CONNECTOR_METHODS;
+  for (const m of asyncMethods) {
+    const fn = src[m];
+    if (typeof fn !== 'function') continue;
+    out[m] = (...args: unknown[]) =>
+      Promise.resolve(
+        guard(`connector.${m}`, () => (fn as (...a: unknown[]) => unknown).apply(provider, args))(),
+      );
+  }
+  if (v2) {
+    for (const m of V2_CONNECTOR_SYNC_METHODS) {
+      const fn = src[m];
+      if (typeof fn !== 'function') continue;
+      out[m] = (...args: unknown[]) =>
+        guard(`connector.${m}`, () => (fn as (...a: unknown[]) => unknown).apply(provider, args))();
+    }
+    out.apiVersion = 2;
+    // Capabilities are data: copied (shallow) so a plugin mutating its object
+    // later cannot change what the host already advertised.
+    const caps = src.capabilities;
+    out.capabilities = caps && typeof caps === 'object' ? { ...(caps as object) } : {};
+  }
+  // Void-returning lifecycle calls: normalise the resolved value away.
+  for (const m of ['subscribeOrch', 'unsubscribeOrch', 'subscribe', 'unsubscribe', 'stopAll']) {
+    const f = out[m] as ((...a: unknown[]) => Promise<unknown>) | undefined;
+    if (f) out[m] = (...args: unknown[]) => f(...args).then(() => undefined);
+  }
+  return out as unknown as AnyChannelConnectorProvider;
 }
 
 /** Snapshot projection of an orchestrator — never exposes session_secret. */
@@ -768,7 +835,7 @@ export function buildPluginApi(
     },
 
     connectors: {
-      register(type: string, provider: ChannelConnectorProvider) {
+      register(type: string, provider: AnyChannelConnectorProvider) {
         requireCap('connectors');
         ensureLive();
         if (!type || typeof type !== 'string') {
@@ -783,34 +850,7 @@ export function buildPluginApi(
         const label = decl?.label ?? type;
         // Crash-isolate every provider callback: a throw/rejection in the plugin's
         // connector is charged to the quarantine counter, never a fatal escape.
-        const guarded: ChannelConnectorProvider = {
-          subscribeOrch: (cfg, s) =>
-            Promise.resolve(
-              guard('connector.subscribeOrch', () => provider.subscribeOrch(cfg, s))(),
-            ).then(() => undefined),
-          unsubscribeOrch: (orchId) =>
-            Promise.resolve(
-              guard('connector.unsubscribeOrch', () => provider.unsubscribeOrch(orchId))(),
-            ).then(() => undefined),
-          stopAll: () =>
-            Promise.resolve(guard('connector.stopAll', () => provider.stopAll())()).then(
-              () => undefined,
-            ),
-          // Forward the OPTIONAL P5 outbound seam ONLY when the plugin actually
-          // implements it — otherwise leaving it undefined lets the approval
-          // hook detect its absence and fall back. (If this forward is dropped,
-          // the method compiles + runs but never reaches the plugin.)
-          ...(provider.sendToOrchChannel
-            ? {
-                sendToOrchChannel: (orchId: string, text: string) =>
-                  Promise.resolve(
-                    guard('connector.sendToOrchChannel', () =>
-                      provider.sendToOrchChannel!(orchId, text),
-                    )(),
-                  ) as Promise<{ messageId: string } | null>,
-              }
-            : {}),
-        };
+        const guarded = guardConnectorProvider(provider, guard);
         return disposables.add(registry.register(type, guarded, { label, schema }));
       },
     },

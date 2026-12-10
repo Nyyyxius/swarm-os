@@ -1,0 +1,200 @@
+/**
+ * Connectors v2 — spawner wiring keyed by `(orchId, connectorId)` (step 2).
+ *
+ * Pins:
+ *  - every enabled connection of a role is subscribed, several of the same
+ *    type included (v2 provider);
+ *  - a provider registered LATE retro-wires ALL connections of its type (the
+ *    pre-v2 `find` wired only the first);
+ *  - a role edit hot-rewires live teams differentially: new → subscribe,
+ *    removed/disabled → unsubscribe, config changed → unsubscribe +
+ *    re-subscribe, live-only fields (allow-list) → no re-subscribe but applied;
+ *  - the host allow-list gates inbound delivery.
+ */
+
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { bootTestStack, type TestStack } from './helpers.js';
+import { RoleStore, type Connector } from '../../src/modules/roles/index.js';
+import type {
+  ChannelConnectorProviderV2,
+  ConnectorBinding,
+  PluginOrchSubscription,
+} from '../../src/modules/plugins/api-types.js';
+
+let stack: TestStack;
+let roleStore: RoleStore;
+
+class RecordingV2 implements ChannelConnectorProviderV2 {
+  readonly apiVersion = 2 as const;
+  readonly capabilities = { maxMessageLength: 2000 };
+  readonly log: string[] = [];
+  readonly subs = new Map<string, { b: ConnectorBinding; sub: PluginOrchSubscription }>();
+  async subscribe(b: ConnectorBinding, sub: PluginOrchSubscription): Promise<void> {
+    this.log.push(`sub:${b.connectorId}:${JSON.stringify(b.config)}`);
+    this.subs.set(b.connectorId, { b, sub });
+  }
+  async unsubscribe(_orchId: string, connectorId: string): Promise<void> {
+    this.log.push(`unsub:${connectorId}`);
+    this.subs.delete(connectorId);
+  }
+  async stopAll(): Promise<void> {
+    this.subs.clear();
+  }
+  async send(): Promise<null> {
+    return null;
+  }
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 20));
+
+function conn(id: string, config: Record<string, unknown>, extra: Partial<Connector> = {}): Connector {
+  return { id, type: 'chat', config, access: { allowAll: true }, ...extra };
+}
+
+function createTeam(roleId: string): string {
+  const { orchestrator } = stack.spawner.create(
+    {
+      name: 'team',
+      role: 'r',
+      roleId,
+      defaultModel: stack.config.defaultModel,
+      defaultEffort: stack.config.defaultEffort,
+      defaultPermissionMode: stack.config.defaultPermissionMode,
+      leadPreamble: null,
+      workerPreamble: null,
+      lead: { cwd: stack.workspaceRoot, prompt: 'noop', preamble: null },
+    },
+    { skipSpawn: true },
+  );
+  return orchestrator.id;
+}
+
+beforeEach(async () => {
+  stack = await bootTestStack({ skipMcp: true, skipMainHttp: true });
+  roleStore = new RoleStore(stack.db);
+});
+
+afterEach(async () => {
+  await stack.teardown();
+});
+
+describe('spawner — connections keyed by (orchId, connectorId)', () => {
+  it('subscribes every enabled connection, two of the same type included', async () => {
+    const p = new RecordingV2();
+    stack.connectorRegistry.register('chat', p, { label: 'Chat', schema: null });
+    const role = roleStore.create({
+      label: 'r',
+      connectors: [
+        conn('cn_a000000001', { ch: 'A' }),
+        conn('cn_b000000001', { ch: 'B' }),
+        conn('cn_c000000001', { ch: 'C' }, { enabled: false }),
+      ],
+    });
+    const orchId = createTeam(role.id);
+    await flush();
+    expect([...p.subs.keys()].sort()).toEqual(['cn_a000000001', 'cn_b000000001']);
+    expect(p.subs.get('cn_a000000001')!.sub.connectorId).toBe('cn_a000000001');
+    expect(stack.spawner.wiredConnections(orchId).map((c) => c.id).sort()).toEqual([
+      'cn_a000000001',
+      'cn_b000000001',
+    ]);
+  });
+
+  it('a provider registered late retro-wires ALL connections of its type', async () => {
+    const role = roleStore.create({
+      label: 'r',
+      connectors: [conn('cn_a000000002', { ch: 'A' }), conn('cn_b000000002', { ch: 'B' })],
+    });
+    createTeam(role.id);
+    const p = new RecordingV2();
+    stack.connectorRegistry.register('chat', p, { label: 'Chat', schema: null });
+    await flush();
+    expect([...p.subs.keys()].sort()).toEqual(['cn_a000000002', 'cn_b000000002']);
+  });
+
+  it('a role edit rewires live teams differentially', async () => {
+    const p = new RecordingV2();
+    stack.connectorRegistry.register('chat', p, { label: 'Chat', schema: null });
+    const role = roleStore.create({
+      label: 'r',
+      connectors: [
+        conn('cn_keep000001', { ch: 'K' }),
+        conn('cn_drop000001', { ch: 'D' }),
+        conn('cn_edit000001', { ch: 'E', token: 'old' }),
+      ],
+    });
+    const orchId = createTeam(role.id);
+    await flush();
+    p.log.length = 0;
+
+    roleStore.update(role.id, {
+      connectors: [
+        // unchanged config, new allow-list → live update only
+        conn('cn_keep000001', { ch: 'K' }, { access: { allowedUserIds: 'U1' } }),
+        // new token → unsubscribe + re-subscribe
+        conn('cn_edit000001', { ch: 'E', token: 'new' }),
+        // brand new connection → subscribe
+        conn('cn_new0000001', { ch: 'N' }),
+        // cn_drop removed → unsubscribe
+      ],
+    });
+    await flush();
+    expect(p.log).toContain('unsub:cn_drop000001');
+    expect(p.log).toContain('unsub:cn_edit000001');
+    expect(p.log).toContain('sub:cn_edit000001:{"ch":"E","token":"new"}');
+    expect(p.log).toContain('sub:cn_new0000001:{"ch":"N"}');
+    expect(p.log.some((l) => l.startsWith('sub:cn_keep000001') || l === 'unsub:cn_keep000001')).toBe(false);
+    // The live allow-list applies to the untouched subscription immediately.
+    expect(stack.spawner.wiredConnection(orchId, 'cn_keep000001')!.access).toEqual({ allowedUserIds: 'U1' });
+    const keepSub = p.subs.get('cn_keep000001')!.sub;
+    expect(keepSub.pushToLeadInbox('hi', { authorId: 'U2' })).toEqual({ delivered: false, reason: 'not_allowed' });
+
+    // Disabling a connection unwires it.
+    roleStore.update(role.id, {
+      connectors: [
+        conn('cn_keep000001', { ch: 'K' }, { enabled: false }),
+        conn('cn_edit000001', { ch: 'E', token: 'new' }),
+        conn('cn_new0000001', { ch: 'N' }),
+      ],
+    });
+    await flush();
+    expect(p.subs.has('cn_keep000001')).toBe(false);
+  });
+
+  it('the host allow-list gates inbound delivery (fail-closed by default)', async () => {
+    const p = new RecordingV2();
+    stack.connectorRegistry.register('chat', p, { label: 'Chat', schema: null });
+    const role = roleStore.create({
+      label: 'r',
+      connectors: [
+        { id: 'cn_closed0001', type: 'chat', config: {}, access: {} },
+        { id: 'cn_listed0001', type: 'chat', config: {}, access: { allowedUserIds: 'U1,U2' } },
+        { id: 'cn_mute000001', type: 'chat', config: {}, access: { allowAll: true }, inbound: false },
+      ],
+    });
+    const orchId = createTeam(role.id);
+    await flush();
+    const closed = p.subs.get('cn_closed0001')!.sub;
+    const listed = p.subs.get('cn_listed0001')!.sub;
+    const mute = p.subs.get('cn_mute000001')!.sub;
+    expect(closed.pushToLeadInbox('x', { authorId: 'U1' })).toEqual({ delivered: false, reason: 'not_allowed' });
+    expect(listed.isAuthorAllowed!('U2')).toBe(true);
+    expect(listed.pushToLeadInbox('x', { authorId: 'U3' }).delivered).toBe(false);
+    expect(listed.pushToLeadInbox('hello', { authorId: 'U1', messageId: 'm1', authorName: 'alice' })).toEqual({
+      delivered: true,
+    });
+    expect(mute.pushToLeadInbox('x', { authorId: 'U1' })).toEqual({ delivered: false, reason: 'inbound_disabled' });
+
+    const orch = stack.spawner.get(orchId)!;
+    const inbox = orch.mailbox.peek(orch.leadSessionId!);
+    expect(inbox).toHaveLength(1);
+    expect(inbox[0]).toMatchObject({
+      content: 'hello',
+      sourceKind: 'chat',
+      sourceMessageId: 'm1',
+      connectorId: 'cn_listed0001',
+      authorId: 'U1',
+      authorName: 'alice',
+    });
+  });
+});

@@ -524,6 +524,9 @@ export function pushToLeadInbox(
     sourceMessageId?: string;
     threadId?: string;
     threadName?: string;
+    connectorId?: string;
+    authorId?: string;
+    authorName?: string;
   },
 ): CrossSendOutcome {
   const sizeCheck = validateMessageSize(content, defaults.maxMessageSizeBytes);

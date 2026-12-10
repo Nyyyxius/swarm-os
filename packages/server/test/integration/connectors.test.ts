@@ -80,7 +80,7 @@ describe('connector wiring via the Spawner', () => {
     const provider = new RecordingProvider();
     stack.connectorRegistry.register('fake', provider, { label: 'Fake', schema: emptySchema });
 
-    const role = roleStore.create({ label: 'r', connectors: [{ type: 'fake', config: { room: 'x' } }] });
+    const role = roleStore.create({ label: 'r', connectors: [{ id: 'cn_fake000001', type: 'fake', config: { room: 'x' }, access: { allowAll: true } }] });
     const { orchId, leadId } = createTeam(role.id);
 
     await waitFor(() => provider.subs.length === 1);
@@ -111,7 +111,7 @@ describe('connector wiring via the Spawner', () => {
   });
 
   it('retro-wires an already-running team when a provider registers late', async () => {
-    const role = roleStore.create({ label: 'r2', connectors: [{ type: 'late', config: {} }] });
+    const role = roleStore.create({ label: 'r2', connectors: [{ id: 'cn_late000001', type: 'late', config: {}, access: { allowAll: true } }] });
     const { orchId } = createTeam(role.id);
 
     // No provider yet → not wired.
@@ -128,7 +128,7 @@ describe('connector wiring via the Spawner', () => {
     // provider in the test stack — it simply isn't wired (no real Gateway).
     const role = roleStore.create({
       label: 'r3',
-      connectors: [{ type: 'discord', webhookUrl: 'https://discord.com/api/webhooks/a/b' }],
+      connectors: [{ id: 'cn_disc000001', type: 'discord', config: { webhookUrl: 'https://discord.com/api/webhooks/a/b' } }],
     });
     expect(() => createTeam(role.id)).not.toThrow();
   });
@@ -171,7 +171,7 @@ describe('connector via the real plugin lifecycle', () => {
     );
 
     // Team exists BEFORE the plugin is enabled → the enable must retro-wire it.
-    const role = roleStore.create({ label: 'r4', connectors: [{ type: 'fakep', config: {} }] });
+    const role = roleStore.create({ label: 'r4', connectors: [{ id: 'cn_fakep00001', type: 'fakep', config: {}, access: { allowAll: true } }] });
     const { orchId, leadId } = createTeam(role.id);
 
     await stack.pluginHost.scan();

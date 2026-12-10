@@ -1,7 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
-import { ConnectorRegistry } from './connector-registry.js';
+import { ConnectorRegistry, V1ProviderAdapter } from './connector-registry.js';
 import type {
   ChannelConnectorProvider,
+  ChannelConnectorProviderV2,
+  ConnectorBinding,
   PluginOrchSubscription,
 } from './api-types.js';
 import type { PluginConfigSchema } from './config-schema.js';
@@ -38,7 +40,10 @@ describe('ConnectorRegistry', () => {
     reg.register('fake', p, { label: 'Fake', schema: emptySchema });
 
     expect(reg.has('fake')).toBe(true);
-    expect(reg.get('fake')).toBe(p);
+    // A v1 provider is wrapped into the v2 contract.
+    const got = reg.get('fake');
+    expect(got).toBeInstanceOf(V1ProviderAdapter);
+    expect((got as V1ProviderAdapter).inner).toBe(p);
     expect(reg.schemaFor('fake')).toBe(emptySchema);
     const types = reg.types();
     expect(types).toHaveLength(1);
@@ -93,7 +98,7 @@ describe('ConnectorRegistry', () => {
     reg.register('fake', second, { label: 'F2', schema: null });
     d1.dispose(); // stale — must NOT drop the fresh registration
     await flush();
-    expect(reg.get('fake')).toBe(second);
+    expect((reg.get('fake') as V1ProviderAdapter).inner).toBe(second);
     expect(first.stopAllCalls).toBe(0);
   });
 
@@ -121,3 +126,101 @@ describe('ConnectorRegistry', () => {
     expect(good.unsubscribed).toEqual(['o1']);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Connectors v2 — per-connection bindings (§4.3)
+// ---------------------------------------------------------------------------
+
+function fakeSub(orchId: string, connectorId: string): PluginOrchSubscription {
+  return {
+    orchestratorId: orchId,
+    connectorId,
+    getLeadSessionId: () => 'lead',
+    pushToLeadInbox: () => ({ delivered: true }),
+    notifyLead: () => {},
+  };
+}
+
+function binding(orchId: string, connectorId: string, type: string): ConnectorBinding {
+  return { orchId, connectorId, type, config: { channel: connectorId } };
+}
+
+class FakeV2 implements ChannelConnectorProviderV2 {
+  readonly apiVersion = 2 as const;
+  readonly capabilities = { maxMessageLength: 3000, threads: true };
+  readonly subs = new Map<string, ConnectorBinding>();
+  readonly unsubscribed: string[] = [];
+  async subscribe(b: ConnectorBinding): Promise<void> {
+    this.subs.set(`${b.orchId}:${b.connectorId}`, b);
+  }
+  async unsubscribe(orchId: string, connectorId: string): Promise<void> {
+    this.subs.delete(`${orchId}:${connectorId}`);
+    this.unsubscribed.push(`${orchId}:${connectorId}`);
+  }
+  async stopAll(): Promise<void> {
+    this.subs.clear();
+  }
+  async send(): Promise<{ messageId: string }> {
+    return { messageId: 'm1' };
+  }
+}
+
+describe('ConnectorRegistry — contract v2 bindings', () => {
+  it('v1 provider: a second connection of the same type on one orch is refused (status error)', async () => {
+    const reg = new ConnectorRegistry();
+    const p = new FakeProvider();
+    reg.register('v1', p, { label: 'V1', schema: null });
+    await reg.subscribe(binding('o1', 'cn_a', 'v1'), fakeSub('o1', 'cn_a'));
+    await reg.subscribe(binding('o1', 'cn_b', 'v1'), fakeSub('o1', 'cn_b'));
+    // Only the first one reached the plugin — the second never displaced it.
+    expect(p.subscribed).toHaveLength(1);
+    expect(p.subscribed[0]!.config).toEqual({ channel: 'cn_a' });
+    expect(reg.status('o1', 'cn_a', 'v1')).toBe('ready');
+    expect(reg.status('o1', 'cn_b', 'v1')).toBe('error');
+    expect(reg.info('v1')).toMatchObject({ apiVersion: 1 });
+    // Unsubscribing the refused one does not detach the bound one.
+    await reg.unsubscribe('o1', 'cn_b');
+    expect(p.unsubscribed).toEqual([]);
+    await reg.unsubscribe('o1', 'cn_a');
+    expect(p.unsubscribed).toEqual(['o1']);
+  });
+
+  it('v2 provider: two subscriptions for the same orch coexist; unsubscribe is targeted', async () => {
+    const reg = new ConnectorRegistry();
+    const p = new FakeV2();
+    reg.register('chat', p, { label: 'Chat', schema: null });
+    await reg.subscribe(binding('o1', 'cn_a', 'chat'), fakeSub('o1', 'cn_a'));
+    await reg.subscribe(binding('o1', 'cn_b', 'chat'), fakeSub('o1', 'cn_b'));
+    expect([...p.subs.keys()].sort()).toEqual(['o1:cn_a', 'o1:cn_b']);
+    expect(reg.boundConnectors('o1').map((b) => b.connectorId).sort()).toEqual(['cn_a', 'cn_b']);
+    expect(reg.info('chat')).toMatchObject({ apiVersion: 2, capabilities: { maxMessageLength: 3000, threads: true } });
+
+    await reg.unsubscribe('o1', 'cn_a');
+    expect([...p.subs.keys()]).toEqual(['o1:cn_b']);
+    expect(reg.isBound('o1', 'cn_a')).toBe(false);
+    expect(reg.isBound('o1', 'cn_b')).toBe(true);
+
+    await reg.unsubscribeAll('o1');
+    expect(p.subs.size).toBe(0);
+    expect(reg.boundConnectors('o1')).toEqual([]);
+  });
+
+  it('a throwing v2 subscribe never escapes the registry', async () => {
+    const reg = new ConnectorRegistry();
+    const p = new FakeV2();
+    p.subscribe = async () => {
+      throw new Error('gateway down');
+    };
+    reg.register('chat', p, { label: 'Chat', schema: null });
+    await expect(reg.subscribe(binding('o1', 'cn_a', 'chat'), fakeSub('o1', 'cn_a'))).resolves.toBeUndefined();
+  });
+
+  it('dispose drops the bindings of the type', async () => {
+    const reg = new ConnectorRegistry();
+    const d = reg.register('chat', new FakeV2(), { label: 'Chat', schema: null });
+    await reg.subscribe(binding('o1', 'cn_a', 'chat'), fakeSub('o1', 'cn_a'));
+    d.dispose();
+    expect(reg.isBound('o1', 'cn_a')).toBe(false);
+  });
+});
+

@@ -258,6 +258,237 @@ export interface PluginToolContext {
   isLead: boolean;
 }
 
+// ---------------------------------------------------------------------------
+// Channel connectors — contract v2 (docs/internal/analyses/connecteurs/
+// 00-architecture.md §4.3). ONE contract for the built-in Discord and every
+// plugin: a role carries N connections, each identified by a stable
+// `connectorId`, and every call is keyed by `(orchId, connectorId)`.
+// ---------------------------------------------------------------------------
+
+/** What a connector type can do. Drives the host's MCP tools and approval rendering. */
+export interface ConnectorCapabilities {
+  /** `createThread` is implemented and `threadId` is honoured by `send`. */
+  threads?: boolean;
+  /** `react` is implemented (status reactions such as ⏳). */
+  reactions?: boolean;
+  /**
+   * Approval cards are rendered with native BUTTONS whose clicks come back via
+   * `sub.tryResolveApproval({ via: 'button', actionId, approvalId? })`.
+   */
+  buttons?: boolean;
+  /**
+   * Reactions ADDED by humans on an approval card are forwarded to
+   * `sub.tryResolveApproval({ via: 'reaction', emoji })` (✅ ♾️ ❌). Distinct
+   * from `reactions`, which only says the bot can POST reactions.
+   */
+  reactionDecisions?: boolean;
+  /** Inbound attachments are reported in `pushToLeadInbox` meta. */
+  attachmentsIn?: boolean;
+  /** Outbound attachments (reserved; no host tool yet). */
+  attachmentsOut?: boolean;
+  /** Messages can be edited (reserved; `settleApproval` may use it). */
+  edit?: boolean;
+  /** Hard cap of one outbound message; the HOST chunks longer text. */
+  maxMessageLength: number;
+}
+
+/** One connection bound to one orchestrator. */
+export interface ConnectorBinding {
+  orchId: string;
+  connectorId: string;
+  /** The connection's type (the registry key the provider was registered under). */
+  type: string;
+  label?: string;
+  /** Provider-specific config, validated against the type's schema. */
+  config: Record<string, unknown>;
+}
+
+export interface ConnectorSendInput {
+  text: string;
+  /** Post inside this thread (platform thread id, e.g. Discord thread / Slack thread_ts). */
+  threadId?: string;
+  /** Native reply reference (platform message id). */
+  replyTo?: string;
+}
+
+export interface ConnectorSendResult {
+  messageId: string;
+  threadId?: string;
+}
+
+export type ApprovalActionId = 'approve' | 'approve_always' | 'deny';
+
+/**
+ * An approval card, built ONCE by the host (`approvals/channel-notify.ts`) and
+ * handed to each connection's `postApproval`. `render` is the host's choice from
+ * the type's capabilities (buttons > reactionDecisions > reply); `text` already
+ * carries the matching instructions. A provider rendering buttons MUST carry
+ * `approvalId` (or the posted message id) so a click can be correlated.
+ */
+export interface ApprovalPrompt {
+  approvalId: string;
+  orchestratorName: string;
+  sessionName: string;
+  summary: string;
+  text: string;
+  render: 'buttons' | 'reactions' | 'reply';
+  actions: Array<{ id: ApprovalActionId; label: string; emoji: string }>;
+}
+
+/** Outcome passed to `settleApproval` on the cards the decision did NOT come from. */
+export interface ApprovalSettlement {
+  approvalId: string;
+  /** Terminal status: approved | denied | answered_in_console | expired. */
+  status: string;
+  /** Provenance (`web`, `discord:<user>`, `slack:<user>`, …) — may be null. */
+  by: string | null;
+  /** Ready-to-post human text (« Réglé : approuvé par … »). */
+  text: string;
+}
+
+export type ConnectorStatus = 'connecting' | 'ready' | 'error' | 'unbound';
+
+export interface ConnectorValidateResult {
+  ok: boolean;
+  /** Human identity of the credentials (bot name, workspace…). */
+  identity?: string;
+  error?: string;
+}
+
+/** Inbound attachment metadata (`pushToLeadInbox`). */
+export interface ConnectorAttachment {
+  name?: string;
+  url?: string;
+  contentType?: string;
+  size?: number;
+}
+
+/**
+ * Metadata of an inbound message. The HOST stamps `connectorId` and the source
+ * kind (= the connection's type for v2 providers) — a provider cannot forge
+ * them — and applies the connection's allow-list to `authorId` BEFORE pushing.
+ */
+export interface ConnectorInboundMeta {
+  /** Display sender label (`slack:alice`). Default `connector:<type>`. */
+  from?: string;
+  /** v1 only — honoured for v1 providers, ignored (forced to the type) for v2. */
+  sourceKind?: string;
+  /** v1 name of `messageId`. */
+  sourceMessageId?: string;
+  /** Native id of the inbound message. */
+  messageId?: string;
+  threadId?: string;
+  threadName?: string;
+  /** Platform author id — checked against the connection's allow-list. */
+  authorId?: string;
+  authorName?: string;
+  attachments?: ConnectorAttachment[];
+}
+
+export interface ConnectorPushResult {
+  delivered: boolean;
+  reason?: 'not_allowed' | 'inbound_disabled' | 'no_lead' | 'error';
+}
+
+/** Unified approval decision coming back from a channel (reply, reaction or button). */
+export interface ApprovalDecisionInput {
+  via: 'reply' | 'reaction' | 'button';
+  /** Id of the message the decision targets (the card, or the message replied to). */
+  messageId?: string;
+  /** Approval id carried by a button payload (alternative to `messageId`). */
+  approvalId?: string;
+  /** Reply text (`via: 'reply'`). */
+  text?: string;
+  /** Reaction emoji (`via: 'reaction'`). */
+  emoji?: string;
+  /** Button action (`via: 'button'`). */
+  actionId?: ApprovalActionId | string;
+  /** Platform author id — checked against the connection's allow-list (fail-closed). */
+  authorId?: string;
+  authorName?: string;
+}
+
+export interface ApprovalDecisionResult {
+  /** true → it WAS a decision on one of our cards; do not push it to the inbox. */
+  consumed: boolean;
+  /** Short text to post back (omitted when not consumed or refused). */
+  confirmation?: string;
+  /** true → the author is not on the connection's allow-list (nothing resolved). */
+  refused?: boolean;
+}
+
+/**
+ * Channel connector provider, contract v2. Built-in Discord implements it; a
+ * plugin opts in with `apiVersion: 2`. Every method is keyed by
+ * `(orchId, connectorId)` so one provider can serve several connections of the
+ * same orchestrator (two Slack channels, two Discord bots…).
+ *
+ * Crash-safety: the host wraps every method of a PLUGIN provider in `guard()`
+ * (a throw is charged to the quarantine counter and reads as "failed"). A
+ * provider must still never block: bound every network call in time.
+ */
+export interface ChannelConnectorProviderV2 {
+  apiVersion: 2;
+  capabilities: ConnectorCapabilities;
+  subscribe(binding: ConnectorBinding, sub: PluginOrchSubscription): Promise<void>;
+  unsubscribe(orchId: string, connectorId: string): Promise<void>;
+  stopAll(): Promise<void>;
+  /** Post a message; `null` when this connection cannot post right now. */
+  send(orchId: string, connectorId: string, m: ConnectorSendInput): Promise<ConnectorSendResult | null>;
+  react?(
+    orchId: string,
+    connectorId: string,
+    messageId: string,
+    emoji: string,
+    threadId?: string,
+  ): Promise<void>;
+  createThread?(
+    orchId: string,
+    connectorId: string,
+    opts: { name: string; fromMessageId?: string; autoArchiveMinutes?: number },
+  ): Promise<{ threadId: string; threadName?: string }>;
+  /**
+   * Native system notification (embeds/blocks). Return `false` when nothing was
+   * delivered (not configured / not ready) so the host can fall back. Absent →
+   * the host formats a text and uses `send`.
+   */
+  notify?(orchId: string, connectorId: string, n: NotificationInput): Promise<boolean | void>;
+  /** Post an approval card. Absent → the host posts `prompt.text` via `send`. */
+  postApproval?(
+    orchId: string,
+    connectorId: string,
+    prompt: ApprovalPrompt,
+  ): Promise<{ messageId: string } | null>;
+  /** Mark a card as settled elsewhere (remove buttons, edit, or reply). */
+  settleApproval?(
+    orchId: string,
+    connectorId: string,
+    messageId: string,
+    outcome: ApprovalSettlement,
+  ): Promise<void>;
+  status?(orchId: string, connectorId: string): ConnectorStatus;
+  /** « Tester » button: check credentials without binding anything. */
+  validate?(config: Record<string, unknown>): Promise<ConnectorValidateResult>;
+}
+
+/** Either contract — `api.connectors.register` accepts both. */
+export type AnyChannelConnectorProvider = ChannelConnectorProvider | ChannelConnectorProviderV2;
+
+/** Type guard: does `p` implement contract v2? */
+export function isConnectorProviderV2(p: unknown): p is ChannelConnectorProviderV2 {
+  return (
+    p != null &&
+    typeof p === 'object' &&
+    (p as { apiVersion?: unknown }).apiVersion === 2 &&
+    typeof (p as { subscribe?: unknown }).subscribe === 'function'
+  );
+}
+
+/**
+ * Contract v1 (J4) — still accepted: the registry wraps it into a v2 adapter
+ * (one connection per type and per orchestrator; a second connection of the
+ * same v1 type on one orchestrator is refused with status `error`).
+ */
 export interface ChannelConnectorProvider {
   subscribeOrch(
     connectorConfig: Record<string, unknown>,
@@ -283,17 +514,32 @@ export interface ChannelConnectorProvider {
 
 export interface PluginOrchSubscription {
   orchestratorId: string;
+  /** v2 — the connection this subscription belongs to (set by the host). */
+  connectorId?: string;
+  /** v2 — the connection's type. */
+  connectorType?: string;
+  /** v2 — the connection's operator label, if any. */
+  label?: string;
   getLeadSessionId(): string | null;
-  pushToLeadInbox(
-    content: string,
-    meta?: {
-      from?: string;
-      sourceKind?: string;
-      sourceMessageId?: string;
-      threadId?: string;
-      threadName?: string;
-    },
-  ): void;
+  /**
+   * Deliver an inbound message to the lead's inbox. The host applies the
+   * connection's `inbound` switch and allow-list (on `meta.authorId`) first and
+   * says whether the message was delivered — a provider should only post its
+   * "seen" acknowledgement (⏳) when `delivered` is true. v1 callers may ignore
+   * the return value.
+   */
+  pushToLeadInbox(content: string, meta?: ConnectorInboundMeta): ConnectorPushResult;
+  /**
+   * v2 — host allow-list verdict for an author id, so a provider can reject
+   * early (before downloading attachments, transcribing audio…).
+   */
+  isAuthorAllowed?(authorId: string | null | undefined): boolean;
+  /**
+   * v2 — unified approval resolver (reply, reaction or button). Correlates the
+   * decision to a card posted on THIS connection, checks the author against
+   * the allow-list (fail-closed) and resolves through the shared core. Sync.
+   */
+  tryResolveApproval?(input: ApprovalDecisionInput): ApprovalDecisionResult;
   /** Wake the lead's PTY if idle — same path as the Discord bridge. */
   notifyLead(): void;
   /**
@@ -521,7 +767,12 @@ export interface SwarmPluginApi {
   };
 
   readonly connectors: {
-    register(type: string, provider: ChannelConnectorProvider): Disposable;
+    /**
+     * Register a channel connector type. Accepts contract v2
+     * (`ChannelConnectorProviderV2`, `apiVersion: 2`) or the legacy v1
+     * (`subscribeOrch`/`unsubscribeOrch`), which the host wraps.
+     */
+    register(type: string, provider: AnyChannelConnectorProvider): Disposable;
   };
 
   readonly settings: { instance(): InstanceSettings };
