@@ -5,8 +5,12 @@
  * ONE gesture for the LLM whatever the platform: the lead answers « au bon
  * endroit » by copying `source.connector_id` (and `message_id` / `thread_id`)
  * from `team.read_inbox` into `connector.send`. Every call targets a
- * connection WIRED for the calling team (`Spawner.wiredConnection`) — a session
- * can never reach another team's channel.
+ * connection WIRED for the calling team (`Spawner.wiredConnection`). The
+ * `thread_id` / `reply_to` / `message_id` an agent passes are checked by the
+ * PROVIDER against the connection's channel (contract obligation; the built-in
+ * Discord refuses a thread that is not a thread of its channel, the channel id
+ * itself included — security M3), so a session cannot post into another
+ * channel the bot can see.
  *
  * Target resolution without `connector_id`: the single connection able to do
  * the job is used implicitly; several → `AMBIGUOUS_CONNECTOR` with the ids

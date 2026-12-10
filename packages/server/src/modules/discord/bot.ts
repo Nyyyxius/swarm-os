@@ -312,6 +312,7 @@ export class DiscordBotService {
       throw new Error('discord bot not ready');
     }
     const target = opts?.threadId ?? channelId;
+    if (opts?.threadId) await this.assertThreadOfChannel(channelId, opts.threadId);
     const channel = await this.fetchSendableChannel(target);
     const payload: SendPayload = { content, allowedMentions: { parse: ['users'] } };
     if (opts?.replyToMessageId) {
@@ -460,6 +461,7 @@ export class DiscordBotService {
       throw new Error('discord bot not ready');
     }
     const target = opts?.threadId ?? channelId;
+    if (opts?.threadId) await this.assertThreadOfChannel(channelId, opts.threadId);
     const reactPromise = (async () => {
       const channel = await this.fetchReactableChannel(target);
       const msg = await channel.messages.fetch(messageId);
@@ -500,6 +502,45 @@ export class DiscordBotService {
   }
 
   // -- internals ----------------------------------------------------------
+
+  /**
+   * Security M3 — a `threadId` must name a THREAD whose parent is the
+   * connection's channel. Without this check a worker (allowed to post only
+   * inside a thread) could pass the channel id itself and post at the root,
+   * and a hijacked agent could pass ANY channel the bot can see (another
+   * team's, an admin channel). Bounded by the send timeout. Throws
+   * `THREAD_NOT_IN_CHANNEL: …`.
+   */
+  private async assertThreadOfChannel(channelId: string, threadId: string): Promise<void> {
+    if (threadId === channelId) {
+      throw new Error('THREAD_NOT_IN_CHANNEL: thread_id is the channel itself, not a thread');
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const lookup = (async () => {
+      const cached = this.client.channels.cache.get(threadId);
+      return cached ?? (await this.client.channels.fetch(threadId));
+    })();
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`discord thread lookup timed out after ${this.sendTimeoutMs}ms`)),
+        this.sendTimeoutMs,
+      );
+    });
+    let thread: unknown;
+    try {
+      thread = await Promise.race([lookup, timeout]);
+    } catch (err) {
+      throw new Error(
+        `THREAD_NOT_IN_CHANNEL: thread ${threadId} not found (${err instanceof Error ? err.message : String(err)})`,
+      );
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    const t = thread as { isThread?: () => boolean; parentId?: string | null } | null;
+    if (!t || typeof t.isThread !== 'function' || !t.isThread() || t.parentId !== channelId) {
+      throw new Error(`THREAD_NOT_IN_CHANNEL: ${threadId} is not a thread of the connection's channel`);
+    }
+  }
 
   /**
    * Fetch a channel we only need to pull a message from (to react to it). The

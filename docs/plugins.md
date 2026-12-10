@@ -560,8 +560,12 @@ provider never re-implements them:
 | `approvals` | `true` | post approval cards on this connection |
 | `access` | `{}` | **author allow-list, fail-closed**: `allowedUserIds` (comma-separated platform user ids) or `allowAll: true`. An empty list lets NOTHING in — no inbox delivery, no approval decision. |
 
-Connections that existed before v2 were migrated with `allowAll: true` (the UI
-shows a warning); every new connection starts closed.
+Connections that existed before v2 were migrated ONCE with `allowAll: true` (the
+UI shows a warning); every new connection starts closed. Exception: a connection
+a plugin writes through `api.roles.create/update` without `id` and without
+`access`, on a type that is not a registered v2 provider, is trusted
+(`allowAll`) — a v1 provider reports no author ids. Pass `access` explicitly to
+choose otherwise.
 
 ### 6.3 The provider contract (v2)
 
@@ -638,7 +642,9 @@ deliver without a live subscription (a webhook).
 host builds the text once and picks the rendering from your capabilities —
 `buttons` > `reactionDecisions` (you forward ✅ ♾️ ❌ reactions) > a native
 reply — and passes `prompt = { approvalId, text, render, actions: [approve,
-approve_always, deny], summary, orchestratorName, sessionName }`. Carry
+approve_always, deny], summary, orchestratorName, sessionName }`. A connection
+with `inbound: false` receives `render: 'none'` (informational card, no
+controls) and the host refuses any decision coming from it. Carry
 `approvalId` (or rely on the returned card `messageId`) in your button payload.
 Report every decision with `sub.tryResolveApproval({ via, messageId |
 approvalId, text?, emoji?, actionId?, authorId, authorName })`: the host checks
@@ -661,7 +667,33 @@ answers « déjà traitée ») and calls `settleApproval` on the other open card
 - **Crash isolation:** every method of your provider runs inside the host's
   `guard()`; a throw is charged to the quarantine counter and reads as "failed".
 
-### 6.5 Legacy contract (v1)
+### 6.5 Security obligations of a connector plugin
+
+The host enforces the allow-list, the `inbound` switch and the approval rules,
+but it can only act on what your provider reports. **Connector plugins are
+trusted code** (like every plugin: they can also message any lead through
+`api.messaging`, report any `authorId`, or call `tryResolveApproval` with an
+approval id they received). In return, a connector MUST:
+
+- **Ignore its own messages and other bots'.** Never push (nor resolve an
+  approval from) a message posted by your bot, a webhook, or another bot;
+  otherwise an agent could answer « oui » to its own approval card through
+  `connector.send({ reply_to })` and approve itself.
+- **Report a stable, unforgeable `authorId`** — the platform's immutable user
+  id (Discord snowflake, Slack `U…`/`W…`, Telegram numeric id), never a
+  display name, nick or e-mail the user can change. The allow-list compares it
+  verbatim.
+- **Validate every id an agent hands you** in `send` / `react` /
+  `createThread`: `threadId` must be a thread of THIS connection's channel (not
+  the channel itself, not another channel the bot can see), `replyTo` /
+  `messageId` must belong to that channel. Refuse otherwise (throw).
+- **Restrict mentions** on everything you post (no `@everyone`/`@here`/group
+  pings, no `<!channel>`): the text comes from agents and from other platforms.
+- **Honour `unsubscribe`** and drop the subscription object; a revoked
+  subscription is refused by the host anyway (`reason: 'revoked'`).
+- **Keep secrets out of logs** and never echo a config value back to a user.
+
+### 6.6 Legacy contract (v1)
 
 A provider without `apiVersion: 2` (`subscribeOrch(config, sub)`,
 `unsubscribeOrch(orchId)`, `stopAll()`, optional `sendToOrchChannel(orchId,

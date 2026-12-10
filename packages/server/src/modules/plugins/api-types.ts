@@ -437,7 +437,12 @@ export interface ChannelConnectorProviderV2 {
   subscribe(binding: ConnectorBinding, sub: PluginOrchSubscription): Promise<void>;
   unsubscribe(orchId: string, connectorId: string): Promise<void>;
   stopAll(): Promise<void>;
-  /** Post a message; `null` when this connection cannot post right now. */
+  /**
+   * Post a message; `null` when this connection cannot post right now.
+   * MUST verify that `threadId` is a thread of THIS connection's channel (not
+   * the channel itself, not another channel) and that `replyTo` is a message
+   * of it — the ids come from an agent and may be forged (security M3).
+   */
   send(orchId: string, connectorId: string, m: ConnectorSendInput): Promise<ConnectorSendResult | null>;
   react?(
     orchId: string,

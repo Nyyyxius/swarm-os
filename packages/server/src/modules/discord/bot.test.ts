@@ -481,7 +481,7 @@ describe('DiscordBotService.sendMessage', () => {
 
   it('routes through `threadId` when provided', async () => {
     const send = vi.fn(async () => ({ id: 'snowflake-thread-msg' }));
-    const fetchSpy = vi.fn(async () => ({ isTextBased: () => true, send }));
+    const fetchSpy = vi.fn(async () => ({ isThread: () => true, parentId: 'channel-1', isTextBased: () => true, send }));
     const bot = makeBot();
     (bot as unknown as { ready: boolean }).ready = true;
     const client = (bot as unknown as { client: Record<string, unknown> }).client;
@@ -511,7 +511,7 @@ describe('DiscordBotService.sendMessage', () => {
 
   it('combines `threadId` and `replyToMessageId` correctly', async () => {
     const send = vi.fn(async () => ({ id: 'snowflake-combo' }));
-    const bot = makeReadyBotWithChannel({ isTextBased: () => true, send });
+    const bot = makeReadyBotWithChannel({ isThread: () => true, parentId: 'channel-1', isTextBased: () => true, send });
     await bot.sendMessage('channel-1', 'both', {
       threadId: 'thread-7',
       replyToMessageId: 'msg-3',
@@ -623,7 +623,7 @@ describe('DiscordBotService.addReaction', () => {
   it('targets the thread channel when threadId is provided', async () => {
     const react = vi.fn(async () => undefined);
     const fetchMsg = vi.fn(async () => ({ react }));
-    const fetchChannel = vi.fn(async () => ({ messages: { fetch: fetchMsg } }));
+    const fetchChannel = vi.fn(async () => ({ isThread: () => true, parentId: 'channel-1', messages: { fetch: fetchMsg } }));
     const bot = makeBot();
     (bot as unknown as { ready: boolean }).ready = true;
     const client = (bot as unknown as { client: Record<string, unknown> }).client;
@@ -722,3 +722,30 @@ describe('DiscordBotService — allowedMentions (review F5)', () => {
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ allowedMentions: { parse: ['users'] } }));
   });
 });
+
+describe('DiscordBotService — thread_id must be a thread of the bound channel (security M3)', () => {
+  it('refuses the channel id itself, another channel, and a thread of another channel', async () => {
+    const send = vi.fn(async () => ({ id: 'm' }));
+    const channels = new Map<string, unknown>([
+      ['channel-1', { isThread: () => false, isTextBased: () => true, send }],
+      ['other-channel', { isThread: () => false, isTextBased: () => true, send }],
+      ['foreign-thread', { isThread: () => true, parentId: 'other-channel', isTextBased: () => true, send }],
+      ['good-thread', { isThread: () => true, parentId: 'channel-1', isTextBased: () => true, send }],
+    ]);
+    const bot = makeBot();
+    (bot as unknown as { ready: boolean }).ready = true;
+    (bot as unknown as { client: Record<string, unknown> }).client.channels = {
+      cache: channels,
+      fetch: vi.fn(async (id: string) => channels.get(id) ?? null),
+    };
+    for (const bad of ['channel-1', 'other-channel', 'foreign-thread', 'missing']) {
+      await expect(bot.sendMessage('channel-1', 'x', { threadId: bad })).rejects.toThrow(/THREAD_NOT_IN_CHANNEL/);
+      await expect(bot.addReaction('channel-1', 'm1', '⏳', { threadId: bad })).rejects.toThrow(/THREAD_NOT_IN_CHANNEL/);
+    }
+    expect(send).not.toHaveBeenCalled();
+    await expect(bot.sendMessage('channel-1', 'ok', { threadId: 'good-thread' })).resolves.toMatchObject({
+      channelId: 'good-thread',
+    });
+  });
+});
+
