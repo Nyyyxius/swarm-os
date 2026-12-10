@@ -58,6 +58,22 @@ export function absolutizeLocalSpecs(
   return out;
 }
 
+/**
+ * The useful part of a failed npm run: its first `npm ERR!` / `npm error` /
+ * `error` lines (the cause — E404, ETARGET, network…), not the truncated tail
+ * (which is mostly "A complete log of this run can be found in…"). Falls back
+ * to the head of the output.
+ */
+export function summarizeNpmErrors(output: string, maxLines = 8, maxChars = 1500): string {
+  const noise = /complete log of this run|^(npm (err!|error)|error)\s*$|\.log$|^(npm (err!|error)\s+)?(a )?verbose/i;
+  const useful = output
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => /^(npm (ERR!|error)|error)\b/i.test(l) && !noise.test(l));
+  const text = useful.length > 0 ? useful.slice(0, maxLines).join('\n') : output.trim();
+  return text.slice(0, maxChars);
+}
+
 /** Read `<dir>/package.json`, or null when absent. Throws on invalid JSON. */
 export function readPackageJson(dir: string): PackageJson | null {
   const p = path.join(dir, 'package.json');
@@ -82,6 +98,15 @@ export function needsDepsInstall(dir: string): boolean {
   }
 }
 
+/** Is `pkgPath` still there with exactly `text` (the content the install started from)? */
+function samePackageJson(pkgPath: string, text: string | null): boolean {
+  try {
+    return text !== null && fs.readFileSync(pkgPath, 'utf8') === text;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Install the runtime dependencies of the plugin in `dir` (no-op without any).
  * `workRoot` is a writable scratch directory on the same filesystem (the
@@ -89,6 +114,8 @@ export function needsDepsInstall(dir: string): boolean {
  * install ran. Throws the runner's error on failure (caller maps it).
  */
 export async function installPluginDeps(dir: string, workRoot: string, run: Runner): Promise<boolean> {
+  const pkgPath = path.join(dir, 'package.json');
+  const pkgText = fs.existsSync(pkgPath) ? fs.readFileSync(pkgPath, 'utf8') : null;
   const pkg = readPackageJson(dir);
   if (!hasRuntimeDeps(pkg)) return false;
   // Shipped dependencies (vendored / bundleDependencies): never reinstalled,
@@ -106,15 +133,25 @@ export async function installPluginDeps(dir: string, workRoot: string, run: Runn
     await run('npm', [...NPM_INSTALL_ARGS], tmp);
     const built = path.join(tmp, 'node_modules');
     const target = path.join(dir, 'node_modules');
+    // Third review N7: the plugin may have been uninstalled or replaced while
+    // npm ran. Its folder is never recreated, and dependencies resolved for a
+    // previous package.json are never moved into a new one — discard them.
+    if (!samePackageJson(pkgPath, pkgText)) {
+      log.warn({ event: 'plugins.deps_install_discarded', dir, reason: 'plugin removed or replaced meanwhile' });
+      return false;
+    }
     if (fs.existsSync(target)) return false; // appeared meanwhile: keep it
     if (fs.existsSync(built)) {
       try {
         fs.renameSync(built, target);
-      } catch {
+      } catch (err) {
+        // Cross-device staging: copy — only while the plugin folder still
+        // exists (cpSync would recreate missing parents).
+        if (!fs.existsSync(dir)) throw err;
         fs.cpSync(built, target, { recursive: true });
       }
     } else {
-      fs.mkdirSync(target, { recursive: true });
+      fs.mkdirSync(target);
     }
     log.info({ event: 'plugins.deps_installed', dir, count: Object.keys(stripped.dependencies ?? {}).length });
     return true;

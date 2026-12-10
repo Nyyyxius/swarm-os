@@ -28,7 +28,7 @@ import { loadManifest, HOST_API_VERSION, type PluginManifest, type UiPanel } fro
 import { loadPluginModule } from './loader.js';
 import { buildPluginApi, type PluginApiDeps, type PluginGuard } from './api.js';
 import { withTimeout, isThenable, swapPluginDir, stagingRoot } from './util.js';
-import { installPluginDeps, needsDepsInstall } from './deps.js';
+import { installPluginDeps, needsDepsInstall, summarizeNpmErrors } from './deps.js';
 import { makeRunner, type Runner } from '../install-core/fetch.js';
 import type { PluginToolRegistry } from './mcp-registry.js';
 import type { PluginHttpRegistry } from './http-registry.js';
@@ -244,6 +244,7 @@ export class PluginHost {
         timeoutMs: 180_000,
         npmCacheDir: path.join(stagingRoot(this.pluginsDir), '.npm-cache'),
         sourceError: (m) => new Error(m),
+        summarize: (out) => summarizeNpmErrors(out),
       });
     }
     return this.depsRunnerCache;
@@ -730,6 +731,7 @@ export class PluginHost {
    */
   async uninstall(name: string, purge = false): Promise<void> {
     return this.locks.run(name, async () => {
+      this.cancelDepsInstall(name);
       const inst = this.active.get(name);
       if (inst) await this.deactivateInstance(name, inst);
       if (this.config) removeAgentAssets(this.config, name);
@@ -782,6 +784,8 @@ export class PluginHost {
       }
 
       // 2. Swap the code into place (same-device rename, EXDEV → copy fallback).
+      //    A background dependency install of the OLD tree is abandoned.
+      this.cancelDepsInstall(name);
       swapPluginDir(this.pluginsDir, name, stagingDir);
 
       // 3. Persist the row.
@@ -921,6 +925,22 @@ export class PluginHost {
   /** Plugins whose dependencies are being installed in the background. */
   private readonly depsInstalls = new Map<string, Promise<void>>();
 
+  /**
+   * Background installs whose result must be ignored: the plugin was
+   * uninstalled or replaced (commitInstall) while npm ran (third review N7).
+   */
+  private readonly depsInstallCtl = new Map<string, { cancelled: boolean }>();
+
+  /** Forget `name`'s running dependency install: its result will be ignored. */
+  private cancelDepsInstall(name: string): void {
+    const ctl = this.depsInstallCtl.get(name);
+    if (!ctl) return;
+    ctl.cancelled = true;
+    this.depsInstallCtl.delete(name);
+    this.depsInstalls.delete(name);
+    log.info({ event: 'plugins.deps_install_cancelled', name });
+  }
+
   /** Marker left in a plugin folder after a failed background dependency install. */
   private static readonly DEPS_FAILED_MARKER = '.swarm-deps-failed';
 
@@ -957,17 +977,21 @@ export class PluginHost {
     this.store.patch(name, { enabled: 1, last_error: null });
     if (!this.depsInstalls.has(name)) {
       log.info({ event: 'plugins.deps_install_started', name });
+      const ctl = { cancelled: false };
+      const cancelled = (): boolean => ctl.cancelled;
       const job = installPluginDeps(pluginDir, stagingRoot(this.pluginsDir), this.depsRunner())
         .then(async () => {
+          if (cancelled()) return;
           log.info({ event: 'plugins.deps_install_done', name });
           await this.locks.run(name, async () => {
+            if (cancelled()) return;
             const row = this.store.get(name);
             if (!row || row.enabled !== 1 || this.active.has(name)) return;
             await this.doEnable(name, row).catch(() => undefined); // failure persisted by doEnable
           });
         })
         .catch((err: unknown) => {
-          this.depsInstalls.delete(name);
+          if (cancelled()) return;
           const msg = `dependency install failed: ${err instanceof Error ? err.message : String(err)}`;
           try {
             fs.writeFileSync(marker, msg.slice(0, 4000));
@@ -978,11 +1002,16 @@ export class PluginHost {
           log.warn({ event: 'plugins.deps_install_failed', name, error: msg.slice(0, 500) });
         })
         .finally(() => {
+          if (cancelled()) return;
           // The `installing` mark lives until the activation decided.
-          this.depsInstalls.delete(name);
+          if (this.depsInstallCtl.get(name) === ctl) {
+            this.depsInstallCtl.delete(name);
+            this.depsInstalls.delete(name);
+          }
           this.emitChanged(name);
         });
       this.depsInstalls.set(name, job);
+      this.depsInstallCtl.set(name, ctl);
     }
     this.emitChanged(name);
     return this.viewOf(name);

@@ -13,7 +13,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { installPluginDeps, needsDepsInstall } from './deps.js';
+import { installPluginDeps, needsDepsInstall, summarizeNpmErrors } from './deps.js';
 import { SwarmDb } from '../db/index.js';
 import { SwarmEventBus } from '../../events.js';
 import { PluginStore } from './store.js';
@@ -224,5 +224,84 @@ describe('installPluginDeps — shipped node_modules and local file: deps (revie
     expect(deps.a).toBe(`file:${path.resolve(dir, 'vendor/a').replace(/\\/g, '/')}`);
     expect(deps.b).toBe(`link:${path.resolve(dir, '../b').replace(/\\/g, '/')}`);
     expect(deps.c).toBe('^1.0.0');
+  });
+});
+
+describe('dependency install vs uninstall / reinstall (review 3: N7)', () => {
+  it('installPluginDeps never recreates a folder removed while npm ran', async () => {
+    const dir = path.join(tmp, 'plug');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'p', dependencies: { a: '1' } }));
+    const run: Runner = async (_b, _a, cwd) => {
+      fs.rmSync(dir, { recursive: true, force: true }); // uninstall meanwhile
+      fs.mkdirSync(path.join(cwd, 'node_modules', 'a'), { recursive: true });
+      return '';
+    };
+    expect(await installPluginDeps(dir, path.join(tmp, '.staging'), run)).toBe(false);
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
+  it('installPluginDeps discards deps resolved for a package.json replaced meanwhile', async () => {
+    const dir = path.join(tmp, 'plug');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'p', dependencies: { a: '1' } }));
+    const run: Runner = async (_b, _a, cwd) => {
+      fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'p', dependencies: { b: '2' } }));
+      fs.mkdirSync(path.join(cwd, 'node_modules', 'a'), { recursive: true });
+      return '';
+    };
+    expect(await installPluginDeps(dir, path.join(tmp, '.staging'), run)).toBe(false);
+    expect(fs.existsSync(path.join(dir, 'node_modules'))).toBe(false);
+  });
+
+  it('host: uninstall during `installing` cancels the job — no folder, no row, no orphan node_modules', async () => {
+    const pluginsDir = path.join(tmp, 'plugins');
+    const dir = path.join(pluginsDir, 'slack-bridge');
+    fs.mkdirSync(pluginsDir, { recursive: true });
+    copySlackBridge(dir);
+    const db = new SwarmDb(tmp);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const inner = fakeNpm([]);
+    const host = makeHost(pluginsDir, db, async (bin, args, cwd) => {
+      await gate;
+      return inner(bin, args, cwd);
+    });
+    try {
+      await host.scan();
+      const caps = (JSON.parse(fs.readFileSync(path.join(dir, 'plugin.json'), 'utf8')) as { capabilities: string[] })
+        .capabilities;
+      expect((await host.enable('slack-bridge', caps)).status).toBe('installing');
+      const job = host.waitForDepsInstall('slack-bridge');
+      await host.uninstall('slack-bridge');
+      release();
+      await job;
+      await new Promise((r) => setTimeout(r, 20));
+      expect(fs.existsSync(dir)).toBe(false);
+      expect(new PluginStore(db).get('slack-bridge')).toBeFalsy();
+    } finally {
+      release();
+      await host.deactivateAll();
+      db.close();
+    }
+  });
+});
+
+describe('summarizeNpmErrors (review 3, minor)', () => {
+  it('keeps the first useful npm error lines, not the truncated tail', () => {
+    const out = [
+      'npm error code E404',
+      'npm error 404 Not Found - GET https://registry.npmjs.org/@nope%2fpkg - Not found',
+      'npm error 404',
+      "npm error 404  '@nope/pkg@^1.0.0' is not in this registry.",
+      ...Array.from({ length: 40 }, (_, i) => `npm error 404 filler line ${i}`),
+      'npm error A complete log of this run can be found in: /data/.npm-cache/_logs/x-debug-0.log',
+    ].join('\n');
+    const s = summarizeNpmErrors(out);
+    expect(s.split('\n')[0]).toBe('npm error code E404');
+    expect(s).toContain("'@nope/pkg@^1.0.0' is not in this registry");
+    expect(s).not.toContain('complete log');
+    expect(s.split('\n').length).toBeLessThanOrEqual(8);
+    expect(summarizeNpmErrors('spawn npm ENOENT')).toBe('spawn npm ENOENT');
   });
 });
