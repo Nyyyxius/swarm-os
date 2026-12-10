@@ -283,9 +283,8 @@ installation/Docker (conflit de type `slack`). Les tests de reproduction du rele
 | **M11** | `parseConfig` ne renvoie plus la valeur saisie | `c3ad478` | `review.test.js` |
 | **M8** | `undici` `^7.16.0`, `engines.node >= 22` (choix documenté dans le README) | `c3ad478` | vérifié avec le vrai SDK + undici 7.30.5 : activation, `invalid_auth` clair sur les deux jetons |
 
-Non traité : M9 (« Tester » appelle `apps.connections.open`, Tier 1) : conservé, c'est le seul appel
-qui valide un app token ; un 429 répond maintenant « rate limited » côté client de lecture après
-attente.
+Non traité : M9 (« Tester » appelle `apps.connections.open`, Tier 1) : conservé tel quel, c'est le
+seul appel qui valide un app token. Sous 429, le test peut encore finir en « timed out ».
 
 Décision : les messages d'état restent en anglais comme le reste de l'UI des connexions (« the bot
 token and the app token do not belong to the same Slack app »).
