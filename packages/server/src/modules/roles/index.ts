@@ -469,6 +469,12 @@ export interface Role {
   defaultProvider: string | null;
   connectors: Connector[];
   /**
+   * Set (true) when the stored connections could not be read (corrupt
+   * `connectors_json`): the role then runs WITHOUT connections and the UI warns.
+   * Read-only, never persisted; saving the role's connections replaces the data.
+   */
+  connectorsUnreadable?: true;
+  /**
    * @deprecated Cadence moved to the `crons` entity (docs/crons-agents.md).
    * ALWAYS `null`: existing values were migrated into `crons` at the boot that
    * shipped Lot 1, and `create`/`update` below force the column back to NULL.
@@ -645,6 +651,7 @@ export type RolePatch = Partial<RoleInit>;
 
 function rowToRole(row: RoleRow, legacyOpen = true): Role {
   let connectors: Connector[] = [];
+  let connectorsUnreadable = false;
   if (row.connectors_json) {
     try {
       const parsed = JSON.parse(row.connectors_json) as unknown;
@@ -653,6 +660,7 @@ function rowToRole(row: RoleRow, legacyOpen = true): Role {
       // consumer sees one shape even before the boot migration rewrote it.
       connectors = normalizeConnectors(row.id, parsed, { legacyOpen }).connectors;
     } catch (err) {
+      connectorsUnreadable = true;
       log.warn({
         event: 'roles.connectors_parse_failed',
         roleId: row.id,
@@ -661,6 +669,7 @@ function rowToRole(row: RoleRow, legacyOpen = true): Role {
     }
   }
   return {
+    ...(connectorsUnreadable ? { connectorsUnreadable: true as const } : {}),
     id: row.id,
     label: row.label,
     leadPrompt: row.lead_prompt,
@@ -829,17 +838,38 @@ export class RoleStore {
     // boots only REPAIR an id-less entry fail-closed (id + `access: {}`).
     const firstRun = this.legacyOpen();
     let failures = 0;
+    let quarantined = 0;
     for (const row of rows) {
+      // Third review N8: an UNREADABLE row (corrupt JSON — it would throw at
+      // every boot) is quarantined: left untouched, logged as an error, read
+      // as "no connections" (`connectorsUnreadable` for the UI), and counted as
+      // handled so it never holds the one-shot bit back.
+      let connectors: Connector[];
+      let changed: boolean;
+      let approval: ReturnType<typeof parseApprovalSettings>;
       try {
         let parsed: unknown = null;
         if (row.connectors_json) parsed = JSON.parse(row.connectors_json) as unknown;
-        const { connectors, changed } = normalizeConnectors(row.id, parsed ?? [], { legacyOpen: firstRun });
-        const approval = parseApprovalSettings(row.approval_json);
-        // M2: fold only on the first run, and only for a role that HAS
-        // connections — a connection-less role keeps its `discordNotify:false`,
-        // which still gates the instance-notifier fallback as it did pre-v2.
+        ({ connectors, changed } = normalizeConnectors(row.id, parsed ?? [], { legacyOpen: firstRun }));
+        approval = parseApprovalSettings(row.approval_json);
+      } catch (err) {
+        quarantined++;
+        log.error({
+          event: 'roles.connectors_migration_quarantined',
+          roleId: row.id,
+          error: err instanceof Error ? err.message : String(err),
+          note: 'stored connections unreadable — row left as is, the role runs without connections; re-save its connections to repair',
+        });
+        continue;
+      }
+      try {
+        // M2: fold only on the first run, only for a role that HAS connections
+        // (a connection-less role keeps its `discordNotify:false`, which still
+        // gates the instance-notifier fallback as pre-v2) — and only for a
+        // LEGACY row (N8): a role whose connections already have ids was saved
+        // by v2, so a `discordNotify:false` on it was never folded by design.
         const foldDiscordNotify =
-          firstRun && approval?.discordNotify === false && connectors.length > 0;
+          firstRun && changed && approval?.discordNotify === false && connectors.length > 0;
         if (!changed && !foldDiscordNotify) continue;
         if (!firstRun) {
           log.warn({
@@ -880,10 +910,14 @@ export class RoleStore {
     if (firstRun && typeof this.db.setMigrationBit === 'function') {
       if (failures === 0) {
         this.db.setMigrationBit(CONNECTORS_V2_MIGRATION_BIT);
+        if (quarantined > 0) {
+          log.error({ event: 'roles.connectors_migration_done_with_quarantine', quarantined });
+        }
       } else {
-        // Second review: the one-shot bit is set ONLY when every row migrated.
-        // The migration is idempotent, so it simply runs again next boot (the
-        // failed rows keep being read with the legacy, open rules until then).
+        // Second review: the one-shot bit is set ONLY when every readable row
+        // was WRITTEN (a failed write is transient — locked / full disk). The
+        // migration is idempotent, so it runs again next boot; the legacy
+        // fold no longer replays on rows already saved by v2 (N8).
         log.error({
           event: 'roles.connectors_migration_incomplete',
           failed: failures,

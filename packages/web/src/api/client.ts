@@ -379,6 +379,8 @@ export interface RoleView {
    */
   defaultProvider?: string | null;
   connectors: ConnectorView[];
+  /** Stored connections unreadable (corrupt data): the role runs without connections. */
+  connectorsUnreadable?: boolean;
   /**
    * How many crons target this role (docs/crons-agents.md). READ-ONLY: computed
    * by `GET /roles` and ignored on write — the cadence itself lives in the

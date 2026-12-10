@@ -1794,6 +1794,22 @@ function ConnectorsSection({
         )}
       </h3>
 
+      {role.connectorsUnreadable && (
+        <div
+          role="alert"
+          style={{
+            border: '1px solid var(--bad, #ef4444)',
+            color: 'var(--bad, #ef4444)',
+            padding: '6px 8px',
+            margin: '6px 0',
+            fontSize: 12,
+          }}
+        >
+          ⚠ The stored connections of this role are unreadable (corrupt data): the role runs without any connection.
+          Saving connections here replaces the stored data.
+        </div>
+      )}
+
       {!editing ? (
         role.connectors.length > 0 ? (
           <>

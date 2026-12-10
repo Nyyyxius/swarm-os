@@ -191,23 +191,62 @@ describe('one-shot migration (review F3, M2)', () => {
   });
 });
 
-describe('migration bit (second review)', () => {
-  it('is set only when EVERY row migrated; a failed row makes the migration retry next boot', () => {
+describe('migration bit (second and third reviews)', () => {
+  it('N8: an UNREADABLE row is quarantined — kept as is, flagged — and does not hold the bit back', () => {
     writeLegacyRow('good', LEGACY);
-    // A row whose JSON cannot be parsed makes the migration of that row throw.
     const created = roles.create({ label: 'broken' });
     db.updateRole({ ...(db.getRole(created.id) as RoleRow), connectors_json: '{not json' });
+
+    roles.migrateConnectorsV2();
+    expect(db.hasMigrationBit(CONNECTORS_V2_MIGRATION_BIT)).toBe(true);
+    expect(db.getRole(created.id)!.connectors_json).toBe('{not json'); // left untouched
+    const broken = roles.get(created.id)!;
+    expect(broken.connectors).toEqual([]);
+    expect(broken.connectorsUnreadable).toBe(true);
+    expect(roles.get('good')!.connectors[0]!.access).toEqual({ allowAll: true });
+  });
+
+  it('a failed WRITE keeps the bit unset; the retry completes it (idempotent)', () => {
+    writeLegacyRow('good', LEGACY);
+    writeLegacyRow('flaky', LEGACY);
+    const real = db.updateRole.bind(db);
+    let failOnce = true;
+    db.updateRole = ((row: RoleRow) => {
+      if (row.id === 'flaky' && failOnce) {
+        failOnce = false;
+        throw new Error('SQLITE_BUSY');
+      }
+      return real(row);
+    }) as typeof db.updateRole;
 
     roles.migrateConnectorsV2();
     expect(db.hasMigrationBit(CONNECTORS_V2_MIGRATION_BIT)).toBe(false);
     const ids = roles.get('good')!.connectors.map((c) => c.id);
 
-    // Fixed before the next boot → the retry completes and sets the bit;
-    // already-migrated rows are untouched (idempotent).
-    db.updateRole({ ...(db.getRole(created.id) as RoleRow), connectors_json: null });
-    roles.migrateConnectorsV2();
+    roles.migrateConnectorsV2(); // next boot
     expect(db.hasMigrationBit(CONNECTORS_V2_MIGRATION_BIT)).toBe(true);
     expect(roles.get('good')!.connectors.map((c) => c.id)).toEqual(ids);
-    expect(roles.get('good')!.connectors[0]!.access).toEqual({ allowAll: true });
+    expect(roles.get('flaky')!.connectors[0]!.access).toEqual({ allowAll: true });
+  });
+
+  it('N8: while the bit is unset, discordNotify:false set on a role saved by v2 is NOT folded again', () => {
+    // A role saved by v2: its connections already have ids.
+    const v2 = roles.create({
+      label: 'v2',
+      connectors: [{ id: 'cn_v2v2v2v2v2', type: 'discord', config: { channelId: '1', botToken: 't' }, access: {} }],
+    });
+    db.updateRole({ ...(db.getRole(v2.id) as RoleRow), approval_json: JSON.stringify({ discordNotify: false }) });
+    writeLegacyRow('flaky', LEGACY);
+    const real = db.updateRole.bind(db);
+    db.updateRole = ((row: RoleRow) => {
+      if (row.id === 'flaky') throw new Error('SQLITE_BUSY');
+      return real(row);
+    }) as typeof db.updateRole;
+
+    roles.migrateConnectorsV2();
+    roles.migrateConnectorsV2();
+    expect(db.hasMigrationBit(CONNECTORS_V2_MIGRATION_BIT)).toBe(false);
+    expect(JSON.parse(db.getRole(v2.id)!.approval_json!)).toEqual({ discordNotify: false });
+    expect(roles.get(v2.id)!.connectors[0]!.approvals).toBeUndefined();
   });
 });
