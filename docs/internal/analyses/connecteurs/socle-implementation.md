@@ -416,3 +416,31 @@ Les installations npm/git/upload restent synchrones (elles l'étaient déjà, ho
   `host-shell` 1, `ssh-exec` 8, `plugins-installer` 4 : `spawnSync npm ENOENT` / environnement Windows).
 - Web : `ConnectorListEditor` vert ; typecheck web OK avec le nouveau statut `installing`.
 - Aucun processus vitest laissé actif.
+
+## 12. Correctifs de la revue n°3 (2026-12-10)
+
+Rapport : revue n°3 (N5–N8 + un point mineur). Les reproductions `r3/timeout.test.ts` sont devenues des tests du
+dépôt.
+
+| Point | Correctif | Commit | Tests |
+|---|---|---|---|
+| **N5 / N6** subscribe qui dépasse le délai puis finit tard | le nettoyage est **chaîné sur la promesse d'origine** : quand elle se termine (succès ou échec), le registre met un `unsubscribe` dans la file de la connexion, donc **après** la liaison tardive. Si un subscribe plus récent de la même connexion a eu lieu entre-temps, il garde la main et rien n'est défait (warn `connector_late_subscribe_superseded`). L'adaptateur v1 défait aussi une liaison terminée après un détachement d'équipe. Plus de liaison fantôme, ni dans l'adaptateur v1 ni dans le plugin | `ced987d` | `connector-registry.test.ts` (v1 : c2 prend le relais ; v2 : unsubscribe après la fin réelle, y compris après destroy ; subscribe plus récent conservé), `connector-races.test.ts` (Discord : démarrage lent neutralisé) |
+| **N7** uninstall / réinstallation pendant `installing` | `uninstall` et `commitInstall` annulent le job : son résultat est ignoré (pas d'activation, pas de marqueur, pas de `last_error`). `installPluginDeps` ne déplace `node_modules` que si le `package.json` du plugin est encore celui de départ : un dossier supprimé n'est jamais recréé (plus de `cpSync` vers un parent absent), et des dépendances résolues pour un ancien `package.json` sont jetées | `2b739f6` | `deps.test.ts` (dossier supprimé, `package.json` remplacé, uninstall côté hôte) |
+| **Mineur** `last_error` npm | le runner des dépendances garde les premières lignes utiles `npm ERR!` / `npm error` (au plus 8), pas la fin tronquée | `2b739f6` | `deps.test.ts` (`summarizeNpmErrors`) |
+| **N8** ligne qui lève à chaque boot | une ligne **illisible** (JSON corrompu) est mise en quarantaine : laissée telle quelle, error `roles.connectors_migration_quarantined`, lue « sans connexion » avec `connectorsUnreadable: true` (bandeau d'avertissement dans l'UI), et comptée comme traitée : le bit est posé. Seul un **échec d'écriture** (transitoire) garde le bit non posé. Le repli `discordNotify` ne s'applique plus qu'aux lignes **legacy** (connexions sans id) : un `discordNotify:false` enregistré sous v2 n'est jamais replié, même pendant un réessai | `38e2036` | `roles/connectors-v2.test.ts` (quarantaine, échec d'écriture puis réessai, pas de nouveau repli) |
+
+Décisions prises :
+- un échec d'écriture permanent (base non inscriptible) garde le bit non posé ; c'est sans conséquence pour le repli
+  `discordNotify` (lignes legacy seulement) et le serveur est de toute façon inutilisable dans ce cas ;
+- un subscribe plus récent qui croise un subscribe tardif garde la main, sans resynchronisation : l'ordre interne
+  des deux appels côté plugin n'est pas observable par l'hôte (cas signalé par un warn) ;
+- info de la revue non traitée : un paquet avec `bundleDependencies` **et** des dépendances ordinaires n'est pas
+  complété quand `node_modules` existe (rare ; choix « ne jamais toucher un `node_modules` fourni » conservé).
+
+### 12.1 Tests après la revue n°3
+
+- `pnpm typecheck` : OK. `pnpm lint` : 0 erreur, les 8 avertissements de référence.
+- Web : `RolesPage` et `ConnectorListEditor` verts.
+- Suites serveur ciblées (plugins, discord, roles, approvals, notify, spawner, install-core, intégration
+  `connectors*`, `roles*`, `plugins*`) : 47 fichiers, 533 tests verts, 4 échecs de référence
+  (`plugins-installer`, `spawnSync npm ENOENT`). Aucun processus vitest laissé actif.
