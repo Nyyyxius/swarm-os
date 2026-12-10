@@ -1,0 +1,99 @@
+/**
+ * Plugin runtime dependencies — `npm install` of a plugin's `dependencies`
+ * WITHOUT ever resolving its `devDependencies`.
+ *
+ * Why not simply `npm install --omit=dev` in the plugin folder: npm still
+ * RESOLVES the dev tree (it builds the full ideal tree, then omits it from
+ * disk), so a plugin whose package.json declares an unpublished dev-only
+ * package — every official connector plugin declares `@swarm-os/plugin-sdk`
+ * for its types — fails with E404 before anything is installed.
+ *
+ * So the install runs in a TEMPORARY directory holding a copy of package.json
+ * stripped of `devDependencies` (the plugin's own file is never touched, even
+ * if the process dies mid-install), and the resulting `node_modules` is moved
+ * into the plugin folder. `--ignore-scripts`: a dependency's lifecycle scripts
+ * never run on the host.
+ */
+
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import type { Runner } from '../install-core/fetch.js';
+import { withModule } from '../../logger.js';
+
+const log = withModule('plugins.deps');
+
+export const NPM_INSTALL_ARGS = [
+  'install',
+  '--omit=dev',
+  '--no-audit',
+  '--no-fund',
+  '--ignore-scripts',
+  '--no-package-lock',
+] as const;
+
+interface PackageJson {
+  dependencies?: Record<string, unknown>;
+  devDependencies?: Record<string, unknown>;
+  [k: string]: unknown;
+}
+
+/** Read `<dir>/package.json`, or null when absent. Throws on invalid JSON. */
+export function readPackageJson(dir: string): PackageJson | null {
+  const p = path.join(dir, 'package.json');
+  if (!fs.existsSync(p)) return null;
+  return JSON.parse(fs.readFileSync(p, 'utf8')) as PackageJson;
+}
+
+/** Does the plugin declare runtime dependencies? */
+export function hasRuntimeDeps(pkg: PackageJson | null): boolean {
+  return !!pkg?.dependencies && Object.keys(pkg.dependencies).length > 0;
+}
+
+/**
+ * A plugin dropped into the plugins folder (dir / scan) with runtime deps and
+ * no `node_modules` yet — its dependencies must be installed before activation.
+ */
+export function needsDepsInstall(dir: string): boolean {
+  try {
+    return hasRuntimeDeps(readPackageJson(dir)) && !fs.existsSync(path.join(dir, 'node_modules'));
+  } catch {
+    return false; // invalid package.json: the loader reports it
+  }
+}
+
+/**
+ * Install the runtime dependencies of the plugin in `dir` (no-op without any).
+ * `workRoot` is a writable scratch directory on the same filesystem (the
+ * plugins `.staging`), so the final move is a rename. Returns whether an
+ * install ran. Throws the runner's error on failure (caller maps it).
+ */
+export async function installPluginDeps(dir: string, workRoot: string, run: Runner): Promise<boolean> {
+  const pkg = readPackageJson(dir);
+  if (!hasRuntimeDeps(pkg)) return false;
+  const { devDependencies: _dev, ...stripped } = pkg as PackageJson;
+  fs.mkdirSync(workRoot, { recursive: true });
+  const tmp = fs.mkdtempSync(path.join(workRoot, 'deps-'));
+  try {
+    fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify(stripped, null, 2));
+    // `.npmrc` of the plugin (registry/scopes) still applies.
+    const npmrc = path.join(dir, '.npmrc');
+    if (fs.existsSync(npmrc)) fs.copyFileSync(npmrc, path.join(tmp, '.npmrc'));
+    await run('npm', [...NPM_INSTALL_ARGS], tmp);
+    const built = path.join(tmp, 'node_modules');
+    const target = path.join(dir, 'node_modules');
+    fs.rmSync(target, { recursive: true, force: true });
+    if (fs.existsSync(built)) {
+      try {
+        fs.renameSync(built, target);
+      } catch {
+        fs.cpSync(built, target, { recursive: true });
+      }
+    } else {
+      fs.mkdirSync(target, { recursive: true });
+    }
+    log.info({ event: 'plugins.deps_installed', dir, count: Object.keys(stripped.dependencies ?? {}).length });
+    return true;
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}

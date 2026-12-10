@@ -27,7 +27,9 @@ import { PluginStore, type PluginRow } from './store.js';
 import { loadManifest, HOST_API_VERSION, type PluginManifest, type UiPanel } from './manifest.js';
 import { loadPluginModule } from './loader.js';
 import { buildPluginApi, type PluginApiDeps, type PluginGuard } from './api.js';
-import { withTimeout, isThenable, swapPluginDir } from './util.js';
+import { withTimeout, isThenable, swapPluginDir, stagingRoot } from './util.js';
+import { installPluginDeps, needsDepsInstall } from './deps.js';
+import { makeRunner, type Runner } from '../install-core/fetch.js';
 import type { PluginToolRegistry } from './mcp-registry.js';
 import type { PluginHttpRegistry } from './http-registry.js';
 import type { ConnectorRegistry } from './connector-registry.js';
@@ -193,6 +195,12 @@ export interface PluginHostDeps {
   timeouts?: { activateMs?: number; deactivateMs?: number };
   /** Override the ESM loader (tests inject fakes; defaults to loadPluginModule). */
   loadModule?: (pluginDir: string, main: string, version: string) => Promise<SwarmPlugin>;
+  /**
+   * Exec runner for installing a dropped-in plugin's dependencies at
+   * activation (dir / scan source). Tests inject a fake; defaults to the
+   * install-core runner (npm with a private cache, 180 s cap).
+   */
+  depsRunner?: Runner;
 }
 
 export class PluginHost {
@@ -225,9 +233,26 @@ export class PluginHost {
   /** Names in the live 'crashed' status (re-derives as 'quarantined' after reboot). */
   private readonly crashedNames = new Set<string>();
 
+  private readonly depsRunnerOverride?: Runner;
+  private depsRunnerCache?: Runner;
+
+  /** Runner used to install a dropped-in plugin's dependencies (lazy). */
+  private depsRunner(): Runner {
+    if (this.depsRunnerOverride) return this.depsRunnerOverride;
+    if (!this.depsRunnerCache) {
+      this.depsRunnerCache = makeRunner({
+        timeoutMs: 180_000,
+        npmCacheDir: path.join(stagingRoot(this.pluginsDir), '.npm-cache'),
+        sourceError: (m) => new Error(m),
+      });
+    }
+    return this.depsRunnerCache;
+  }
+
   constructor(deps: PluginHostDeps) {
     this.store = deps.store;
     this.eventBus = deps.eventBus;
+    this.depsRunnerOverride = deps.depsRunner;
     this.pluginsDir = deps.pluginsDir;
     this.zod = deps.zod;
     this.spawner = deps.spawner;
@@ -426,6 +451,13 @@ export class PluginHost {
     const pluginDir = path.join(this.pluginsDir, name);
     let mod: SwarmPlugin;
     try {
+      // A plugin dropped into the folder (dir / scan) ships without
+      // node_modules: install its runtime dependencies now, before the ESM
+      // import would fail on them. npm/git/upload installs already did it.
+      if (needsDepsInstall(pluginDir)) {
+        log.info({ event: 'plugins.deps_install_on_activate', name });
+        await installPluginDeps(pluginDir, stagingRoot(this.pluginsDir), this.depsRunner());
+      }
       mod = await this.loadModule(pluginDir, manifest.main, manifest.version);
       await withTimeout(
         Promise.resolve().then(() => mod.activate(api)),
