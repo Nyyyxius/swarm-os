@@ -116,3 +116,19 @@ describe('password sentinel', () => {
     expect(merged.token).toBe('new-secret');
   });
 });
+
+describe('parseConfigSchema — connectors v2 rendering hints', () => {
+  it('keeps format url/textarea and an http(s) x-helpUrl; drops anything else', () => {
+    const s = parseConfigSchema({
+      type: 'object',
+      properties: {
+        url: { type: 'string', format: 'url', 'x-helpUrl': 'https://api.slack.com/apps' },
+        notes: { type: 'string', format: 'textarea', 'x-helpUrl': 'javascript:alert(1)' },
+        odd: { type: 'number', format: 'url' },
+      },
+    });
+    expect(s?.properties.url).toMatchObject({ format: 'url', 'x-helpUrl': 'https://api.slack.com/apps' });
+    expect(s?.properties.notes).toEqual({ type: 'string', format: 'textarea' });
+    expect(s?.properties.odd).toEqual({ type: 'number' });
+  });
+});

@@ -234,6 +234,39 @@ export type PermissionMode =
   | 'dontAsk'
   | 'plan';
 
+/** System-notification kinds a connection can opt into. */
+export type ConnectorNotifyKind =
+  | 'session.waiting'
+  | 'session.approval_requested'
+  | 'orchestrator.ended'
+  | 'session.exit_anomaly'
+  | 'session.budget_exceeded';
+
+/** Author allow-list of a connection, enforced by the host (fail-closed). */
+export interface ConnectorAccess {
+  /** Comma-separated platform user ids. */
+  allowedUserIds?: string;
+  allowAll?: boolean;
+}
+
+/**
+ * One connection of a role (connectors v2) — the same envelope for every type,
+ * the built-in Discord included (`config: { webhookUrl?, channelId?, botToken? }`).
+ * `id` is server-minted and stable.
+ */
+export interface Connector {
+  id: string;
+  type: string;
+  label?: string;
+  enabled?: boolean;
+  config: Record<string, unknown>;
+  inbound?: boolean;
+  notify?: 'all' | 'none' | ConnectorNotifyKind[];
+  approvals?: boolean;
+  access?: ConnectorAccess;
+}
+
+/** @deprecated Pre-v2 flat Discord shape — roles now carry `Connector` (v2). */
 export interface DiscordConnector {
   type: 'discord';
   webhookUrl?: string;
@@ -241,12 +274,11 @@ export interface DiscordConnector {
   botToken?: string;
 }
 
+/** @deprecated Pre-v2 shape — roles now carry `Connector` (v2), which adds `id`. */
 export interface GenericConnector {
   type: string;
   config: Record<string, unknown>;
 }
-
-export type Connector = DiscordConnector | GenericConnector;
 
 export interface Role {
   id: string;
@@ -518,9 +550,173 @@ export interface PluginToolContext {
 }
 
 // ---------------------------------------------------------------------------
-// Connectors
+// Connectors — contract v2 (docs/plugins.md §6). Mirrors
+// packages/server/src/modules/plugins/api-types.ts.
 // ---------------------------------------------------------------------------
 
+export interface ConnectorCapabilities {
+  threads?: boolean;
+  reactions?: boolean;
+  /** Approval cards carry native buttons; clicks come back via `tryResolveApproval`. */
+  buttons?: boolean;
+  /** ✅ ♾️ ❌ reactions on approval cards are forwarded to `tryResolveApproval`. */
+  reactionDecisions?: boolean;
+  attachmentsIn?: boolean;
+  attachmentsOut?: boolean;
+  edit?: boolean;
+  /** The HOST chunks longer text before calling `send`. */
+  maxMessageLength: number;
+}
+
+export interface ConnectorBinding {
+  orchId: string;
+  connectorId: string;
+  type: string;
+  label?: string;
+  config: Record<string, unknown>;
+}
+
+export interface ConnectorSendInput {
+  text: string;
+  threadId?: string;
+  replyTo?: string;
+}
+
+export interface ConnectorSendResult {
+  messageId: string;
+  threadId?: string;
+}
+
+export type ApprovalActionId = 'approve' | 'approve_always' | 'deny';
+
+export interface ApprovalPrompt {
+  approvalId: string;
+  orchestratorName: string;
+  sessionName: string;
+  summary: string;
+  /** Host-built text, instructions matching `render`. */
+  text: string;
+  render: 'buttons' | 'reactions' | 'reply';
+  actions: Array<{ id: ApprovalActionId; label: string; emoji: string }>;
+}
+
+export interface ApprovalSettlement {
+  approvalId: string;
+  status: string;
+  by: string | null;
+  text: string;
+}
+
+export type ConnectorStatus = 'connecting' | 'ready' | 'error' | 'unbound';
+
+export interface ConnectorValidateResult {
+  ok: boolean;
+  identity?: string;
+  error?: string;
+}
+
+export interface ConnectorAttachment {
+  name?: string;
+  url?: string;
+  contentType?: string;
+  size?: number;
+}
+
+export interface ConnectorInboundMeta {
+  from?: string;
+  /** v1 only (ignored for v2: the host stamps the connection's type). */
+  sourceKind?: string;
+  /** v1 name of `messageId`. */
+  sourceMessageId?: string;
+  messageId?: string;
+  threadId?: string;
+  threadName?: string;
+  /** Checked against the connection's allow-list by the host. */
+  authorId?: string;
+  authorName?: string;
+  attachments?: ConnectorAttachment[];
+}
+
+export interface ConnectorPushResult {
+  delivered: boolean;
+  reason?: 'not_allowed' | 'inbound_disabled' | 'no_lead' | 'error';
+}
+
+export interface ApprovalDecisionInput {
+  via: 'reply' | 'reaction' | 'button';
+  messageId?: string;
+  approvalId?: string;
+  text?: string;
+  emoji?: string;
+  actionId?: ApprovalActionId | string;
+  authorId?: string;
+  authorName?: string;
+}
+
+export interface ApprovalDecisionResult {
+  consumed: boolean;
+  confirmation?: string;
+  refused?: boolean;
+}
+
+export interface PluginOrchSubscription {
+  orchestratorId: string;
+  connectorId?: string;
+  connectorType?: string;
+  label?: string;
+  getLeadSessionId(): string | null;
+  /** The host applies `inbound` + the allow-list, stamps the origin, wakes the lead. */
+  pushToLeadInbox(content: string, meta?: ConnectorInboundMeta): ConnectorPushResult;
+  /** Wake the lead's PTY if idle — same path as the Discord bridge. */
+  notifyLead(): void;
+  /** Host allow-list verdict (early reject before heavy work). */
+  isAuthorAllowed?(authorId: string | null | undefined): boolean;
+  /** Unified approval resolver (reply | reaction | button). Sync. */
+  tryResolveApproval?(input: ApprovalDecisionInput): ApprovalDecisionResult;
+  /** @deprecated v1 façade over `tryResolveApproval({ via: 'reply' })`. */
+  tryConsumeApprovalReply?(input: {
+    referenceMessageId: string;
+    content: string;
+    author: string;
+    authorId?: string;
+  }): { consumed: boolean; confirmation?: string };
+  /** @deprecated v1 façade over `tryResolveApproval({ via: 'reaction' })`. */
+  tryConsumeApprovalReaction?(input: {
+    messageId: string;
+    emoji: string | null | undefined;
+    reactor: string;
+    reactorId?: string;
+  }): { consumed: boolean; confirmation?: string };
+}
+
+/** Contract v2 — one provider serves every connection of its type, keyed by (orchId, connectorId). */
+export interface ChannelConnectorProviderV2 {
+  apiVersion: 2;
+  capabilities: ConnectorCapabilities;
+  subscribe(binding: ConnectorBinding, sub: PluginOrchSubscription): Promise<void>;
+  unsubscribe(orchId: string, connectorId: string): Promise<void>;
+  stopAll(): Promise<void>;
+  send(orchId: string, connectorId: string, m: ConnectorSendInput): Promise<ConnectorSendResult | null>;
+  react?(orchId: string, connectorId: string, messageId: string, emoji: string, threadId?: string): Promise<void>;
+  createThread?(
+    orchId: string,
+    connectorId: string,
+    opts: { name: string; fromMessageId?: string; autoArchiveMinutes?: number },
+  ): Promise<{ threadId: string; threadName?: string }>;
+  /** Return `false` when nothing was delivered (the host falls back). */
+  notify?(
+    orchId: string,
+    connectorId: string,
+    n: NotificationInput,
+    binding?: ConnectorBinding,
+  ): Promise<boolean | void>;
+  postApproval?(orchId: string, connectorId: string, prompt: ApprovalPrompt): Promise<{ messageId: string } | null>;
+  settleApproval?(orchId: string, connectorId: string, messageId: string, outcome: ApprovalSettlement): Promise<void>;
+  status?(orchId: string, connectorId: string): ConnectorStatus;
+  validate?(config: Record<string, unknown>): Promise<ConnectorValidateResult>;
+}
+
+/** Contract v1 (legacy, still accepted — wrapped by the host, one connection per type and team). */
 export interface ChannelConnectorProvider {
   subscribeOrch(
     connectorConfig: Record<string, unknown>,
@@ -528,24 +724,10 @@ export interface ChannelConnectorProvider {
   ): Promise<void>;
   unsubscribeOrch(orchId: string): Promise<void>;
   stopAll(): Promise<void>;
+  sendToOrchChannel?(orchId: string, text: string): Promise<{ messageId: string } | null>;
 }
 
-export interface PluginOrchSubscription {
-  orchestratorId: string;
-  getLeadSessionId(): string | null;
-  pushToLeadInbox(
-    content: string,
-    meta?: {
-      from?: string;
-      sourceKind?: string;
-      sourceMessageId?: string;
-      threadId?: string;
-      threadName?: string;
-    },
-  ): void;
-  /** Wake the lead's PTY if idle — same path as the Discord bridge. */
-  notifyLead(): void;
-}
+export type AnyChannelConnectorProvider = ChannelConnectorProvider | ChannelConnectorProviderV2;
 
 // ---------------------------------------------------------------------------
 // The injected API
@@ -690,7 +872,8 @@ export interface SwarmPluginApi {
   };
 
   readonly connectors: {
-    register(type: string, provider: ChannelConnectorProvider): Disposable;
+    /** Accepts contract v2 (`apiVersion: 2`) or the legacy v1. */
+    register(type: string, provider: AnyChannelConnectorProvider): Disposable;
   };
 
   readonly settings: { instance(): InstanceSettings };

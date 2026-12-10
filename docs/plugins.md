@@ -509,14 +509,26 @@ is an iframe to a page you serve. Richer host↔panel integration is future work
 
 ## 6. Channel connectors
 
-A **connector** binds an orchestrator's lead to an external channel. A role
-carries a connector of some `type`; when a team of that role is created (or
-resumed), the host subscribes it to the connector's provider. Inbound platform
-messages land in the lead's inbox; the lead replies through whatever outbound
-path you provide (typically an MCP tool).
+A **connector** binds a team's lead to an external channel (Discord, Slack,
+Telegram, any chat). A role carries **any number of connections, of any type**;
+each connection has a stable server-minted `id` (`cn_…`). When a team of that
+role is created, resumed or restarted, the host subscribes **every enabled
+connection** to its type's provider, keyed by `(orchId, connectorId)`. Inbound
+human messages land in the lead's inbox; the lead answers with the generic
+`connector.send` MCP tool, which calls your provider.
 
-Declare the type(s) in the manifest so the UI can render a config form and mask
-secrets:
+Every platform is a plugin implementing the **same contract (v2)** as the
+built-in Discord connector (`packages/server/src/modules/discord/connector.ts`
+is the reference implementation). Official connector plugins live in
+`plugins/<name>/` at the repo root and are installed like any plugin (§9).
+
+### 6.1 Declaring a type
+
+Declare the type(s) in the manifest so the UI can render the connection form and
+mask secrets. The schema is the flat subset of §8; two rendering hints are
+connector-friendly: `format: 'url' | 'textarea'` and `x-helpUrl` (an `https://`
+link shown next to the field). Exclusive modes (e.g. Socket Mode vs HTTP) are
+**separate types**, not conditional fields.
 
 ```json
 "connectors": [{
@@ -525,47 +537,148 @@ secrets:
   "schema": {
     "type": "object",
     "properties": {
-      "appToken": { "type": "string", "format": "password" },
-      "botToken": { "type": "string", "format": "password" },
-      "channel":  { "type": "string" }
+      "appToken":  { "type": "string", "format": "password", "title": "App token (xapp-)" },
+      "botToken":  { "type": "string", "format": "password", "title": "Bot token (xoxb-)" },
+      "channelId": { "type": "string", "title": "Channel ID", "x-helpUrl": "https://api.slack.com/apps" }
     },
-    "required": ["appToken", "botToken", "channel"]
+    "required": ["appToken", "botToken", "channelId"]
   }
 }]
 ```
 
-Register a provider at `activate()`:
+### 6.2 What the host owns (you do not implement it)
+
+Every connection also carries common fields the **host** enforces, so a
+provider never re-implements them:
+
+| Field | Default | Enforced by the host |
+|---|---|---|
+| `label` | — | shown in the UI, in `connector.list` and in the lead's preamble |
+| `enabled` | `true` | a disabled connection is never subscribed (secrets kept) |
+| `inbound` | `true` | `false` → `pushToLeadInbox` refuses everything |
+| `notify` | `'all'` | which system notifications reach this connection (`'all' \| 'none' \| kind[]`) |
+| `approvals` | `true` | post approval cards on this connection |
+| `access` | `{}` | **author allow-list, fail-closed**: `allowedUserIds` (comma-separated platform user ids) or `allowAll: true`. An empty list lets NOTHING in — no inbox delivery, no approval decision. |
+
+Connections that existed before v2 were migrated with `allowAll: true` (the UI
+shows a warning); every new connection starts closed.
+
+### 6.3 The provider contract (v2)
 
 ```ts
 api.connectors.register('slack', {
-  async subscribeOrch(config, sub) {
-    // `config` = the role connector's config ({ appToken, botToken, channel }).
-    // Open your connection; on each inbound human message:
-    sub.pushToLeadInbox(text, { from: `slack:${user}`, sourceKind: 'slack', threadId });
-    // `notifyLead()` is available if you want to wake the lead without pushing.
+  apiVersion: 2,
+  capabilities: { threads: true, reactions: true, buttons: true, maxMessageLength: 3900 },
+
+  async subscribe(binding, sub) {
+    // binding = { orchId, connectorId, type, label?, config }
+    // ONE subscription per connection: key your state by
+    // `${binding.orchId}:${binding.connectorId}`. Pool shared resources (one
+    // socket per app token) yourself and refcount them per connection.
+    //
+    // On each inbound human message:
+    if (!sub.isAuthorAllowed?.(event.user)) return;           // optional early reject
+    const r = sub.pushToLeadInbox(text, {
+      from: `slack:${userName}`, messageId: event.ts, threadId: event.thread_ts,
+      authorId: event.user, authorName: userName,
+      attachments: [{ name, url, contentType, size }],
+    });
+    if (r.delivered) { /* post your « seen » ack (⏳) */ }
+    // A reply / reaction / button on an approval card:
+    const d = sub.tryResolveApproval?.({ via: 'button', approvalId, actionId, authorId, authorName });
+    // → { consumed, confirmation?, refused? }  (never push a consumed decision)
   },
-  async unsubscribeOrch(orchId) { /* detach this orch */ },
-  async stopAll() { /* tear down everything (called on disable) */ },
+  async unsubscribe(orchId, connectorId) { /* detach THIS connection only */ },
+  async stopAll() { /* tear everything down (plugin disabled) */ },
+
+  async send(orchId, connectorId, { text, threadId, replyTo }) {
+    return { messageId, threadId };               // or null when it cannot post
+  },
+  async react(orchId, connectorId, messageId, emoji, threadId) {},          // capabilities.reactions
+  async createThread(orchId, connectorId, { name, fromMessageId }) {        // capabilities.threads
+    return { threadId, threadName };
+  },
+  async notify(orchId, connectorId, notification, binding) { return true; }, // native system notification
+  async postApproval(orchId, connectorId, prompt) { return { messageId }; }, // approval card
+  async settleApproval(orchId, connectorId, messageId, outcome) {},          // close a card decided elsewhere
+  status(orchId, connectorId) { return 'ready'; },  // 'connecting' | 'ready' | 'error' | 'unbound'
+  async validate(config) { return { ok: true, identity: 'bot @swarm' }; },  // « TEST » button
 });
 ```
 
-Behaviour that comes for free:
+Only `apiVersion`, `capabilities`, `subscribe`, `unsubscribe`, `stopAll` and
+`send` are required. Optional methods are detected by presence: a missing `react`
+makes `connector.react` answer `UNSUPPORTED_CAPABILITY` for your type.
 
-- **`pushToLeadInbox`** does `mailbox.push` + a `mailbox.message` event + an idle
-  PTY wake — the same path the built-in Discord bridge uses.
-- **Retroactive wiring:** enabling your plugin while teams are already running
-  wires every live team whose role carries your connector type. Disabling
-  detaches them (via your `stopAll`).
-- **Password masking:** `format:'password'` connector fields are returned as the
-  sentinel `•••` on read and preserved on write when left untouched — the token
-  never leaves the server after it's first stored.
+**Inbound.** The host stamps `connectorId` and `sourceKind = <type>` on every
+message (you cannot forge them), applies `inbound` and the allow-list on
+`meta.authorId` **before** delivery, and wakes the lead. `team.read_inbox` then
+exposes `source = { kind, connector_id, connector_label, message_id, thread_id,
+thread_name, author_id, author }` so the lead answers in the right place.
 
-The built-in `discord` type is just a connector registered by the host — your
-types sit alongside it and are chosen from the same role UI. Unknown types (no
-registered provider) are rejected with `422 UNKNOWN_CONNECTOR_TYPE`.
+**Outbound (MCP).** The lead uses `connector.list`, `connector.send`
+(`connector_id` optional when the team has a single connection able to post,
+`AMBIGUOUS_CONNECTOR` otherwise), `connector.react` and `connector.create_thread`.
+Long text is **chunked by the host** at `capabilities.maxMessageLength` (never
+inside an open code fence) — `send` always receives a text that fits. Platform-
+specific extras (file upload, Block Kit…) remain your own MCP tools
+(`<plugin>.<tool>`). The legacy `discord.*` tools are deprecated aliases.
 
-See `examples/plugins/slack-bridge/` for a complete Socket Mode implementation
-(no public URL required) with an outbound `slack.send` MCP tool.
+**System notifications** (`session.waiting`, `session.approval_requested`,
+`orchestrator.ended`, `session.exit_anomaly`, `session.budget_exceeded`) are
+fanned out to every connection whose `notify` covers them: your `notify` when
+implemented (return `false` if nothing was delivered), else a formatted text
+through `send`. One failing connection never blocks the others (each call is
+time-bounded); when no connection delivers, the instance notifier
+(`SWARM_OS_DISCORD_WEBHOOK_URL`) is the fallback. `notify` may be called after
+the team was detached (`orchestrator.ended`): use `binding.config` when you can
+deliver without a live subscription (a webhook).
+
+**Approvals.** The card is posted on every connection with `approvals` on. The
+host builds the text once and picks the rendering from your capabilities —
+`buttons` > `reactionDecisions` (you forward ✅ ♾️ ❌ reactions) > a native
+reply — and passes `prompt = { approvalId, text, render, actions: [approve,
+approve_always, deny], summary, orchestratorName, sessionName }`. Carry
+`approvalId` (or rely on the returned card `messageId`) in your button payload.
+Report every decision with `sub.tryResolveApproval({ via, messageId |
+approvalId, text?, emoji?, actionId?, authorId, authorName })`: the host checks
+the card belongs to this connection, refuses an author outside the allow-list
+(`{ consumed: true, refused: true }`), resolves (first decision wins; a late one
+answers « déjà traitée ») and calls `settleApproval` on the other open cards.
+
+### 6.4 Free behaviour
+
+- **Retroactive wiring:** enabling your plugin while teams run wires EVERY live
+  connection of your type. Disabling detaches them (via `stopAll`).
+- **Hot re-wire:** editing a role re-wires its live teams differentially — new
+  connections are subscribed, removed/disabled ones unsubscribed, and those whose
+  config changed (a new token) unsubscribed then re-subscribed. Allow-list,
+  `inbound`, `notify` and label changes apply without a re-subscribe.
+- **Password masking:** `format:'password'` fields are returned as the sentinel
+  `•••` on read and preserved on write **from the connection with the same id**.
+  A connection whose provider is not registered (plugin disabled) is shown
+  read-only and kept verbatim on save.
+- **Crash isolation:** every method of your provider runs inside the host's
+  `guard()`; a throw is charged to the quarantine counter and reads as "failed".
+
+### 6.5 Legacy contract (v1)
+
+A provider without `apiVersion: 2` (`subscribeOrch(config, sub)`,
+`unsubscribeOrch(orchId)`, `stopAll()`, optional `sendToOrchChannel(orchId,
+text)`) keeps working: the host wraps it into the v2 contract. Limits: ONE
+connection of that type per team (a second one is refused, status `error`), no
+system notifications, `send`/approval cards only through `sendToOrchChannel`, and
+inbound messages without `authorId` are accepted only on an `allowAll`
+connection. `tryConsumeApprovalReply` / `tryConsumeApprovalReaction` remain as
+façades over `tryResolveApproval`.
+
+The built-in `discord` type is registered by the host with the same contract —
+your types sit alongside it in the same role UI. A **new** connection of a type
+with no registered provider is rejected with `422 UNKNOWN_CONNECTOR_TYPE`.
+
+`examples/plugins/slack-bridge/` is a teaching example on the **v1** contract
+(one Socket Mode connection per team — not production-grade; see
+`docs/internal/analyses/connecteurs/slack.md`).
 
 ---
 
@@ -589,7 +702,9 @@ interpreters (bash/node/python) must exist in the agents' environment.
 
 `configSchema` is a flat JSON-Schema subset: `type: object` with
 `string | number | boolean | enum` props, plus `required`, `default`, `title`,
-`description`, and `format: 'password'`. It drives the auto-generated form and
+`description`, `format: 'password' | 'url' | 'textarea'` (string props; only
+`password` changes behaviour, the other two are rendering hints) and
+`x-helpUrl` (an `https://` help link). It drives the auto-generated form and
 validates `PUT /plugins/:name/config`.
 
 Password fields (`format: 'password'`, string only): **GET** returns the

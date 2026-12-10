@@ -25,8 +25,14 @@ export interface PluginConfigProp {
   default?: string | number | boolean;
   title?: string;
   description?: string;
-  /** `'password'` masks the value on read (string props only). */
-  format?: 'password';
+  /**
+   * `'password'` masks the value on read (string props only). Connectors v2
+   * adds two pure rendering hints: `'url'` (URL input) and `'textarea'`
+   * (multi-line input). Neither changes validation — the schema stays flat.
+   */
+  format?: 'password' | 'url' | 'textarea';
+  /** Optional help link rendered next to the field by the UI. */
+  'x-helpUrl'?: string;
 }
 
 export interface PluginConfigSchema {
@@ -75,7 +81,15 @@ export function parseConfigSchema(raw: unknown): PluginConfigSchema | null {
     }
     if (typeof val.title === 'string') prop.title = val.title;
     if (typeof val.description === 'string') prop.description = val.description;
-    if (val.format === 'password' && type === 'string') prop.format = 'password';
+    if (
+      type === 'string' &&
+      (val.format === 'password' || val.format === 'url' || val.format === 'textarea')
+    ) {
+      prop.format = val.format;
+    }
+    if (typeof val['x-helpUrl'] === 'string' && /^https?:\/\//i.test(val['x-helpUrl'])) {
+      prop['x-helpUrl'] = val['x-helpUrl'];
+    }
     properties[key] = prop;
   }
 
