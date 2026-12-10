@@ -338,3 +338,50 @@ votre id utilisateur Discord (mode développeur → clic droit → *Copier l'ide
 8. **TEST** : bouton TEST d'une connexion avec token masqué → « OK — bot @nom ».
 9. **Plugin désactivé** : avec un plugin connecteur activé puis désactivé, la connexion reste affichée en
    lecture seule (« provider … is not registered ») et survit à un SAVE de la section.
+
+## 10. Correctifs post-revue (2026-12-10)
+
+Rapports : relecture correction (B1, I1–I5, M1–M6), revue sécurité (M1–M3, F1–F8), vérification
+installation/tests. Les tests de reproduction des relecteurs sont devenus des tests du dépôt.
+
+| Point | Correctif | Commit | Tests |
+|---|---|---|---|
+| **B1** restart détruit la nouvelle liaison | `ConnectorRegistry` : chaîne d'opérations par clé (connexion, ou `(orch, type)` pour v1), appels provider émis tout de suite quand la clé est libre et dans l'ordre sinon ; `unsubscribeAll` ne reporte plus rien | `0ffa8d8` | `discord/connector-races.test.ts`, `connector-registry.test.ts` (restart v1) |
+| **I3 + séc. M2** recâblage à chaud en course | plus de `.then` différé dans `rewireRole` ; génération par `(orchId, connectorId)` dans le registre (un subscribe dépassé est abandonné) ; `isCurrent` revérifié juste avant le bind (équipe encore vivante, config courante relue dans le rôle) | `0ffa8d8` | `connectors-v2-spawner` (2 éditions rapides, destroy pendant l'unsubscribe), registre (subscribe dépassé, `isCurrent`) |
+| **I4** fuite de refcount au démarrage du bot | `DiscordBotPool` : génération par clé + compteur de démarrages en attente ; un subscribe dépassé n'enregistre rien et arrête le bot s'il n'a plus d'usager | `0ffa8d8` | `connector-races` (unsubscribe pendant start, A→B→C) |
+| **I5** connexion v1 refusée fantôme | l'adaptateur v1 **lève** ; le registre retire la liaison et note l'échec (statut `error`, `failure()`), elle ne compte plus pour `AMBIGUOUS_CONNECTOR` et le recâblage la retente | `0ffa8d8` | registre + `connectors-v2-spawner` (relais après retrait de la 1ʳᵉ) |
+| **séc. F2** abonnement non révoqué | drapeau `revoked` sur l'état de souscription (désabonnée, désactivée, re-liée, équipe détachée) : `pushToLeadInbox` → `reason:'revoked'`, `isAuthorAllowed` → false, résolveurs → `consumed:false` | `0ffa8d8` | `connectors-v2-spawner` |
+| **M4** suppression de rôle | plus de recâblage sur suppression : les équipes vivantes gardent leurs connexions (texte de l'UI exact) | `0ffa8d8` | `connectors-v2-spawner` |
+| **M6** commentaire faux | doc de `ConnectorRegistry.subscribe` réécrite (l'échec retire bien la liaison désormais) | `0ffa8d8` | — |
+| **séc. F3** `allowAll` réintroduit à la lecture | migration **one-shot** (bit 2 de `PRAGMA user_version`) ; après elle, une entrée sans id est lue et réparée **fermée** (id + `access:{}`) avec un warn `roles.connectors_unidentified_repaired` | `36752fb` | `roles/connectors-v2.test.ts` |
+| **M2** repli `discordNotify` | replié une seule fois (1ᵉʳ boot v2) et seulement pour un rôle **avec** connexions ; un rôle sans connexion garde `discordNotify:false` (pas d'embed vers le webhook d'instance) | `36752fb` | `roles/connectors-v2.test.ts` |
+| **I1** `discord-agent` muet | `api.roles.create/update` (plugins = code de confiance) : connexion sans id ni `access`, type non-v2 → `allowAll` ; façades v1 : auteur refusé → `consumed:false` | `36752fb` | `plugins/connector-trust.test.ts`, `spawner/approval-resolver-toggle.test.ts` |
+| **I2** duplication de rôle | `POST /roles { copyConnectorsFrom }` : secrets restaurés depuis le rôle source, nouveaux ids ; RolesPage DUPLICATE l'utilise | `36752fb` | `connectors-v2-roles` |
+| **séc. F4** « Tester » | la sentinelle n'est complétée que si tous les champs non secrets sont identiques au stocké, sinon 400 `SECRET_REENTRY_REQUIRED` | `36752fb` | `connectors-v2-roles` |
+| **séc. F7** webhook en clair | `webhookUrl` Discord = champ `password` (masqué, sentinelle restaurée par id) | `36752fb` | `connectors-v2-roles` |
+| **séc. M1** `inbound:false` décide | carte **informative** (`render:'none'`, aucune action, « décide depuis le web ») et le résolveur refuse toute décision venant d'une connexion `inbound:false` | `f924af6` | `channel-approvals.test.ts` |
+| **séc. F1** repli inter-connexions | repli `discord_message_id` seulement pour une approbation SANS ligne `approval_messages` (cartes d'avant la migration) ; la colonne n'est plus écrite pour les nouvelles cartes | `f924af6` | `channel-approvals.test.ts` |
+| **M3** cartes `discord-agent` en attente | le repli couvre aussi les types v1 | `f924af6` | `channel-approvals.test.ts` |
+| **M5** carte réglée tardive | carte posée alors que l'approbation est déjà décidée → réglée immédiatement | `f924af6` | `channel-approvals.test.ts` |
+| **M1** échec plugin = livré | les appels gardés qui lèvent rejettent `ConnectorCallFailedError` (repli du fan-out, `CONNECTOR_REACTION_FAILED`, subscribe en erreur) ; `status` qui lève → `'error'` | `f924af6` | `connector-send-seam.test.ts` |
+| **séc. F5** mentions | `allowedMentions: { parse: ['users'] }` sur tous les envois du bot ; `neutralizeMentions` sur le texte de règlement | `f924af6` | `bot.test.ts`, `channel-approvals.test.ts` |
+| **séc. M3** `thread_id` non contrôlé | `DiscordBotService.sendMessage/addReaction` exigent un fil dont le parent est le canal lié (refus du canal lui-même, d'un autre canal, d'un fil d'un autre canal) → `THREAD_NOT_IN_CHANNEL` ; couvre `connector.*` et `discord.*` ; exigence écrite dans le contrat | `4784627` | `bot.test.ts` |
+| **séc. F6** obligations plugin | `docs/plugins.md` §6.5 (ignorer ses messages et ceux des bots, `authorId` stable, valider `threadId/replyTo/messageId`, mentions, `unsubscribe`, plugins = code de confiance) | `4784627` | — |
+| **Installation** (Slack installable) | `plugins/deps.ts` : `npm install --omit=dev --ignore-scripts` dans un dossier temporaire sur une copie du package.json **sans devDependencies**, `node_modules` déplacé ensuite ; utilisé par npm/git/upload ; pour dir/scan, installation à l'activation si `dependencies` non vide et `node_modules` absent | `62c7022` | `plugins/deps.test.ts` (copie de `examples/plugins/slack-bridge`, npm simulé) ; vérifié à la main avec le vrai npm : dépendances installées, `index.js` importé |
+
+Non traité : séc. F8 (exposition des résumés d'approbation sur toutes les connexions), signalé comme non
+vulnérable, sans demande de correction. Effet visible de F7 : le panneau de droite affiche `•••` à la place
+de l'URL du webhook.
+
+### 10.1 Tests après correctifs
+
+- `pnpm typecheck` : OK. `pnpm lint` : 0 erreur, les 8 avertissements de référence.
+- Suites ciblées après chaque groupe : vertes (connecteurs, Discord, approbations, plugins, spawner, rôles, MCP,
+  notify, hooks, intégration `connectors*`/`roles`), hors échec de référence `codegraph-tools`.
+- Projet `web` complet (après le dernier changement web, groupe B) : **61 fichiers, 1156 tests, 0 échec**.
+- Projet `server` complet (`--maxWorkers=2`) : **interrompu** par Claude Code pour manque de mémoire, avant le
+  résumé final. Le rapporteur vitest n'affiche que les fichiers en échec : les 26 fichiers en échec du serveur
+  sont tous dans la référence avec exactement le même nombre d'échecs, et aucun autre fichier n'est en échec,
+  y compris en `test/integration/*` (atteint).
+- **À refaire** : un run `server` complet sur une machine avec plus de mémoire, pour confirmer formellement les
+  119 échecs serveur de référence et aucun nouveau.
