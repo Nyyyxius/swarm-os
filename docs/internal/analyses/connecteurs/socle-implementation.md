@@ -385,3 +385,34 @@ de l'URL du webhook.
   y compris en `test/integration/*` (atteint).
 - **À refaire** : un run `server` complet sur une machine avec plus de mémoire, pour confirmer formellement les
   119 échecs serveur de référence et aucun nouveau.
+
+## 11. Correctifs de la revue n°2 (2026-12-10)
+
+Rapport : revue n°2 des correctifs post-revue (N1–N4, F4 partiel, points mineurs). Son test de reproduction
+N1 est devenu un test du dépôt.
+
+| Point | Correctif | Commit | Tests |
+|---|---|---|---|
+| **N1 / I5** subscribe qui échoue | l'adaptateur v1 n'enregistre plus la connexion comme liée si `subscribeOrch` lève, et appelle `unsubscribeOrch` en best-effort ; pour un provider v2, le registre appelle `unsubscribe` en best-effort (borné) après un subscribe qui a levé ou expiré, pour libérer l'état partiel du plugin. La 2ᵉ connexion v1 prend le relais | `923175e` | `connector-registry.test.ts` (v1 : 1ʳᵉ en échec puis 2ᵉ `ready` ; v2 : unsubscribe de nettoyage) |
+| **N3** opération sans fin | chaque opération de la file par clé (subscribe, unsubscribe, detach) est bornée : `SWARM_OS_CONNECTOR_OP_TIMEOUT_MS`, 60 s par défaut. À l'expiration, l'opération est en échec (statut `error`, `failure()` « timed out ») et la file passe à la suivante | `923175e` | `connector-registry.test.ts` (subscribe qui ne se résout jamais) |
+| **Mineur** générations | compteur monotone unique (registre et pool Discord), entrée purgée après l'unsubscribe d'une connexion ou le détachement d'une équipe | `923175e` | registre, `pool.test.ts` |
+| **séc. F4** PATCH et duplication | la sentinelle d'un secret stocké n'est complétée que si aucun champ de **destination** n'a changé : champ `format: 'url'` (ou `uri`, normalisé en `url`) ou nom finissant par `Url`, `Host` ou `Endpoint`. Sinon 400 `SECRET_REENTRY_REQUIRED`. Même règle pour PATCH, `POST /roles {copyConnectorsFrom}` et « Tester » ; les autres champs sont libres (Tester était plus strict, il est aligné) | `541d9ca` | `connectors-v2-roles` (Tester, PATCH, duplication) |
+| **Mineur** bit de migration | posé seulement si **toutes** les lignes ont migré ; sinon `roles.connectors_migration_incomplete` (error) et nouvelle tentative au boot suivant (migration idempotente) | `82f5172` | `roles/connectors-v2.test.ts` |
+| **Mineur** JSDoc | `hasMigrationBit` / `setMigrationBit` déplacées au-dessus du JSDoc de `migrateModelAliases` | `82f5172` | — |
+| **N2** installation à l'activation | plus d'installation sur le chemin d'activation : `enable` et le boot rendent la main tout de suite avec le statut `installing`, l'installation tourne en arrière-plan et le plugin s'active à la fin. Un échec laisse le plugin en `error` (sortie npm dans `last_error`) et un marqueur `.swarm-deps-failed` : pas de nouvelle tentative au boot, seulement sur un `enable` explicite. Un `node_modules` existant n'est jamais supprimé ni réinstallé. Les dépendances `file:` / `link:` relatives sont réécrites en chemins absolus depuis le dossier du plugin. UI : statut `INSTALLING` | `a263aea` | `plugins/deps.test.ts` (boot non bloqué, échec non retenté au boot, re-enable, `node_modules` conservé, `file:`) |
+| **N4** changements visibles | `CHANGELOG.md` « Unreleased » (mentions, `thread_id`, webhook masqué, allow-list, retour arrière vers master) ; guide de déploiement (fr/en) : `/data` doit appartenir à l'utilisateur `node` | commit docs (ce commit) | — |
+
+Décision prise : l'installation est « en arrière-plan » aussi pour un `enable` manuel (l'API répond
+`installing` au lieu d'attendre npm) ; le choix est le même partout pour ne pas avoir deux comportements.
+Les installations npm/git/upload restent synchrones (elles l'étaient déjà, hors boot).
+
+### 11.1 Tests après la revue n°2
+
+- `pnpm typecheck` : OK. `pnpm lint` : 0 erreur, les 8 avertissements de référence.
+- Suites serveur ciblées (plugins, discord, roles, approvals, notify, mcp, spawner, db) : 46 fichiers,
+  500 tests verts, 1 échec de référence (`codegraph-tools`).
+- Suites serveur ciblées, 2ᵉ lot (orchestrator, routes HTTP, intégration `connectors*`, `roles*`, `plugins*`) :
+  57 fichiers, 1144 tests verts, 16 échecs, tous de référence avec le même nombre par fichier (`skills` 3,
+  `host-shell` 1, `ssh-exec` 8, `plugins-installer` 4 : `spawnSync npm ENOENT` / environnement Windows).
+- Web : `ConnectorListEditor` vert ; typecheck web OK avec le nouveau statut `installing`.
+- Aucun processus vitest laissé actif.

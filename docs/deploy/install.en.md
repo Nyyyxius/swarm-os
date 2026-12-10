@@ -85,6 +85,8 @@ The rest of the guide applies either way.
   prerequisite, see below.
 - Host sizing: roughly **2–4 vCPU and 4–8 GB RAM per active team**, plus disk for
   your workspace and the `/data` state directory.
+- The `/data` state directory (volume or bind mount) must be owned by the
+  container's `node` user (uid 1000, or `SWARM_OS_RUN_UID`): `sudo chown -R 1000:1000 $DATA_PATH`.
 - Outbound internet from the container (Claude API, first-run VS Code download,
   Discord webhook, any git/npm the agents run).
 - (Optional) Tailscale or a reverse proxy for remote access.

@@ -18,6 +18,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Connectors v2: a role can hold several connections, each with its own id
+  (`cn_…`), label, enable switch, inbound / notify / approvals toggles and
+  access list. Plugins implement the v2 provider contract (`apiVersion: 2`);
+  v1 plugins keep working with one connection per team. MCP tools
+  `connector.list`, `connector.send`, `connector.react` and
+  `connector.create_thread` (`discord.*` tools stay as deprecated aliases).
+- Approval cards are posted on every connection with approvals on; the first
+  decision wins and the other cards are settled.
+- `SWARM_OS_CONNECTOR_OP_TIMEOUT_MS` (default 60000): cap of one connector
+  subscribe / unsubscribe operation.
+- Plugins dropped into the plugins folder get their dependencies installed in
+  the background (status `installing`); a failed install is retried only when
+  the plugin is enabled again.
+
+### Changed
+
+- Discord messages sent by agents no longer notify `@here`, `@everyone` or
+  roles: only user mentions are kept.
+- A `thread_id` equal to the channel itself (or a thread of another channel)
+  is now refused with `THREAD_NOT_IN_CHANNEL`, for the lead too. It used to
+  post at the channel root.
+- The Discord `webhookUrl` is masked in API responses like other secrets;
+  saving the masked value keeps the stored one.
+- Inbound access list: new connections are closed until users are allowed.
+  Existing Discord connections are migrated once with `allowAll` (the UI warns
+  about it).
+- A stored connector secret is kept on save, duplicate or test only when the
+  connection's URL / host fields are unchanged; otherwise it must be entered
+  again (`SECRET_REENTRY_REQUIRED`).
+
+### Upgrade notes
+
+- Going back to an older version and then upgrading again: a Discord
+  connection edited under the older version has no id and is read back
+  closed (empty access list). Discord then ignores incoming messages until an
+  operator re-opens the connection's access list (log warning
+  `roles.connectors_unidentified_repaired`).
+- The `/data` state directory must be owned by the container's `node` user
+  (uid 1000 by default).
+
 ## [0.12.0] - 2026-12-09
 
 ### Added
