@@ -10,8 +10,8 @@
 | Commit | Contenu |
 |---|---|
 | `7c6e7c2` | **Socle** (séparé, rétrocompatible) : `failure()` transmis par la garde des plugins + raisons d'erreur dans `GET /roles/:id/connectors/status` et dans l'UI ; refus volontaires (`connectorRefusal: true`) non comptés comme plantages ; types SDK |
-| (commit plugin) | `plugins/slack/` (code, tests, README), projet Vitest `plugins`, ESLint, docs `plugins.md` §6.6/§10, exemple `slack-bridge`, CHANGELOG |
-| (ce commit) | ce compte rendu |
+| `1c27173` | `plugins/slack/` (code, tests, README), projet Vitest `plugins`, ESLint, docs `plugins.md` §6.6/§10, exemple `slack-bridge`, CHANGELOG |
+| `aa31ae5` | ce compte rendu |
 
 ### 1.1 Pourquoi un commit socle
 
