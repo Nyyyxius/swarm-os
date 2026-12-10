@@ -37,6 +37,27 @@ interface PackageJson {
   [k: string]: unknown;
 }
 
+/**
+ * Rewrite RELATIVE `file:` / `link:` specs to absolute paths: the install runs
+ * in a temporary directory, from which `file:./vendor/x` would not resolve
+ * (second review N2). Other specs are left untouched.
+ */
+export function absolutizeLocalSpecs(
+  dir: string,
+  deps: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [name, spec] of Object.entries(deps)) {
+    const m = typeof spec === 'string' ? /^(file:|link:)(.*)$/.exec(spec) : null;
+    if (m && m[2] && !path.isAbsolute(m[2])) {
+      out[name] = `${m[1]}${path.resolve(dir, m[2]).replace(/\\/g, '/')}`;
+    } else {
+      out[name] = spec;
+    }
+  }
+  return out;
+}
+
 /** Read `<dir>/package.json`, or null when absent. Throws on invalid JSON. */
 export function readPackageJson(dir: string): PackageJson | null {
   const p = path.join(dir, 'package.json');
@@ -70,7 +91,11 @@ export function needsDepsInstall(dir: string): boolean {
 export async function installPluginDeps(dir: string, workRoot: string, run: Runner): Promise<boolean> {
   const pkg = readPackageJson(dir);
   if (!hasRuntimeDeps(pkg)) return false;
-  const { devDependencies: _dev, ...stripped } = pkg as PackageJson;
+  // Shipped dependencies (vendored / bundleDependencies): never reinstalled,
+  // never deleted (second review N2).
+  if (fs.existsSync(path.join(dir, 'node_modules'))) return false;
+  const { devDependencies: _dev, ...rest } = pkg as PackageJson;
+  const stripped: PackageJson = { ...rest, dependencies: absolutizeLocalSpecs(dir, rest.dependencies ?? {}) };
   fs.mkdirSync(workRoot, { recursive: true });
   const tmp = fs.mkdtempSync(path.join(workRoot, 'deps-'));
   try {
@@ -81,7 +106,7 @@ export async function installPluginDeps(dir: string, workRoot: string, run: Runn
     await run('npm', [...NPM_INSTALL_ARGS], tmp);
     const built = path.join(tmp, 'node_modules');
     const target = path.join(dir, 'node_modules');
-    fs.rmSync(target, { recursive: true, force: true });
+    if (fs.existsSync(target)) return false; // appeared meanwhile: keep it
     if (fs.existsSync(built)) {
       try {
         fs.renameSync(built, target);

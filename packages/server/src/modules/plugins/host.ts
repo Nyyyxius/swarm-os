@@ -451,13 +451,6 @@ export class PluginHost {
     const pluginDir = path.join(this.pluginsDir, name);
     let mod: SwarmPlugin;
     try {
-      // A plugin dropped into the folder (dir / scan) ships without
-      // node_modules: install its runtime dependencies now, before the ESM
-      // import would fail on them. npm/git/upload installs already did it.
-      if (needsDepsInstall(pluginDir)) {
-        log.info({ event: 'plugins.deps_install_on_activate', name });
-        await installPluginDeps(pluginDir, stagingRoot(this.pluginsDir), this.depsRunner());
-      }
       mod = await this.loadModule(pluginDir, manifest.main, manifest.version);
       await withTimeout(
         Promise.resolve().then(() => mod.activate(api)),
@@ -506,6 +499,7 @@ export class PluginHost {
     name: string,
     row: PluginRow,
     requestedCaps?: string[],
+    opts: { boot?: boolean } = {},
   ): Promise<PluginView> {
     let manifest: PluginManifest;
     try {
@@ -525,6 +519,15 @@ export class PluginHost {
     // Grant is always a subset of what the manifest declares.
     const grantedCaps = manifest.capabilities.filter((c) => requested.includes(c));
     this.store.patch(name, { granted_capabilities_json: JSON.stringify(grantedCaps) });
+
+    // A plugin dropped into the folder (dir / scan) ships without node_modules:
+    // its dependencies are installed in the BACKGROUND (never on the boot /
+    // team-resume path — second review N2) and the plugin activates when the
+    // install ends. Status `installing` meanwhile, `error` on failure.
+    const pluginDir = path.join(this.pluginsDir, name);
+    if (needsDepsInstall(pluginDir)) {
+      return this.startDepsInstall(name, pluginDir, opts.boot === true);
+    }
 
     try {
       await this.activateInstance(name, manifest, grantedCaps);
@@ -915,6 +918,81 @@ export class PluginHost {
 
   // ---- boot / shutdown ---------------------------------------------------
 
+  /** Plugins whose dependencies are being installed in the background. */
+  private readonly depsInstalls = new Map<string, Promise<void>>();
+
+  /** Marker left in a plugin folder after a failed background dependency install. */
+  private static readonly DEPS_FAILED_MARKER = '.swarm-deps-failed';
+
+  /**
+   * Start (or join) the background dependency install of `name`, mark the
+   * plugin enabled + `installing`, and return its view at once. On success the
+   * plugin is activated under its lock (if still enabled); on failure it is
+   * left `error` with the npm output and a marker file, and is NOT retried
+   * automatically — at boot it stays in error; an explicit enable retries.
+   * Must be called under the per-name lock.
+   */
+  private startDepsInstall(name: string, pluginDir: string, boot: boolean): PluginView {
+    const marker = path.join(pluginDir, PluginHost.DEPS_FAILED_MARKER);
+    if (boot && fs.existsSync(marker)) {
+      let reason = 'dependency install failed';
+      try {
+        reason = fs.readFileSync(marker, 'utf8').slice(0, 2000) || reason;
+      } catch {
+        /* keep the generic reason */
+      }
+      this.store.patch(name, {
+        enabled: 1,
+        last_error: `${reason} — enable the plugin again to retry the install`,
+      });
+      log.warn({ event: 'plugins.deps_install_not_retried_at_boot', name });
+      this.emitChanged(name);
+      return this.viewOf(name);
+    }
+    try {
+      fs.rmSync(marker, { force: true });
+    } catch {
+      /* best-effort */
+    }
+    this.store.patch(name, { enabled: 1, last_error: null });
+    if (!this.depsInstalls.has(name)) {
+      log.info({ event: 'plugins.deps_install_started', name });
+      const job = installPluginDeps(pluginDir, stagingRoot(this.pluginsDir), this.depsRunner())
+        .then(async () => {
+          log.info({ event: 'plugins.deps_install_done', name });
+          await this.locks.run(name, async () => {
+            const row = this.store.get(name);
+            if (!row || row.enabled !== 1 || this.active.has(name)) return;
+            await this.doEnable(name, row).catch(() => undefined); // failure persisted by doEnable
+          });
+        })
+        .catch((err: unknown) => {
+          this.depsInstalls.delete(name);
+          const msg = `dependency install failed: ${err instanceof Error ? err.message : String(err)}`;
+          try {
+            fs.writeFileSync(marker, msg.slice(0, 4000));
+          } catch {
+            /* folder gone (uninstalled meanwhile) */
+          }
+          if (this.store.get(name)) this.store.patch(name, { last_error: msg.slice(0, 4000) });
+          log.warn({ event: 'plugins.deps_install_failed', name, error: msg.slice(0, 500) });
+        })
+        .finally(() => {
+          // The `installing` mark lives until the activation decided.
+          this.depsInstalls.delete(name);
+          this.emitChanged(name);
+        });
+      this.depsInstalls.set(name, job);
+    }
+    this.emitChanged(name);
+    return this.viewOf(name);
+  }
+
+  /** Test/ops seam: resolves when `name`'s background dependency install ends. */
+  async waitForDepsInstall(name: string): Promise<void> {
+    await this.depsInstalls.get(name);
+  }
+
   /**
    * Boot: activate every enabled plugin, each in its OWN try/catch (including
    * the import) so one corrupt plugin never aborts the boot chain — this MUST
@@ -940,7 +1018,7 @@ export class PluginHost {
           }
           await this.locks.run(row.name, async () => {
             const fresh = this.store.get(row.name) ?? row;
-            await this.doEnable(row.name, fresh);
+            await this.doEnable(row.name, fresh, undefined, { boot: true });
           });
         } catch (err) {
           // doEnable throws PluginActivationError on failure — swallow so boot
@@ -1069,6 +1147,7 @@ export class PluginHost {
 
   private statusOf(row: PluginRow): PluginRuntimeStatus {
     if (this.active.has(row.name)) return 'enabled';
+    if (this.depsInstalls.has(row.name)) return 'installing';
     if (this.crashedNames.has(row.name)) return 'crashed';
     // Quarantine status only applies to a plugin the operator LEFT enabled
     // (crash auto-disable keeps enabled=1). A FAILED enable keeps enabled=0

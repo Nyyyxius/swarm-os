@@ -575,7 +575,8 @@ export interface CronInput {
   paused?: boolean;
 }
 
-export type PluginStatus = 'disabled' | 'enabled' | 'error' | 'crashed' | 'quarantined';
+/** `installing` = the plugin's dependencies are being installed in the background. */
+export type PluginStatus = 'disabled' | 'enabled' | 'error' | 'crashed' | 'quarantined' | 'installing';
 
 /**
  * A UI panel a plugin exposes (feature B.3). Mirror of the server-side

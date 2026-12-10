@@ -181,7 +181,9 @@ export type PluginRuntimeStatus =
   | 'enabled'
   | 'error'
   | 'crashed'
-  | 'quarantined';
+  | 'quarantined'
+  /** Dependencies being installed in the background (dir / scan plugin). */
+  | 'installing';
 
 /** Returned by every REST endpoint and `PluginHost.list()`. */
 export interface PluginView {
