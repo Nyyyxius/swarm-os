@@ -146,10 +146,9 @@ de jetons. App token : `connections:write`. Pas de `files:write` (aucun envoi de
    vérifie donc l'app token par `apps.connections.open`, qui prouve aussi le scope `connections:write`.
    L'URL renvoyée (à usage unique) n'est jamais ouverte. Tier 1 : environ un appel par minute.
 2. **Socle modifié** (commit séparé, §1.1) : `failure()` et refus non comptés.
-3. **Dépendance `undici` déclarée** : c'est une *peer dependency* de `@slack/socket-mode` 3.x (la v3
-   n'utilise plus `ws` mais l'implémentation WebSocket d'undici). npm l'installe de toute façon ; la
-   déclarer rend l'installation déterministe. undici 8 exige Node ≥ 22.19 : l'image (Node 24) convient
-   (`engines` du plugin : `>=22.19`).
+3. **Dépendance `undici` déclarée, en `^7.16.0`** (révisé, §6) : c'est une *peer dependency*
+   obligatoire de `@slack/socket-mode` 3.x (plage `^7 || ^8`). undici 7 couvre tout Node ≥ 22, comme
+   l'hôte ; undici 8 exigerait Node ≥ 22.19. `engines` du plugin : `>=22`.
 4. **Pas d'outil MCP propre au plugin** : les outils génériques `connector.*` couvrent tout ;
    `slack.fetch_file` (téléchargement d'une pièce jointe avec le bot token) reste à faire si besoin.
 5. **Slack Connect** : pas de filtre `user_team` spécifique ; la liste blanche (ids `U…`) suffit, sauf
@@ -159,12 +158,14 @@ de jetons. App token : `connections:write`. Pas de `files:write` (aucun envoi de
    serveur (le dernier `ts` vu est en mémoire, pour ne jamais rejouer d'anciens messages à une équipe
    neuve).
 7. **Type `slack` partagé avec l'exemple `slack-bridge`** : l'exemple garde son type pour ne pas rendre
-   orphelines les connexions existantes ; un seul des deux peut être activé (le second
-   `register` est refusé), et le plugin officiel lit leur champ `channel`.
+   orphelines les connexions existantes. Un seul des deux peut être activé : le second est refusé en
+   422 depuis `ccf717d` (§6). Avant ce correctif, le second prenait le type sans rien dire. Le plugin
+   officiel lit le champ `channel` des anciennes connexions.
 8. **Texte de règlement après rechargement du plugin** : l'en-tête de la carte est gardé en mémoire ;
    après un rechargement, une carte encore ouverte est réglée avec un en-tête générique.
-9. **Deux connexions sur le même app token avec des bot tokens différents** (app distribuée sur
-   plusieurs workspaces) : acceptées, un client Web par bot token ; le routage se fait par canal.
+9. **Même app, plusieurs workspaces** : acceptée, un bot token par workspace, routage par
+   workspace (`team_id`) et canal. Un bot token d'une **autre** app que l'app token est refusé
+   (§6, I4).
 
 ## 4. Tests
 
@@ -254,3 +255,49 @@ comptes (A autorisé, B non autorisé).
    id).
 10. **Désactivation** : désactiver le plugin → connexions `unbound`, la socket est fermée (plus de
     `slack.socket_connected` actif) ; réactiver → reliées à chaud.
+
+## 6. Correctifs après relecture et vérification (2026-12-10)
+
+Rapports : relecture du plugin et du socle `7c6e7c2` (I1–I6, M1–M11), vérification
+installation/Docker (conflit de type `slack`). Les tests de reproduction du relecteur sont devenus
+`plugins/slack/test/review.test.js` (21 tests).
+
+| Point | Correctif | Commit | Tests |
+|---|---|---|---|
+| **Socle M7** | refus `connectorRefusal` honoré seulement pour `send` / `react` / `createThread` ; message transmis à l'agent borné à 500 caractères ; un `failure()` qui ne renvoie pas une chaîne est ignoré (registre et route de statut) | `b6a062f` | `connector-send-seam.test.ts` |
+| **Conflit de type** (vérification) | le registre garde le plugin propriétaire d'un type ; un AUTRE plugin qui déclare ce type lève `ConnectorTypeConflictError` → activation refusée en 422, `last_error` nomme le propriétaire, qui garde son type ; le même plugin peut se ré-enregistrer (rechargement) | `ccf717d` | `connector-registry.test.ts`, `connectors.test.ts` (les deux ordres d'activation) |
+| **I6 (socle)** | décision par bouton ou réaction : le `messageId` fourni doit être une carte de CETTE connexion | `c388587` | `channel-approvals.test.ts` |
+| **I1** | fenêtres de rattrapage figées dans `onConnected()` avant tout événement, connexions rattrapées en parallèle | `c3ad478` | `review.test.js` |
+| **I2** | rattrapage aussi à la première connexion qui suit des démarrages en échec, depuis l'abonnement | `c3ad478` | `review.test.js` |
+| **M1** | avertissement `slack.catch_up_truncated` quand `catchUpLimit` est atteint (ou `has_more`) ; plus de rattrapage sur un simple rafraîchissement : la perte est détectée sur `close` de la websocket ACTIVE, pas sur `reconnecting` | `c3ad478` | `review.test.js`, `status.test.js` |
+| **I3** | `missing_scope` / `no_permission` sur un appel facultatif → refus qui nomme le scope, journalisé une fois ; seules les erreurs de jeton et de canal mettent la connexion en `error` | `c3ad478` | `review.test.js` |
+| **I4** | pool indexé par l'id d'app lu dans le jeton `xapp-<n>-<APP_ID>-…` (repli : par jeton) ; deux jetons d'une app = une socket, qui passe à l'autre jeton si le sien est retiré ou rejeté ; bot token d'une autre app (`bots.info`, scope `users:read` ; contrôle sauté sans ce scope) → statut `error` et « Tester » : « the bot token and the app token do not belong to the same Slack app » ; même app sur deux workspaces → routage par `team_id` + canal | `c3ad478` | `review.test.js` |
+| **I5** | `stopped` testé AVANT `ack()` (événements et clics) : Slack relivre | `c3ad478` | `review.test.js` |
+| **I6 (plugin)** | la connexion qui a posté la carte (`rec.cards`) est essayée en premier (boutons, réactions, réponses) | `c3ad478` | `review.test.js` |
+| **M2** | une réponse consommée comme décision n'atteint aucune inbox, par aucune connexion | `c3ad478` | `review.test.js` |
+| **M3** | réactions de bots ignorées (`users.info` `is_bot`, en cache ; notre bot aussi) | `c3ad478` | `review.test.js` |
+| **M4** | découpage APRÈS conversion mrkdwn (≤ 4 000 caractères réels, blocs de code fermés et rouverts, jamais d'entité ni de `<…>` coupé) ; troncature des cartes et notifications sans casser une entité ni laisser un bloc de code ouvert | `c3ad478` | `review.test.js` |
+| **M5** | `chat.postMessage` passe par un client sans relance (`retries: 0`, `rejectRateLimitedCalls: true`) : pas de doublon après un délai local ; un 429 répond « rate limited, retry in N s » | `c3ad478` | `review.test.js` |
+| **M6** | état `stopped` du fournisseur : aucun abonnement n'ouvre de socket après `stopAll`, y compris pendant un ré-abonnement | `c3ad478` | `review.test.js` |
+| **M10** | clé de dédoublonnage des réactions incluant `event_ts` (une réaction retirée puis remise compte) | `c3ad478` | — |
+| **M11** | `parseConfig` ne renvoie plus la valeur saisie | `c3ad478` | `review.test.js` |
+| **M8** | `undici` `^7.16.0`, `engines.node >= 22` (choix documenté dans le README) | `c3ad478` | vérifié avec le vrai SDK + undici 7.30.5 : activation, `invalid_auth` clair sur les deux jetons |
+
+Non traité : M9 (« Tester » appelle `apps.connections.open`, Tier 1) : conservé, c'est le seul appel
+qui valide un app token ; un 429 répond maintenant « rate limited » côté client de lecture après
+attente.
+
+Décision : les messages d'état restent en anglais comme le reste de l'UI des connexions (« the bot
+token and the app token do not belong to the same Slack app »).
+
+### 6.1 Tests après correctifs
+
+- `pnpm typecheck` : OK. `pnpm lint` : 0 erreur, 8 avertissements de référence. JSDoc du plugin
+  (`tsc --checkJs`) : 0 erreur.
+- `plugins` : 7 fichiers, 97 tests verts.
+- Serveur `modules/{plugins,discord,roles,approvals,notify,mcp,spawner}` : 42 fichiers, 490 verts,
+  1 échec de référence (`codegraph-tools`).
+- Serveur intégration `connectors*`, `connectors-v2-*`, `roles*`, `plugins*` : 11 fichiers, 104 verts,
+  4 échecs de référence (`plugins-installer`, `spawn npm ENOENT`).
+- Web `ConnectorListEditor`, `RoleDialog` : 36 verts.
+- Lots `--maxWorkers=2`, aucun processus laissé actif.
