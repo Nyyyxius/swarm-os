@@ -8,7 +8,12 @@ import {
   type ContextResetCommand,
 } from './session.js';
 import { Mailbox } from './mailbox.js';
-import { buildPreamble, type PluginToolSummary, type SkillFragment } from './preamble.js';
+import {
+  buildPreamble,
+  type ConnectionSummary,
+  type PluginToolSummary,
+  type SkillFragment,
+} from './preamble.js';
 import type { FeatureName } from '../features/registry.js';
 import { emitMailboxMessage } from './messaging.js';
 import {
@@ -188,6 +193,13 @@ export interface OrchestratorDeps {
    * Omitted (every unit test, every embedder) ⇒ no plugin section.
    */
   pluginTools?: () => readonly PluginToolSummary[];
+  /**
+   * Connectors v2 — the role connections the LEAD can talk through, listed in
+   * its preamble (id, label, type) so it can target `connector.send`. A thunk
+   * read at each lead spawn (a role edit applies at the next (re)start).
+   * Omitted ⇒ no connections section.
+   */
+  connections?: () => readonly ConnectionSummary[];
   /**
    * Built-in feature snapshot (true = enabled). MIRRORS `pluginTools` — a thunk
    * so a toggle mid-team is seen at each spawn. Not consumed yet: Lots 4/5/8 will
@@ -406,6 +418,7 @@ export class Orchestrator {
   readonly persistence: Persistence;
   private readonly _onHideRequested: ((orchestratorId: string) => void) | null;
   private readonly _pluginTools: (() => readonly PluginToolSummary[]) | null;
+  private readonly _connections: (() => readonly ConnectionSummary[]) | null;
   // Built-in feature snapshot thunk. Stored (mirroring `_pluginTools`) but not
   // read yet — Lots 4/5/8 consume it. `void`-referenced in the constructor so
   // the wiring is exercised without changing any behaviour in Lot 1.
@@ -483,6 +496,20 @@ export class Orchestrator {
     }
   }
 
+  private _readConnections(): readonly ConnectionSummary[] {
+    if (!this._connections) return [];
+    try {
+      return this._connections();
+    } catch (err) {
+      log.warn({
+        event: 'orch.connections_unavailable',
+        orchId: this.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return [];
+    }
+  }
+
   private _readPluginTools(): readonly PluginToolSummary[] {
     if (!this._pluginTools) return [];
     try {
@@ -523,6 +550,7 @@ export class Orchestrator {
     this.persistence = deps.persistence ?? new NoOpPersistence();
     this._onHideRequested = deps.onHideRequested ?? null;
     this._pluginTools = deps.pluginTools ?? null;
+    this._connections = deps.connections ?? null;
     this._features = deps.features ?? null;
     // Consumed at buildPreamble time (feature-section stripping / stale-mention
     // lint, D5) via `this._features?.()`; Lot 5 also reads it to gate the board
@@ -677,6 +705,7 @@ export class Orchestrator {
       customOverride: this.init.lead.preamble ?? this.leadPreamble,
       mcpToolName: (n) => provider.mcpToolName(n),
       pluginTools: this._readPluginTools(),
+      connections: this._readConnections(),
       skills: this._readSkills(sessionId),
       // Strip OFF features' preamble sections + lint stale mentions (D5).
       features: this._features?.() ?? null,
@@ -835,6 +864,7 @@ export class Orchestrator {
       customOverride: this.init.lead.preamble ?? this.leadPreamble,
       mcpToolName: (n) => provider.mcpToolName(n),
       pluginTools: this._readPluginTools(),
+      connections: this._readConnections(),
       skills: this._readSkills(leadRow.id),
       // Strip OFF features' preamble sections + lint stale mentions (D5).
       features: this._features?.() ?? null,

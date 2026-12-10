@@ -94,6 +94,12 @@ export const TEAM_TOOL_LOGICAL_NAMES: readonly string[] = [
   'discord.send_message',
   'discord.create_thread',
   'discord.add_reaction',
+  // Generic channel tools (connectors v2) — `discord.*` above are their
+  // deprecated aliases.
+  'connector.list',
+  'connector.send',
+  'connector.react',
+  'connector.create_thread',
   // Shared knowledge-graph tools (docs/memoire-partagee.md) — mounted on the
   // same team-comms server, so they are part of the renamed vocabulary.
   'memory.search',
@@ -130,6 +136,46 @@ export const TEAM_TOOL_LOGICAL_NAMES: readonly string[] = [
   'skills.activate',
   'skills.deactivate',
 ];
+
+/**
+ * One role connection, as the lead's preamble lists it (connectors v2 §4.5).
+ * Declared here, in the consumer, like `PluginToolSummary`.
+ */
+export interface ConnectionSummary {
+  id: string;
+  type: string;
+  label?: string;
+}
+
+/**
+ * The « connections » section of a LEAD preamble: which external channels the
+ * team is reachable on and how to answer in the right one. `null` when the
+ * team has none (no section at all — byte-identical to the pre-v2 output).
+ */
+export function buildConnectionsSection(
+  connections: readonly ConnectionSummary[],
+  opts: { namer?: McpToolNamer | null } = {},
+): string | null {
+  if (connections.length === 0) return null;
+  const name = (n: string): string => (opts.namer ? opts.namer(n) : n);
+  const single = connections.length === 1;
+  const lines = [
+    '',
+    '## External channels (connectors)',
+    '',
+    'Humans reach this team through these connections:',
+    '',
+    ...connections.map((c) => `- \`${c.id}\` — ${c.label ? `${c.label} ` : ''}(${c.type})`),
+    '',
+    `Each inbound message in \`${name('team.read_inbox')}\` carries \`source.connector_id\` ` +
+      `(plus \`message_id\` / \`thread_id\`). Answer in the same place with ` +
+      `\`${name('connector.send')}({ connector_id, text, thread_id?, reply_to? })\`` +
+      (single ? ' — with a single connection, `connector_id` may be omitted.' : '.') +
+      ` Long text is split automatically. \`${name('connector.list')}\` shows each ` +
+      `connection's live status and capabilities.`,
+  ];
+  return lines.join('\n');
+}
 
 /** Provider-supplied naming — `AgentProvider.mcpToolName`, narrowed to a fn. */
 export type McpToolNamer = (logicalName: string) => string;
@@ -488,6 +534,11 @@ export interface BuildPreambleInput {
    */
   pluginTools?: readonly PluginToolSummary[] | null;
   /**
+   * Connectors v2 — the team's role connections (LEAD only; ignored for a
+   * worker). Omitted / empty ⇒ no section.
+   */
+  connections?: readonly ConnectionSummary[] | null;
+  /**
    * Skills ACTIVE for this session, resolved at spawn from the role/team/session
    * scopes (docs/internal/skills/plan-skills-importables.md §2.1, durable channel). Appended
    * UNCONDITIONALLY like `pluginTools`, so an operator override can never hide an
@@ -552,6 +603,12 @@ export function buildPreamble(input: BuildPreambleInput): string {
     namer,
   });
   if (plugins) filled = `${filled}\n${plugins}`;
+
+  // Connections (lead only): where humans reach the team and how to answer.
+  if (input.isLead) {
+    const conns = buildConnectionsSection(input.connections ?? [], { namer });
+    if (conns) filled = `${filled}\n${conns}`;
+  }
 
   // Active skills AFTER plugin tools, still BEFORE the naming note (which asserts
   // "the names above are already rewritten", so it must cover skill bodies too)

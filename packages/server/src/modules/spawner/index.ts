@@ -639,6 +639,22 @@ export class Spawner {
   }
 
   /**
+   * The role connections a lead can talk through (enabled, provider
+   * registered) — the preamble's « connections » section. Never throws.
+   */
+  connectionSummariesFor(roleId: string | null): Array<{ id: string; type: string; label?: string }> {
+    if (!roleId || !this.roleStore || !this.connectorRegistry) return [];
+    try {
+      const role = this.roleStore.get(roleId);
+      return (role?.connectors ?? [])
+        .filter((c) => isConnectorEnabled(c) && this.connectorRegistry!.has(c.type))
+        .map((c) => ({ id: c.id, type: c.type, ...(c.label ? { label: c.label } : {}) }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
    * The live connection record wired for `(orchId, connectorId)`, or null.
    * Read by the MCP `connector.*` tools and the approval / notification
    * fan-outs so they act on exactly what is bound.
@@ -734,6 +750,8 @@ export class Spawner {
       ...(this.pluginTools ? { pluginTools: this.pluginTools } : {}),
       ...(this.features ? { features: this.features } : {}),
       ...(this.taskboard ? { taskboard: this.taskboard } : {}),
+      // Connectors v2 — the lead's preamble lists the role connections.
+      connections: () => this.connectionSummariesFor(spec.roleId ?? null),
       // docs/auto-compact.md D6/D7 — the per-role auto-compact threshold,
       // resolved LIVE at every idle boundary (see `autoCompactThresholdFor`).
       autoCompact: {
@@ -1359,6 +1377,7 @@ export class Spawner {
         ...(this.pluginTools ? { pluginTools: this.pluginTools } : {}),
         ...(this.features ? { features: this.features } : {}),
         ...(this.taskboard ? { taskboard: this.taskboard } : {}),
+        connections: () => this.connectionSummariesFor(init.roleId ?? null),
         // docs/auto-compact.md D6/D7 — the per-role auto-compact threshold,
         // resolved LIVE at every idle boundary (see `autoCompactThresholdFor`).
         autoCompact: {

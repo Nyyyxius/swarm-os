@@ -36,6 +36,7 @@ export const LEAD_ONLY_MCP_TOOLS: ReadonlySet<string> = new Set([
   'swarm.send_to_lead',
   'swarm.broadcast_to_leads',
   'discord.create_thread',
+  'connector.create_thread',
   'memory.delete',
   'board.teams',
   'board.delete',
