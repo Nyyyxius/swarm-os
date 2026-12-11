@@ -3,7 +3,6 @@ import {
   Session,
   type SessionInit,
   type SessionView,
-  type SessionSshTransport,
   type SessionType,
   type ContextResetCommand,
 } from './session.js';
@@ -46,8 +45,24 @@ import type { ProviderRegistry } from '../providers/registry.js';
 import { resolveAgentDefaults } from '../providers/resolve.js';
 import type { AgentProvider } from '../providers/types.js';
 import type { TaskboardStore } from '../taskboard/store.js';
+import {
+  ExecHostRegistry,
+  hookUrlFor,
+  isSshExecHost,
+  mcpEndpointFor,
+  requireAgentExecHost,
+  sessionRuntimeFor,
+  type ExecHost,
+} from '../exec-hosts/index.js';
 
 const log = withModule('orchestrator');
+
+/** The monitoring readers of the sessions on one exec host. */
+interface TranscriptReaders {
+  readTail: ContextUsageWiring['readTail'];
+  readRange: ContextUsageWiring['readRange'];
+  listRollouts: RolloutLister;
+}
 
 export type OrchestratorStatus = 'starting' | 'running' | 'stopping' | 'stopped' | 'failed';
 export type { OrchestratorHealth } from './health.js';
@@ -234,6 +249,12 @@ export interface OrchestratorDeps {
    * its next (re)start. Omitted (unit tests, embedders) ⇒ every tool.
    */
   toolPolicy?: { builtinToolsFor(roleId: string | null, sessionType: SessionType): string[] | null };
+  /**
+   * Exec hosts (docs/internal/plans/plan_exec_hosts.md) — where each session's
+   * agent runs. Omitted ⇒ a private registry built from `config`, holding only
+   * the built-in host; that is also all a shared one holds today (Lot 1).
+   */
+  execHosts?: ExecHostRegistry;
 }
 
 export interface StartOptions {
@@ -424,12 +445,17 @@ export class Orchestrator {
   private readonly _autoCompact: {
     thresholdPctFor(roleId: string | null, sessionType?: SessionType): number;
   } | null;
-  /** Monitoring — bounded transcript tail reader for this team's transport. */
-  private readonly _tailReader: ContextUsageWiring['readTail'];
-  /** Monitoring — ranged transcript reader (Lot 11, token accounting). */
-  private readonly _rangeReader: ContextUsageWiring['readRange'];
-  /** Monitoring — codex rollout lister for this team's transport. */
-  private readonly _rolloutLister: RolloutLister;
+  /** Where each session's agent runs. See `OrchestratorDeps.execHosts`. */
+  private readonly _execHosts: ExecHostRegistry;
+  /**
+   * Monitoring — transcript tail / range readers and codex rollout lister, ONE
+   * SET PER EXEC HOST, built on first use. They used to be chosen once per
+   * orchestrator from the global transport; a team whose sessions run on two
+   * machines needs each session to read its transcript where IT runs. Keyed by
+   * host id: the closures hold the host and nothing per-session, so sessions
+   * on the same host share them.
+   */
+  private readonly _readersByHost = new Map<string, TranscriptReaders>();
   /** Monitoring — per-call ledger (`session_calls`). */
   private readonly _callLedger: CallLedger;
 
@@ -443,7 +469,12 @@ export class Orchestrator {
    * up a few seconds later, so a limit captured at spawn time would pin every
    * session started in that window to `—` for its whole life.
    */
-  private _contextUsageWiring(provider: AgentProvider, model: string): ContextUsageWiring {
+  private _contextUsageWiring(
+    provider: AgentProvider,
+    model: string,
+    host: ExecHost,
+  ): ContextUsageWiring {
+    const readers = this._readersFor(host);
     return {
       ttlMs: this.config.contextUsageTtlMs ?? 0,
       limitTokens: () => modelContextLimit(this._modelCatalogue, provider.id, model),
@@ -451,9 +482,9 @@ export class Orchestrator {
       // the catalogue, seconds after boot, and a session spawned in that window
       // must not be priceless for the rest of its life.
       costRates: () => modelCostRates(this._modelCatalogue, provider.id, model),
-      readTail: this._tailReader,
-      readRange: this._rangeReader,
-      listRollouts: this._rolloutLister,
+      readTail: readers.readTail,
+      readRange: readers.readRange,
+      listRollouts: readers.listRollouts,
       // Per-call ledger — only the claude transcript source ever emits calls.
       recordCalls: (session, calls) => {
         this._callLedger.record(session, calls);
@@ -533,17 +564,7 @@ export class Orchestrator {
     this._toolPolicy = deps.toolPolicy ?? null;
     this._modelCatalogue = deps.modelCatalogue ?? null;
     this._callLedger = deps.callLedger ?? new CallLedger(this.persistence.db);
-    // Monitoring — one reader per orchestrator, shared by its sessions: the
-    // transport cannot change under a live team, and the closure holds nothing
-    // per-session. SSH sessions read the transcript in the HOST's namespace.
-    this._tailReader =
-      config.agentTransport === 'ssh' ? createSshTailReader(config) : createLocalTailReader();
-    this._rangeReader =
-      config.agentTransport === 'ssh' ? createSshRangeReader(config) : createLocalRangeReader();
-    this._rolloutLister =
-      config.agentTransport === 'ssh'
-        ? createSshRolloutLister(config)
-        : createLocalRolloutLister();
+    this._execHosts = deps.execHosts ?? new ExecHostRegistry(config);
     // Phase 8 — write-through mailbox: every push/markDelivered routes to
     // SQLite via the hook below. Constructed AFTER persistence is set.
     // The hook impl is provided by mailbox-persistence.ts to keep the DB
@@ -572,29 +593,72 @@ export class Orchestrator {
   }
 
   /**
-   * Build the per-session SSH transport bundle from the orchestrator's Config.
-   * Returns `null` for `agentTransport=local`. Centralised so all three Session
-   * construction sites (`start`, `resume`, `addWorker`) stay in sync.
+   * The exec host a new session runs on. Lot 1: always the built-in host (the
+   * resolution `session > team > role > builtin` and its persistence arrive in
+   * Lot 2). Throws `ExecHostConfigError` on an incomplete ssh config — the
+   * session is NOT built, rather than silently built as a local one.
    */
-  private _sshTransportBundle(): SessionSshTransport | null {
-    if (this.config.agentTransport !== 'ssh') return null;
-    if (
-      !this.config.sshTarget ||
-      !this.config.hostDataDir ||
-      !this.config.hostWorkspaceRoot
-    ) {
-      return null;
-    }
+  private _hostForSession(): ExecHost {
+    return requireAgentExecHost(this._execHosts.builtin);
+  }
+
+  /**
+   * Everything a `Session` takes from its exec host, in `SessionInit` shape.
+   * Centralised so the three Session construction sites (`start`, `resume`,
+   * `addWorker`) stay in sync — it replaces `_sshTransportBundle()`, which
+   * returned `null` (= spawn locally) when the ssh config was incomplete.
+   *
+   * For the built-in host every value is the `Config` field it replaces, so
+   * the spawn is byte-identical (`exec-hosts/builtin-freeze.test.ts`).
+   */
+  private _transportFor(host: ExecHost): Pick<
+    SessionInit,
+    | 'execHost'
+    | 'mcpRuntimeDir'
+    | 'mcpHost'
+    | 'mcpPort'
+    | 'hookUrl'
+    | 'runtimeRoot'
+    | 'sourceDir'
+    | 'siblingSource'
+  > {
+    const runtime = sessionRuntimeFor(host);
+    const mcp = mcpEndpointFor(host);
     return {
-      sshTarget: this.config.sshTarget,
-      sshKey: this.config.sshKey,
-      sshPort: this.config.sshPort,
-      dataDir: this.config.dataDir,
-      hostDataDir: this.config.hostDataDir,
-      hostClaudeDir: this.config.hostClaudeDir,
-      workspaceRoot: this.config.workspaceRoot,
-      hostWorkspaceRoot: this.config.hostWorkspaceRoot,
+      execHost: host,
+      // Per-session runtime roots: where the server writes this session's
+      // config dir, mcp.json and secret env file.
+      mcpRuntimeDir: runtime.mcpRuntimeDir,
+      runtimeRoot: runtime.claudeRuntimeDir,
+      sourceDir: runtime.claudeSourceDir,
+      siblingSource: runtime.claudeJsonSource,
+      // MCP server is hardcoded to loopback (plan §14). The host string is
+      // intentionally not configurable — only the port is.
+      mcpHost: mcp.host,
+      mcpPort: mcp.port,
+      hookUrl: hookUrlFor(host),
     };
+  }
+
+  /** The transcript readers for sessions on `host` (see `_readersByHost`). */
+  private _readersFor(host: ExecHost): TranscriptReaders {
+    let readers = this._readersByHost.get(host.id);
+    if (!readers) {
+      // SSH sessions read the transcript in the HOST's namespace.
+      readers = isSshExecHost(host)
+        ? {
+            readTail: createSshTailReader(host),
+            readRange: createSshRangeReader(host),
+            listRollouts: createSshRolloutLister(host),
+          }
+        : {
+            readTail: createLocalTailReader(),
+            readRange: createLocalRangeReader(),
+            listRollouts: createLocalRolloutLister(),
+          };
+      this._readersByHost.set(host.id, readers);
+    }
+    return readers;
   }
 
   /**
@@ -681,6 +745,9 @@ export class Orchestrator {
       features: this._features?.() ?? null,
     });
 
+    // Resolved before the Session is built: an unusable host throws here.
+    const host = this._hostForSession();
+    const transport = this._transportFor(host);
     const lead = new Session({
       id: sessionId,
       orchestratorId: this.id,
@@ -697,11 +764,9 @@ export class Orchestrator {
       // id → adapter resolution lives here; `Session` only ever sees objects.
       provider,
       logsDir: this.config.logsDir,
-      mcpRuntimeDir: this.config.mcpRuntimeDir,
-      // MCP server is hardcoded to loopback (plan §14). The host string
-      // here is intentionally not configurable — only the port is.
-      mcpHost: '127.0.0.1',
-      mcpPort: this.config.mcpPort,
+      // Runtime roots, MCP endpoint and hook URL — all from the session's exec
+      // host (`_transportFor`).
+      ...transport,
       skipSpawn: opts.skipSpawn,
       agentProcessOverride: opts.agentProcessOverride,
       onStateChange: (s, force) => this._onSessionState(s, force),
@@ -721,12 +786,7 @@ export class Orchestrator {
       // hookToken + main HTTP port so the hook command can POST back.
       hookToken: this.config.hookToken,
       mainHttpPort: this.config.port,
-      hookUrl: this.config.hookUrl,
-      runtimeRoot: this.config.claudeRuntimeDir,
-      sourceDir: this.config.claudeSourceDir,
-      siblingSource: this.config.claudeJsonSource,
-      sshTransport: this._sshTransportBundle(),
-      contextUsage: this._contextUsageWiring(provider, leadModel),
+      contextUsage: this._contextUsageWiring(provider, leadModel, host),
     });
 
     this._leadSessionId = lead.id;
@@ -839,6 +899,8 @@ export class Orchestrator {
       features: this._features?.() ?? null,
     });
 
+    const host = this._hostForSession();
+    const transport = this._transportFor(host);
     const lead = new Session({
       id: leadRow.id,
       startedAt: leadRow.started_at,
@@ -862,9 +924,7 @@ export class Orchestrator {
       permissionMode: resolved.permissionMode,
       provider,
       logsDir: this.config.logsDir,
-      mcpRuntimeDir: this.config.mcpRuntimeDir,
-      mcpHost: '127.0.0.1',
-      mcpPort: this.config.mcpPort,
+      ...transport,
       onStateChange: (s, force) => this._onSessionState(s, force),
       onContextReset: (s, cmd) => this._onSessionContextReset(s, cmd),
       // docs/auto-compact.md D1/D2 — the task boundary of this agent.
@@ -878,12 +938,7 @@ export class Orchestrator {
       continueAfterCompact: this.config.continueAfterCompact === true,
       hookToken: this.config.hookToken,
       mainHttpPort: this.config.port,
-      hookUrl: this.config.hookUrl,
-      runtimeRoot: this.config.claudeRuntimeDir,
-      sourceDir: this.config.claudeSourceDir,
-      siblingSource: this.config.claudeJsonSource,
-      sshTransport: this._sshTransportBundle(),
-      contextUsage: this._contextUsageWiring(provider, resolved.model),
+      contextUsage: this._contextUsageWiring(provider, resolved.model, host),
     });
 
     this._leadSessionId = lead.id;
@@ -1036,6 +1091,8 @@ export class Orchestrator {
       features: this._features?.() ?? null,
     });
 
+    const host = this._hostForSession();
+    const transport = this._transportFor(host);
     const worker = new Session({
       id: sessionId,
       startedAt: spec.startedAt,
@@ -1056,9 +1113,7 @@ export class Orchestrator {
       permissionMode,
       provider,
       logsDir: this.config.logsDir,
-      mcpRuntimeDir: this.config.mcpRuntimeDir,
-      mcpHost: '127.0.0.1',
-      mcpPort: this.config.mcpPort,
+      ...transport,
       skipSpawn: spec.skipSpawn,
       agentProcessOverride: spec.agentProcessOverride,
       onStateChange: (s, force) => this._onSessionState(s, force),
@@ -1074,12 +1129,7 @@ export class Orchestrator {
       continueAfterCompact: this.config.continueAfterCompact === true,
       hookToken: this.config.hookToken,
       mainHttpPort: this.config.port,
-      hookUrl: this.config.hookUrl,
-      runtimeRoot: this.config.claudeRuntimeDir,
-      sourceDir: this.config.claudeSourceDir,
-      siblingSource: this.config.claudeJsonSource,
-      sshTransport: this._sshTransportBundle(),
-      contextUsage: this._contextUsageWiring(provider, model),
+      contextUsage: this._contextUsageWiring(provider, model, host),
     });
 
     this.sessions.set(worker.id, worker);

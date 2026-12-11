@@ -14,6 +14,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { toHostPath } from '../orchestrator/path-translate.js';
+import { pathMapperFor, type ExecHost } from '../exec-hosts/index.js';
 import { withModule } from '../../logger.js';
 
 const log = withModule('skills.assets');
@@ -35,9 +36,19 @@ function destDir(workspaceRoot: string, name: string): string {
 /**
  * Agent-facing base path for a skill's assets. Container path locally; under SSH
  * the workspace bind-mount is translated to its host equivalent.
+ *
+ * `host`: the exec host of the agents the path is announced to — its workspace
+ * mapping wins. Absent ⇒ the built-in host's mapping, read from `config`
+ * (today's only caller, the role activation notice, addresses every agent of a
+ * role and they all run on the built-in host until exec hosts Lot 2).
  */
-export function skillAssetsBasePath(config: SkillAssetsConfig, name: string): string {
+export function skillAssetsBasePath(
+  config: SkillAssetsConfig,
+  name: string,
+  host?: ExecHost,
+): string {
   const containerPath = destDir(config.workspaceRoot, name);
+  if (host) return pathMapperFor(host).workspace(containerPath);
   if (config.agentTransport === 'ssh' && config.hostWorkspaceRoot) {
     return toHostPath({
       containerPath,

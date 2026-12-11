@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import type { Config } from '../../config.js';
 import { shellQuote } from '../orchestrator/agent-process.js';
 import { buildSshBaseArgs } from '../orchestrator/ssh-exec.js';
+import { builtinExecHost } from '../exec-hosts/index.js';
 import { CLAUDE_PROVIDER } from '../providers/claude.js';
 import { withModule } from '../../logger.js';
 
@@ -51,7 +52,8 @@ function buildSshArgs(config: Config): string[] {
   // Shared connection-option prefix (ControlMaster mux, key, port, target),
   // then this path's own remote command. No PTY (plain exec channel).
   return [
-    ...buildSshBaseArgs(config),
+    // Instance-level: always the BUILT-IN exec host.
+    ...buildSshBaseArgs(builtinExecHost(config)),
     `bash -lc ${shellQuote(`claude -p --model ${model} --output-format text`)}`,
   ];
 }

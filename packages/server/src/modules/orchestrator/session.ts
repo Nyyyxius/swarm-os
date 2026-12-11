@@ -13,7 +13,11 @@ import {
 import { eventBus } from '../../events.js';
 import { withModule } from '../../logger.js';
 import type { EffortLevel, PermissionMode } from '../../config.js';
-import { toHostPath as toHostPathHelper } from './path-translate.js';
+import {
+  isSshExecHost,
+  pathMapperFor,
+  type ExecHost,
+} from '../exec-hosts/index.js';
 import { sessionDirFor } from './mcp-config.js';
 import {
   ContextUsageTracker,
@@ -36,7 +40,6 @@ import { CodexRolloutSource, createLocalRolloutLister } from './context-usage-co
 import { OpencodeControlPlaneSource } from './context-usage-opencode.js';
 import { CLAUDE_PROVIDER } from '../providers/claude.js';
 import {
-  IDENTITY_PATH_MAPPER,
   type AgentPathMapper,
   type AgentProvider,
   type ContextResetCommand,
@@ -50,33 +53,6 @@ import {
  * module's historical public surface.
  */
 export { buildClaudeArgs } from '../providers/claude.js';
-
-/**
- * SSH transport bundle passed to a Session. When set, the session opens
- * `ssh -tt <sshTarget>` and runs the host's claude binary instead of the
- * container's. See `SshAgentProcess` for the runtime semantics.
- *
- * `hostDataDir` is needed for two things: (1) translating
- * `<claudeRuntimeDir>/sessions/<id>/` (a container path) into a host path for
- * `CLAUDE_CONFIG_DIR`; (2) same for the per-session `--mcp-config=<path>`.
- * `hostClaudeDir` is where the per-session symlinks point (the host's real
- * `~/.claude/.credentials.json`, etc.).
- */
-export interface SessionSshTransport {
-  sshTarget: string;
-  sshKey: string;
-  sshPort: number;
-  /** Container's `dataDir` (e.g. `/data`) — used for the path-translate. */
-  dataDir: string;
-  /** Host-side path matching `dataDir`. */
-  hostDataDir: string;
-  /** Host-side `~/.claude` path the symlinks point at. */
-  hostClaudeDir: string;
-  /** Container's `workspaceRoot` (e.g. `/workspace`). */
-  workspaceRoot: string;
-  /** Host-side path matching `workspaceRoot`. */
-  hostWorkspaceRoot: string;
-}
 
 const log = withModule('session');
 
@@ -456,13 +432,24 @@ export interface SessionInit {
    */
   siblingSource?: string | null;
   /**
-   * SSH transport bundle. When provided, the session spawns `claude` on the
-   * remote host via `ssh -tt` instead of locally via `node-pty`. Required
-   * paths inside the session (CLAUDE_CONFIG_DIR, --mcp-config, symlink
-   * targets) are translated to host paths via this bundle. When omitted,
-   * the session uses the local `PtyAgentProcess` (default).
+   * The exec host this agent runs on (docs/internal/plans/plan_exec_hosts.md).
+   * Replaces the old `sshTransport` bundle: everything per-session that used to
+   * come from the GLOBAL transport now comes from here —
+   *
+   *   - `kind: 'ssh'` ⇒ the agent is spawned with `ssh -tt` on `host.ssh`
+   *     (`SshAgentProcess`); `local` (or absent) ⇒ `PtyAgentProcess`;
+   *   - the container → agent path mapper (`pathMapperFor`);
+   *   - the host-side state dirs and gemini auth type handed to the adapter.
+   *
+   * The runtime roots (`runtimeRoot`, `mcpRuntimeDir`, `sourceDir`,
+   * `siblingSource`) and the callback endpoints (`hookUrl`, `mcpHost`,
+   * `mcpPort`) stay separate fields: the Orchestrator fills them FROM this host
+   * (`Orchestrator._transportFor`), and unit tests set them directly.
+   *
+   * Absent / `null` = a local agent with the adapters' construction-time host
+   * dirs — exactly what a Session built without a transport always was.
    */
-  sshTransport?: SessionSshTransport | null;
+  execHost?: ExecHost | null;
   /**
    * Monitoring (docs/monitoring-agents.md, Lot 2) — TTL, model limit resolver
    * and bounded tail reader for the context-usage tracker. Built by
@@ -705,14 +692,15 @@ export class Session extends EventEmitter {
    * url and a control-plane password.
    */
   private _remoteEnvFile: string | null = null;
-  private readonly sshTransport: SessionSshTransport | null;
+  /** See `SessionInit.execHost`. `null` = local, with the adapters' own host dirs. */
+  private readonly execHost: ExecHost | null;
   /**
    * Adapter that knows how to configure, launch and talk to this agent's CLI.
    * Everything claude-specific used to be inlined here; it now lives behind
    * this object (`modules/providers/`).
    */
   private readonly provider: AgentProvider;
-  /** Container → agent path translation, built once from `sshTransport`. */
+  /** Container → agent path translation, built once from `execHost`. */
   private readonly _paths: AgentPathMapper;
   /**
    * Monitoring — context-usage wiring and the ONE tracker it builds.
@@ -950,11 +938,11 @@ export class Session extends EventEmitter {
     this._reportedCostUsd =
       typeof costSeed === 'number' && Number.isFinite(costSeed) && costSeed > 0 ? costSeed : 0;
     this.mcpRuntimeDir = init.mcpRuntimeDir;
-    this.sshTransport = init.sshTransport ?? null;
+    this.execHost = init.execHost ?? null;
     // Pre-multi-provider callsites pass nothing and get the built-in claude
     // adapter — the exact code path that used to be hard-wired here.
     this.provider = init.provider ?? CLAUDE_PROVIDER;
-    this._paths = this._buildPathMapper();
+    this._paths = pathMapperFor(this.execHost);
     this._contextUsageWiring = init.contextUsage ?? null;
     this._onStateChange = init.onStateChange ?? null;
     this._onContextReset = init.onContextReset ?? null;
@@ -976,7 +964,7 @@ export class Session extends EventEmitter {
       sessionId: this.id,
       orchestratorId: this.orchestratorId,
       cwd: this.cwd,
-      transport: this.sshTransport ? 'ssh' : 'local',
+      transport: isSshExecHost(this.execHost) ? 'ssh' : 'local',
       paths: this._paths,
       preamble: init.preamble,
       hookToken: init.hookToken,
@@ -985,7 +973,14 @@ export class Session extends EventEmitter {
       runtimeRoot: init.runtimeRoot,
       sourceDir: init.sourceDir,
       siblingSource: init.siblingSource,
-      hostSharedDir: this.sshTransport?.hostClaudeDir ?? null,
+      // claude's root travels only under ssh, as it always has: locally the
+      // adapter links from the runtime root, never from a host dir.
+      hostSharedDir: isSshExecHost(this.execHost) ? (this.execHost.dirs.claude ?? null) : null,
+      // The OTHER adapters' roots and gemini's auth type, from the session's
+      // host. Absent host ⇒ `undefined` ⇒ each adapter keeps the value it was
+      // constructed with (see `SessionConfigRequest.hostStateDirs`).
+      hostStateDirs: this.execHost?.dirs,
+      geminiAuthType: this.execHost ? this.execHost.geminiAuthType : undefined,
     });
     this._sessionConfigDir = prepared.configDir;
     this._sessionCleanupPaths = prepared.cleanupPaths;
@@ -1030,27 +1025,6 @@ export class Session extends EventEmitter {
    */
   get providerCapabilities(): ProviderCapabilities {
     return this.provider.capabilities;
-  }
-
-  /**
-   * Container path → agent-visible path. Identity in local transport; under
-   * SSH the agent runs in the host's namespace, so anything we hand it must
-   * already be translated. Two roots because `dataDir` and `workspaceRoot`
-   * are independent bind mounts.
-   */
-  private _buildPathMapper(): AgentPathMapper {
-    const t = this.sshTransport;
-    if (!t) return IDENTITY_PATH_MAPPER;
-    return {
-      data: (containerPath) =>
-        toHostPathHelper({ containerPath, dataDir: t.dataDir, hostDataDir: t.hostDataDir }),
-      workspace: (containerPath) =>
-        toHostPathHelper({
-          containerPath,
-          dataDir: t.workspaceRoot,
-          hostDataDir: t.hostWorkspaceRoot,
-        }),
-    };
   }
 
   // --- Public API --------------------------------------------------------
@@ -1200,7 +1174,7 @@ export class Session extends EventEmitter {
         // `SshAgentProcess` only sets up a REVERSE forward (`-R`, for MCP).
         // Reaching it needs `ssh -L` — the same gap as the `/event` consumer
         // (opencode.ts:868-871). No source, no tracker, `—`. Never an error.
-        if (this.sshTransport !== null) return null;
+        if (isSshExecHost(this.execHost)) return null;
         const provider = this.provider;
         if (typeof provider.controlPlane !== 'function') return null;
         const configDir = this._sessionConfigDir;
@@ -2737,17 +2711,17 @@ export class Session extends EventEmitter {
         // cwd is validated against workspaceRoot at API ingress (so always
         // starts with `<workspaceRoot>/` or equals it).
         const agentCwd = this._paths.workspace(this.cwd);
-        if (this.sshTransport) {
-          const t = this.sshTransport;
+        if (isSshExecHost(this.execHost)) {
+          const t = this.execHost.ssh;
           // `secretEnv` must NOT reach the remote command line: `ps` on the host
           // is world-readable. Write it to a 0600 file the remote shell sources
           // instead. Providers that declare no secret get `null` here and the
           // emitted command is byte for byte the historical one.
           const envFile = this._writeSecretEnvFile(spawn.secretEnv);
           agent = new SshAgentProcess({
-            sshTarget: t.sshTarget,
-            sshKey: t.sshKey,
-            sshPort: t.sshPort,
+            sshTarget: t.target,
+            sshKey: t.keyPath,
+            sshPort: t.port,
             remoteCwd: agentCwd,
             remoteEnv: spawn.env,
             ...(envFile ? { remoteEnvFile: this._paths.data(envFile) } : {}),

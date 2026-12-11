@@ -24,6 +24,7 @@
  */
 
 import type { AgentTransport, Config, EffortLevel, PermissionMode } from '../../config.js';
+import type { ExecHost, ExecHostDirs } from '../exec-hosts/index.js';
 
 /**
  * Identifier of a provider — `'claude'` today, `'codex' | 'gemini' |
@@ -221,15 +222,35 @@ export interface SessionConfigRequest {
   siblingSource?: string | null | undefined;
   /**
    * Host-side shared state dir the per-session symlinks point at under SSH.
-   * Carries `config.hostClaudeDir` — it is the CLAUDE root and nothing else.
+   * Carries the session host's `dirs.claude` (`config.hostClaudeDir` for the
+   * built-in host), and only under SSH (`null` locally, as it always was) — it
+   * is the CLAUDE root and nothing else.
    *
    * Other adapters must NOT read it: codex/gemini/opencode take their own root
-   * from `config.hostCodexDir` / `hostGeminiDir` / `hostOpencodeDir`, captured
-   * at construction (`createBuiltinProviderRegistry(config)`). Symlinking a
-   * codex session's `auth.json` into `~/.claude` would produce an agent that
-   * starts, shows no error, and is not authenticated.
+   * from `hostStateDirs` below. Symlinking a codex session's `auth.json` into
+   * `~/.claude` would produce an agent that starts, shows no error, and is not
+   * authenticated.
    */
   hostSharedDir?: string | null | undefined;
+  /**
+   * Host-side state dirs of every built-in CLI ON THE SESSION'S EXEC HOST
+   * (docs/internal/plans/plan_exec_hosts.md §4.6). Each adapter reads its own
+   * entry (`codex`, `gemini`, `opencode`).
+   *
+   * Used to be captured at adapter construction from the global config — one
+   * value for every session, which cannot be right once two sessions run on two
+   * machines. An adapter still holds its construction-time value, but only as
+   * the fallback when the request (or its entry) is `undefined` — a request
+   * that carries no host, or a host built from a partial config (unit tests,
+   * embedders). A present entry wins, even `null`.
+   */
+  hostStateDirs?: ExecHostDirs | undefined;
+  /**
+   * gemini's pinned `security.auth.selectedType` for the session's host
+   * (`config.geminiAuthType` for the built-in host). Same fallback rule as
+   * `hostStateDirs`: `undefined` ⇒ the adapter's construction-time value.
+   */
+  geminiAuthType?: string | null | undefined;
 }
 
 export interface SessionConfigResult {
@@ -380,6 +401,11 @@ export interface ProviderAvailability {
 export interface ProviderProbeContext {
   transport: AgentTransport;
   config: Config;
+  /**
+   * The exec host the probe is about. Absent ⇒ the built-in host synthesised
+   * from `config` (exactly what the probe read before exec hosts existed).
+   */
+  host?: ExecHost | undefined;
   /** Wall-clock budget for the probe. The cache passes its own. */
   timeoutMs?: number;
 }

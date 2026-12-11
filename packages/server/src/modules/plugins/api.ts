@@ -67,6 +67,7 @@ import {
   HOST_EXEC_MAX_OUTPUT_BYTES,
   HOST_JOB_MAX_TAIL_BYTES,
 } from '../orchestrator/ssh-exec.js';
+import { builtinExecHost } from '../exec-hosts/index.js';
 import {
   type SwarmPluginApi,
   type PluginCapability,
@@ -743,7 +744,8 @@ export function buildPluginApi(
         // out-of-bounds timeout/output) is the plugin's error (rejected), not a
         // silent no-op. `hostExec` gates the transport (rejects under `local`).
         const parsed = hostExecSchema.parse(input);
-        return await hostExec(need(deps.config, 'host'), parsed);
+        // Plugin host-exec is instance-level: always the BUILT-IN exec host.
+        return await hostExec(builtinExecHost(need(deps.config, 'host')), parsed);
       },
       async spawnJob(input) {
         requireCap('host-exec');

@@ -20,6 +20,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { hostExec } from '../orchestrator/ssh-exec.js';
+import { isSshExecHost, tryBuiltinExecHost } from '../exec-hosts/index.js';
 import type { ProviderAvailability, ProviderProbeContext } from './types.js';
 
 /** Default budget for one probe. The cache's own deadline is what bounds a request. */
@@ -50,28 +51,32 @@ export async function probeCliBinary(opts: ProbeCliOptions): Promise<ProviderAva
   const timeoutMs = opts.timeoutMs ?? PROBE_DEFAULT_TIMEOUT_MS;
 
   if (opts.transport === 'ssh') {
-    if (opts.config.agentTransport !== 'ssh' || !opts.config.sshTarget) {
+    // The host the question is about: the one the caller named, else the
+    // built-in host — never "whatever the global transport says".
+    const host = opts.host ?? tryBuiltinExecHost(opts.config);
+    if (!isSshExecHost(host)) {
       return {
         available: false,
         reason: 'ssh transport requested but SWARM_OS_SSH_TARGET is not configured',
       };
     }
+    const where = host.ssh.target;
     try {
-      const res = await hostExec(opts.config, {
+      const res = await hostExec(host, {
         argv: [opts.binary, ...args],
         timeoutMs,
       });
       if (res.timedOut) {
         return {
           available: false,
-          reason: `\`${opts.binary} ${args.join(' ')}\` timed out after ${timeoutMs} ms on ${opts.config.sshTarget}`,
+          reason: `\`${opts.binary} ${args.join(' ')}\` timed out after ${timeoutMs} ms on ${where}`,
         };
       }
       if (res.code !== 0) {
         const detail = firstLine(res.stderr) ?? firstLine(res.stdout) ?? `exit ${res.code}`;
         return {
           available: false,
-          reason: `\`${opts.binary}\` not usable on ${opts.config.sshTarget}: ${detail}`,
+          reason: `\`${opts.binary}\` not usable on ${where}: ${detail}`,
         };
       }
       const version = firstLine(res.stdout) ?? firstLine(res.stderr);

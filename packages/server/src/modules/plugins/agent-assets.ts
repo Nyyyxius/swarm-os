@@ -16,6 +16,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { toHostPath } from '../orchestrator/path-translate.js';
+import { pathMapperFor, type ExecHost } from '../exec-hosts/index.js';
 import { withModule } from '../../logger.js';
 
 const log = withModule('plugins.agent-assets');
@@ -40,8 +41,17 @@ function destDir(config: AgentAssetsConfig, name: string): string {
  * SSH the workspace bind-mount is translated to its host equivalent so the
  * remote claude resolves it in its own namespace.
  */
-export function agentAssetsBasePath(config: AgentAssetsConfig, name: string): string {
+export function agentAssetsBasePath(
+  config: AgentAssetsConfig,
+  name: string,
+  host?: ExecHost,
+): string {
   const containerPath = destDir(config, name);
+  // `host`: the exec host of the agents the path is handed to — its workspace
+  // mapping wins. Absent ⇒ the built-in host's mapping from `config` (plugin
+  // enable is instance-level; every agent runs on the built-in host until exec
+  // hosts Lot 2, which has to announce one path per host).
+  if (host) return pathMapperFor(host).workspace(containerPath);
   if (config.agentTransport === 'ssh' && config.hostWorkspaceRoot) {
     return toHostPath({
       containerPath,

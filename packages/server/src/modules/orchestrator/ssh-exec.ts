@@ -1,13 +1,23 @@
 /**
  * `ssh-exec` — run a one-shot, non-interactive command on the HOST via SSH.
  *
- * Two consumers share this module:
+ * Consumers:
  *   - `ai/improve-via-ssh.ts` (runs `claude -p …` on the host);
- *   - the plugin `api.host.exec` façade (capability `host-exec`).
+ *   - the plugin `api.host.exec` façade (capability `host-exec`);
+ *   - the update runner;
+ *   - the per-session transcript / rollout readers and the provider probes.
+ *
+ * Every primitive takes the `ExecHost` to run on (docs/internal/plans/
+ * plan_exec_hosts.md §4.6) instead of reading the global transport: the
+ * readers and probes are about the host a SESSION runs on. The instance-level
+ * consumers (improve, plugin host jobs, updates) are about the machine
+ * swarm-os is deployed on and pass `builtinExecHost(config)` explicitly — the
+ * host-job helpers below do it themselves, they keep taking a `Config` because
+ * their bookkeeping dir lives under the server's `dataDir`.
  *
  * Both need the SAME connection mechanics as the agent PTY transport
  * (`SshAgentProcess`): the ControlMaster mux, the known-hosts file, the keep-
- * alive probes and the private key / port from `Config`. `buildSshBaseArgs`
+ * alive probes and the private key / port of the exec host. `buildSshBaseArgs`
  * factors those out so there is a single source of truth. Unlike the PTY
  * transport this path uses **no `-tt`** — a plain exec channel with piped
  * stdio, never a remote PTY.
@@ -33,7 +43,11 @@ import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Config } from '../../config.js';
 import { shellQuote } from './agent-process.js';
-import { toHostPath } from './path-translate.js';
+import {
+  builtinExecHost,
+  translatePathForHost,
+  type ExecHost,
+} from '../exec-hosts/index.js';
 
 /** Default per-call wall-clock timeout when the caller omits `timeoutMs`. */
 export const HOST_EXEC_DEFAULT_TIMEOUT_MS = 30_000;
@@ -83,9 +97,14 @@ export interface HostExecDeps {
  * Mirrors `SshAgentProcess`'s option block MINUS the PTY (`-tt`) and the
  * reverse tunnel (only the agent transport needs those).
  */
-export function buildSshBaseArgs(config: Config): string[] {
-  if (!config.sshTarget) throw new Error('sshTarget is null');
-  const muxKey = config.sshTarget.replace(/[^a-zA-Z0-9]/g, '_');
+export function buildSshBaseArgs(host: ExecHost): string[] {
+  if (!host.ssh) throw new Error(`exec host '${host.id}' has no ssh endpoint (sshTarget is null)`);
+  const ssh = host.ssh;
+  // Keyed by TARGET, exactly as `SshAgentProcess` keys it, so a host exec and
+  // an agent PTY share one master. Keying by host id (two hosts, same target,
+  // different key must not share a master — plan §4.4) changes the socket path,
+  // hence the argv; it lands with the explicit master in Lot 2.
+  const muxKey = ssh.target.replace(/[^a-zA-Z0-9]/g, '_');
   return [
     '-o', 'StrictHostKeyChecking=accept-new',
     '-o', 'UserKnownHostsFile=/tmp/swarm-os-known-hosts',
@@ -95,9 +114,9 @@ export function buildSshBaseArgs(config: Config): string[] {
     '-o', `ControlPath=/tmp/swarm-os-ssh-mux-${muxKey}.sock`,
     '-o', 'ControlPersist=600',
     '-o', 'ExitOnForwardFailure=no',
-    '-i', config.sshKey,
-    '-p', String(config.sshPort),
-    config.sshTarget,
+    '-i', ssh.keyPath,
+    '-p', String(ssh.port),
+    ssh.target,
     '--',
   ];
 }
@@ -106,36 +125,15 @@ export function buildSshBaseArgs(config: Config): string[] {
  * Translate a plugin-supplied cwd into a path the HOST shell can resolve. A
  * plugin runs in-process (container namespace) and naturally thinks in
  * container paths, but the remote shell resolves everything in the host
- * namespace. We reuse `toHostPath` as a prefix-replacer — exactly as
- * `session.ts` does for the agent cwd:
+ * namespace. Same prefix rule as the agent cwd:
  *   - under `workspaceRoot` (`/workspace`) → `hostWorkspaceRoot`;
  *   - under `dataDir` (`/data`)            → `hostDataDir`;
  *   - anything else is assumed to be a host-native path and passed through.
- * In `ssh` transport `hostWorkspaceRoot`/`hostDataDir` are guaranteed non-null
- * by config validation, so the guards below are belt-and-suspenders.
+ * The rule itself lives in `exec-hosts` (`translatePathForHost`); a `local`
+ * host passes every path through.
  */
-export function translateCwdForHost(config: Config, cwd: string): string {
-  if (
-    config.hostWorkspaceRoot &&
-    (cwd === config.workspaceRoot || cwd.startsWith(config.workspaceRoot + path.sep))
-  ) {
-    return toHostPath({
-      containerPath: cwd,
-      dataDir: config.workspaceRoot,
-      hostDataDir: config.hostWorkspaceRoot,
-    });
-  }
-  if (
-    config.hostDataDir &&
-    (cwd === config.dataDir || cwd.startsWith(config.dataDir + path.sep))
-  ) {
-    return toHostPath({
-      containerPath: cwd,
-      dataDir: config.dataDir,
-      hostDataDir: config.hostDataDir,
-    });
-  }
-  return cwd;
+export function translateCwdForHost(host: ExecHost, cwd: string): string {
+  return translatePathForHost(host, cwd);
 }
 
 export interface RemoteCommandOptions {
@@ -164,14 +162,14 @@ export interface RemoteCommandOptions {
  * mux. `timeout` (`/usr/bin/timeout`) resolves on the sshd default PATH.
  */
 export function buildRemoteCommand(
-  config: Config,
+  host: ExecHost,
   argv: readonly string[],
   opts: RemoteCommandOptions = {},
 ): string {
   const remoteArgv = argv.map((a) => shellQuote(a)).join(' ');
   const inner =
     opts.cwd !== undefined
-      ? `cd ${shellQuote(translateCwdForHost(config, opts.cwd))} && exec ${remoteArgv}`
+      ? `cd ${shellQuote(translateCwdForHost(host, opts.cwd))} && exec ${remoteArgv}`
       : `exec ${remoteArgv}`;
   const bashCmd = `bash -lc ${shellQuote(inner)}`;
   if (opts.timeoutMs === undefined) return bashCmd;
@@ -225,16 +223,17 @@ function makeSink(maxBytes: number): {
  * resolves with `timedOut: true`.
  */
 export async function hostExec(
-  config: Config,
+  host: ExecHost,
   input: HostExecInput,
   deps: HostExecDeps = {},
 ): Promise<HostExecResult> {
-  if (config.agentTransport !== 'ssh') {
+  if (host.kind !== 'ssh') {
     throw new Error(
-      'host-exec requires the ssh agent transport (SWARM_OS_AGENT_TRANSPORT=ssh)',
+      `host-exec requires the ssh agent transport (exec host '${host.id}' is '${host.kind}'; ` +
+        'for the built-in host: SWARM_OS_AGENT_TRANSPORT=ssh)',
     );
   }
-  if (!config.sshTarget) {
+  if (!host.ssh) {
     throw new Error('host-exec requires the ssh agent transport (sshTarget is not configured)');
   }
   if (!Array.isArray(input.argv) || input.argv.length === 0) {
@@ -246,8 +245,8 @@ export async function hostExec(
   const spawnImpl = deps.spawnImpl ?? spawn;
 
   const sshArgs = [
-    ...buildSshBaseArgs(config),
-    buildRemoteCommand(config, input.argv, { cwd: input.cwd, timeoutMs }),
+    ...buildSshBaseArgs(host),
+    buildRemoteCommand(host, input.argv, { cwd: input.cwd, timeoutMs }),
   ];
 
   return await new Promise<HostExecResult>((resolve, reject) => {
@@ -370,13 +369,18 @@ export interface HostJobSpawnInput {
   cwd?: string;
 }
 
-/** Every host-job path requires the ssh transport (there is no host under `local`). */
-function requireHostJobTransport(config: Config): void {
+/**
+ * Every host-job path requires the ssh transport (there is no host under
+ * `local`). Host jobs are an INSTANCE-level facility (plugin `host-exec`, the
+ * update runner): they always run on the built-in host, never on a session's.
+ */
+function requireHostJobHost(config: Config): ExecHost {
   if (config.agentTransport !== 'ssh' || !config.sshTarget) {
     throw new Error(
       'host jobs require the ssh agent transport (SWARM_OS_AGENT_TRANSPORT=ssh)',
     );
   }
+  return builtinExecHost(config);
 }
 
 /**
@@ -486,7 +490,7 @@ export async function spawnHostJob(
   input: HostJobSpawnInput,
   deps: HostExecDeps = {},
 ): Promise<HostJobRef> {
-  requireHostJobTransport(config);
+  const host = requireHostJobHost(config);
   if (!Array.isArray(input.argv) || input.argv.length === 0) {
     throw new Error('spawnJob: argv must be a non-empty array');
   }
@@ -496,12 +500,12 @@ export async function spawnHostJob(
   // file is visible to us the instant the host shell writes it; the launcher's
   // own `mkdir -p` is belt-and-suspenders.
   fs.mkdirSync(dir, { recursive: true });
-  const hostDir = translateCwdForHost(config, dir);
-  const hostCwd = input.cwd !== undefined ? translateCwdForHost(config, input.cwd) : undefined;
+  const hostDir = translateCwdForHost(host, dir);
+  const hostCwd = input.cwd !== undefined ? translateCwdForHost(host, input.cwd) : undefined;
   const launcher = buildHostJobLauncher(hostDir, input.argv, hostCwd);
 
   const res = await hostExec(
-    config,
+    host,
     { argv: ['bash', '-c', launcher], timeoutMs: HOST_JOB_CONTROL_TIMEOUT_MS },
     deps,
   );
@@ -531,7 +535,7 @@ export async function hostJobStatus(
   input: { jobId: string; tailBytes?: number },
   deps: HostExecDeps = {},
 ): Promise<HostJobStatus> {
-  requireHostJobTransport(config);
+  const host = requireHostJobHost(config);
   const dir = containerJobDir(config, pluginName, input.jobId);
   const tail = clampTailBytes(input.tailBytes);
   const stdoutTail = readTail(path.join(dir, 'stdout'), tail);
@@ -550,7 +554,7 @@ export async function hostJobStatus(
   }
   // `kill -0` as a bash builtin (no dependency on a standalone /bin/kill).
   const probe = await hostExec(
-    config,
+    host,
     { argv: ['bash', '-c', `kill -0 ${pid}`], timeoutMs: HOST_JOB_CONTROL_TIMEOUT_MS },
     deps,
   );
@@ -571,7 +575,7 @@ export async function killHostJob(
   input: { jobId: string },
   deps: HostExecDeps = {},
 ): Promise<void> {
-  requireHostJobTransport(config);
+  const host = requireHostJobHost(config);
   const dir = containerJobDir(config, pluginName, input.jobId);
   const pid = readPid(dir);
   if (!Number.isInteger(pid) || pid <= 0) return;
@@ -579,7 +583,7 @@ export async function killHostJob(
     `kill -TERM -${pid} 2>/dev/null; sleep ${HOST_JOB_KILL_GRACE_S}; ` +
     `kill -KILL -${pid} 2>/dev/null; true`;
   await hostExec(
-    config,
+    host,
     { argv: ['bash', '-c', cmd], timeoutMs: HOST_JOB_CONTROL_TIMEOUT_MS },
     deps,
   );

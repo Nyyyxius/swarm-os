@@ -317,6 +317,8 @@ export class CodexProvider implements AgentProvider {
    * one carries claude's root, and pointing codex at it would produce an agent
    * that starts, logs nothing, and is not authenticated.
    *
+   * FALLBACK only: a session carries its exec host's dir in
+   * `SessionConfigRequest.hostStateDirs`, which wins (see `_hostDirFor`).
    * `null` when the registry was built without a Config (unit tests).
    */
   protected readonly hostDir: string | null;
@@ -415,8 +417,15 @@ export class CodexProvider implements AgentProvider {
    * container's own `os.homedir()`, i.e. the namespace the agent shares with us
    * — so there we can stat and skip what is missing.
    */
+  /** The session host's `~/.codex`, or the construction-time one for a hostless request. */
+  private _hostDirFor(req: SessionConfigRequest): string | null {
+    const fromHost = req.hostStateDirs?.codex;
+    return fromHost !== undefined ? fromHost : this.hostDir;
+  }
+
   private _linkSharedState(req: SessionConfigRequest, cfgDir: string): void {
-    if (!this.hostDir) {
+    const hostDir = this._hostDirFor(req);
+    if (!hostDir) {
       log.warn({
         event: 'session.codex_shared_link_skipped',
         sessionId: req.sessionId,
@@ -426,7 +435,7 @@ export class CodexProvider implements AgentProvider {
     }
     const isSsh = req.transport === 'ssh';
     linkSharedState({
-      targetRoot: this.hostDir,
+      targetRoot: hostDir,
       configDir: cfgDir,
       entries: CODEX_SHARED_ENTRIES,
       existsCheck: !isSsh,

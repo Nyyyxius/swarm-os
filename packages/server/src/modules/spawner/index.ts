@@ -37,6 +37,7 @@ import type { SkillFragment } from '../orchestrator/preamble.js';
 import { buildApprovalReplyResolver } from '../approvals/reply.js';
 import { buildApprovalReactionResolver } from '../approvals/reaction.js';
 import { isIdle, pushToLeadInbox, emitMailboxMessage } from '../orchestrator/messaging.js';
+import { ExecHostRegistry } from '../exec-hosts/index.js';
 
 const log = withModule('spawner');
 
@@ -144,6 +145,12 @@ export interface TeamReconciliation {
 export interface SpawnerDeps {
   notifier?: Notifier;
   persistence?: Persistence;
+  /**
+   * Exec hosts — where agents run (docs/internal/plans/plan_exec_hosts.md).
+   * Shared by every team of the process. Omitted ⇒ built from `config`, which
+   * is also all it holds today: the built-in host (Lot 1).
+   */
+  execHosts?: ExecHostRegistry;
   /**
    * Optional — when present the spawner looks up the role attached to the
    * orchestrator init (if any) to (a) build a per-role notifier that wins
@@ -271,6 +278,9 @@ export class Spawner {
    */
   readonly providerAvailability: ProviderAvailabilityCache;
 
+  /** See `SpawnerDeps.execHosts`. Handed to every `Orchestrator`. */
+  readonly execHosts: ExecHostRegistry;
+
   /**
    * The live model catalogue, or `null` when none was wired (every test, and any
    * deployment running with the kill switch). Read by `GET /providers` only.
@@ -318,6 +328,7 @@ export class Spawner {
     this.discordBotPool = deps.discordBotPool ?? null;
     this.connectorRegistry = deps.connectorRegistry ?? null;
     this.providerRegistry = deps.providerRegistry ?? createBuiltinProviderRegistry(config);
+    this.execHosts = deps.execHosts ?? new ExecHostRegistry(config);
     this.pluginTools = deps.pluginTools ?? null;
     this.features = deps.features ?? null;
     this.providerAvailability = new ProviderAvailabilityCache({
@@ -534,6 +545,7 @@ export class Spawner {
       notifier: effectiveNotifier,
       persistence: this.persistence,
       providerRegistry: this.providerRegistry,
+      execHosts: this.execHosts,
       // Monitoring — model context limits for the context-usage gauges.
       modelCatalogue: this.modelCatalogue,
       callLedger: this.callLedger,
@@ -1165,6 +1177,7 @@ export class Spawner {
         notifier: effectiveNotifier,
         persistence: this.persistence,
         providerRegistry: this.providerRegistry,
+        execHosts: this.execHosts,
         modelCatalogue: this.modelCatalogue,
         callLedger: this.callLedger,
         onHideRequested: (id) => this.hideOrchestrator(id),

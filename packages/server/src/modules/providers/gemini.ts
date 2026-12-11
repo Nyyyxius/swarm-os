@@ -72,6 +72,7 @@ import * as path from 'node:path';
 import { withModule } from '../../logger.js';
 import type { Config, EffortLevel, PermissionMode } from '../../config.js';
 import { hostExec as nodeHostExec } from '../orchestrator/ssh-exec.js';
+import { isSshExecHost, tryBuiltinExecHost, type ExecHost } from '../exec-hosts/index.js';
 import {
   buildNotificationHookCommand,
   linkSharedState,
@@ -454,7 +455,7 @@ export type ProbeSpawnSync = (
 
 /** Narrow shape of `ssh-exec.hostExec` the SSH probe needs. */
 export type ProbeHostExec = (
-  config: Config,
+  host: ExecHost,
   input: { argv: string[]; timeoutMs?: number },
 ) => Promise<{
   code: number | null;
@@ -494,6 +495,11 @@ export class GeminiProvider implements AgentProvider {
   protected readonly hostDir: string | null;
 
   /**
+   * FALLBACKS, like `hostDir` above: a session carries its exec host's values
+   * in `SessionConfigRequest.hostStateDirs` / `.geminiAuthType`, which win (see
+   * `_hostDirFor` / `_authTypeOverrideFor`). These construction-time values only
+   * serve a request with no host (unit tests, embedders).
+   *
    * `config.geminiAuthType` — the operator's explicit
    * `security.auth.selectedType`, or `null`. It outranks everything the adapter
    * can infer, because under SSH the adapter can infer nothing (see
@@ -633,8 +639,19 @@ export class GeminiProvider implements AgentProvider {
    * isolated config dir, which matters more (one shared `~/.gemini` would mean
    * one MCP url and one identity for every agent — plan Risk 4).
    */
+  /** The session host's `~/.gemini`, or the construction-time one for a hostless request. */
+  private _hostDirFor(req: SessionConfigRequest): string | null {
+    const fromHost = req.hostStateDirs?.gemini;
+    return fromHost !== undefined ? fromHost : this.hostDir;
+  }
+
+  /** The session host's pinned auth type, or the construction-time one for a hostless request. */
+  private _authTypeOverrideFor(req: SessionConfigRequest): string | null {
+    return req.geminiAuthType !== undefined ? req.geminiAuthType : this.authTypeOverride;
+  }
+
   private _linkSharedState(req: SessionConfigRequest, cfgDir: string): void {
-    const src = this.hostDir;
+    const src = this._hostDirFor(req);
     if (!src) {
       log.warn({
         event: 'session.gemini_shared_dir_missing',
@@ -689,7 +706,8 @@ export class GeminiProvider implements AgentProvider {
    * OAuth prompt in place of the TUI and an agent that looks idle for ever.
    */
   private _selectAuthType(req: SessionConfigRequest, cfgDir: string): string {
-    const override = this.authTypeOverride;
+    const override = this._authTypeOverrideFor(req);
+    const hostDir = this._hostDirFor(req);
     if (override) {
       if (GEMINI_AUTH_TYPES.includes(override)) {
         log.info({
@@ -717,8 +735,8 @@ export class GeminiProvider implements AgentProvider {
         sessionId: req.sessionId,
         selectedType,
         evidence: hasCreds
-          ? `${OAUTH_CREDS_FILE} resolves under ${this.hostDir ?? '(no host dir)'}`
-          : `no readable ${OAUTH_CREDS_FILE} under ${this.hostDir ?? '(no host dir)'}`,
+          ? `${OAUTH_CREDS_FILE} resolves under ${hostDir ?? '(no host dir)'}`
+          : `no readable ${OAUTH_CREDS_FILE} under ${hostDir ?? '(no host dir)'}`,
       });
       return selectedType;
     }
@@ -726,9 +744,9 @@ export class GeminiProvider implements AgentProvider {
       event: 'session.gemini_auth_unverified',
       sessionId: req.sessionId,
       selectedType: GEMINI_SSH_DEFAULT_AUTH_TYPE,
-      hostDir: this.hostDir,
+      hostDir,
       reason:
-        `ssh transport: the container cannot see ${this.hostDir ?? '~/.gemini'} on the host, so ` +
+        `ssh transport: the container cannot see ${hostDir ?? '~/.gemini'} on the host, so ` +
         `whether ${OAUTH_CREDS_FILE} exists there is unknowable. Pinning ` +
         `'${GEMINI_SSH_DEFAULT_AUTH_TYPE}' (a failure that shows up in the PTY) rather than ` +
         "'oauth-personal' (an authorization prompt on a silent PTY, i.e. an agent that looks " +
@@ -1165,26 +1183,29 @@ export class GeminiProvider implements AgentProvider {
     ctx: ProviderProbeContext,
     timeoutMs: number,
   ): Promise<ProviderAvailability> {
-    if (ctx.config.agentTransport !== 'ssh' || !ctx.config.sshTarget) {
+    // Same host resolution as `probeCliBinary`: the named host, else built-in.
+    const host = ctx.host ?? tryBuiltinExecHost(ctx.config);
+    if (!isSshExecHost(host)) {
       return {
         available: false,
         reason: 'ssh transport requested but SWARM_OS_SSH_TARGET is not configured',
       };
     }
-    const res = await this._hostExec(ctx.config, {
+    const where = host.ssh.target;
+    const res = await this._hostExec(host, {
       argv: ['bash', '-c', buildGeminiProbeScript(this.binary)],
       timeoutMs,
     });
     if (res.timedOut) {
       return {
         available: false,
-        reason: `\`${this.binary}\` probe timed out after ${timeoutMs} ms on ${ctx.config.sshTarget}`,
+        reason: `\`${this.binary}\` probe timed out after ${timeoutMs} ms on ${where}`,
       };
     }
     if (res.code === PROBE_EXIT_STAGING) {
       return {
         available: false,
-        reason: `could not stage a throwaway GEMINI_CLI_HOME on ${ctx.config.sshTarget} (probe exit ${res.code})`,
+        reason: `could not stage a throwaway GEMINI_CLI_HOME on ${where} (probe exit ${res.code})`,
       };
     }
     // One merged stream comes back; the markers say which invocation each part
@@ -1198,7 +1219,7 @@ export class GeminiProvider implements AgentProvider {
       code: res.code,
       versionOut: `${versionOut}\n${res.stderr}`,
       readOut: complete ? res.stdout.slice(begin + GEMINI_PROBE_READ_BEGIN.length, end) : null,
-      where: ctx.config.sshTarget,
+      where,
     });
   }
 

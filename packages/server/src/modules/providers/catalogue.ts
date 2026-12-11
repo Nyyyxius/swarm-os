@@ -51,6 +51,7 @@ import * as path from 'node:path';
 import { withModule } from '../../logger.js';
 import type { AgentTransport, Config } from '../../config.js';
 import { hostExec as nodeHostExec } from '../orchestrator/ssh-exec.js';
+import { builtinExecHost, type ExecHost } from '../exec-hosts/index.js';
 import { raceDeadline } from './availability.js';
 import { BUILTIN_PROVIDER_DEFAULT_FAMILIES, type BuiltinProviderId } from './ids.js';
 import type { ProviderModel } from './types.js';
@@ -748,7 +749,7 @@ export function estimateTokenCostUsd(
 
 /** Narrow shape of `ssh-exec.hostExec` this module needs. Mirrors `ProbeHostExec`. */
 export type CatalogueHostExec = (
-  config: Config,
+  host: ExecHost,
   input: { argv: string[]; timeoutMs?: number; maxOutputBytes?: number },
 ) => Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }>;
 
@@ -761,6 +762,13 @@ export interface ModelCatalogueOptions {
   config?: Config | null;
   /** Overrides `config.agentTransport` (tests). */
   transport?: AgentTransport;
+  /**
+   * The exec host whose `~/.codex/models_cache.json` feeds the codex view.
+   * Absent ⇒ the built-in host, built from `config` at read time. One catalogue
+   * reads ONE host's cache; with only the built-in host (exec hosts Lot 1) that
+   * is exactly the old behaviour. Merging several hosts' caches is Lot 3.
+   */
+  host?: ExecHost;
   /** Overrides the env/`MODEL_CATALOGUE_URL`. `'off'` disables the catalogue. */
   url?: string;
   ttlMs?: number;
@@ -800,6 +808,7 @@ export class ModelCatalogue {
 
   readonly #config: Config | null;
   readonly #transport: AgentTransport | null;
+  readonly #host: ExecHost | null;
   readonly #url: string;
   readonly #ttlMs: number;
   readonly #fetchTimeoutMs: number;
@@ -811,7 +820,8 @@ export class ModelCatalogue {
   constructor(opts: ModelCatalogueOptions = {}) {
     const env = opts.env ?? process.env;
     this.#config = opts.config ?? null;
-    this.#transport = opts.transport ?? opts.config?.agentTransport ?? null;
+    this.#host = opts.host ?? null;
+    this.#transport = opts.transport ?? opts.host?.kind ?? opts.config?.agentTransport ?? null;
     this.#url = opts.url ?? urlFromEnv(env);
     this.#ttlMs = opts.ttlMs ?? ttlFromEnv(env);
     this.#fetchTimeoutMs = opts.fetchTimeoutMs ?? MODEL_CATALOGUE_FETCH_TIMEOUT_MS;
@@ -1061,15 +1071,19 @@ export class ModelCatalogue {
    */
   async #readCodexCache(): Promise<unknown | null> {
     const config = this.#config;
-    if (!config?.hostCodexDir || this.#transport === null) return null;
-    const file = path.join(config.hostCodexDir, CODEX_MODELS_CACHE_FILE);
+    const codexDir = this.#host ? this.#host.dirs.codex : config?.hostCodexDir;
+    if (!codexDir || this.#transport === null) return null;
+    const file = path.join(codexDir, CODEX_MODELS_CACHE_FILE);
     let text: string;
     try {
       if (this.#transport === 'ssh') {
         // The container cannot stat a host path, so the read has to happen over
-        // there. `hostExec` THROWS when the transport is not ssh (`ssh-exec.ts:
-        // 232-239`) — hence the branch rather than a uniform call.
-        const res = await this.#hostExec(config, {
+        // there. `hostExec` THROWS when the host is not ssh — hence the branch
+        // rather than a uniform call. Building the built-in host throws on an
+        // incomplete ssh config; the catch below turns that into "no cache",
+        // which is what the old `hostExec(config)` throw became too.
+        const host = this.#host ?? builtinExecHost(config as Config);
+        const res = await this.#hostExec(host, {
           argv: ['cat', file],
           timeoutMs: CODEX_CACHE_READ_TIMEOUT_MS,
         });

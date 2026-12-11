@@ -105,7 +105,9 @@ import {
 import { IDENTITY_PATH_MAPPER, type AgentPathMapper, type PreparedSpawn } from './types.js';
 import { toHostPath } from '../orchestrator/path-translate.js';
 import { FakeAgentProcess } from '../orchestrator/agent-process.js';
-import { Session, type SessionSshTransport } from '../orchestrator/session.js';
+import { Session } from '../orchestrator/session.js';
+import { builtinExecHost, type ExecHost } from '../exec-hosts/index.js';
+import type { Config } from '../../config.js';
 
 const KEY = 'sk-or-v1-TEST-KEY-0123456789';
 const PINNED_PASSWORD = 'PINNED_CONTROL_PASSWORD';
@@ -1066,8 +1068,11 @@ describe('opencode adapter — runtime init', () => {
 // 11. End to end through a real Session
 // ---------------------------------------------------------------------------
 
-function sshBundle(): SessionSshTransport {
-  return {
+function sshBundle(): ExecHost {
+  // The pre-exec-hosts `SessionSshTransport` bundle, field for field, as the
+  // built-in ssh exec host it became (same names: they were Config's).
+  return builtinExecHost({
+    agentTransport: 'ssh',
     sshTarget: 'ubuntu@host.docker.internal',
     sshKey: '/keys/id_ed25519',
     sshPort: 2222,
@@ -1076,7 +1081,7 @@ function sshBundle(): SessionSshTransport {
     hostClaudeDir: '/host/home/.claude',
     workspaceRoot,
     hostWorkspaceRoot: HOST_WORKSPACE_ROOT,
-  };
+  } as unknown as Config);
 }
 
 const openSessions: Session[] = [];
@@ -1120,7 +1125,7 @@ function makeSession(opts: {
     hookToken: 'hook-token-xyz',
     mainHttpPort: 8787,
     agentProcessOverride: opts.agentProcessOverride,
-    sshTransport: opts.ssh ? sshBundle() : null,
+    execHost: opts.ssh ? sshBundle() : null,
   });
   openSessions.push(s);
   return s;

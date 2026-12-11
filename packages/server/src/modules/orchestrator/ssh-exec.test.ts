@@ -22,10 +22,20 @@ import {
   killHostJob,
   HOST_JOBS_SUBDIR,
 } from './ssh-exec.js';
+import { builtinExecHost, type ExecHost } from '../exec-hosts/index.js';
 
 // ---------------------------------------------------------------------------
 // Test fixtures
 // ---------------------------------------------------------------------------
+
+/**
+ * The host-level primitives take an `ExecHost` (exec hosts Lot 1); the
+ * instance-level host-job helpers still take the `Config`. Same fixture either
+ * way: the built-in host synthesised from it.
+ */
+function sshHost(over: Partial<Config> = {}): ExecHost {
+  return builtinExecHost(sshConfig(over));
+}
 
 function sshConfig(over: Partial<Config> = {}): Config {
   return {
@@ -100,7 +110,7 @@ describe('shellQuote', () => {
 
 describe('buildSshBaseArgs', () => {
   it('carries the key, port and target, ends with "--", and allocates NO PTY', () => {
-    const args = buildSshBaseArgs(sshConfig({ sshKey: '/k', sshPort: 2222 }));
+    const args = buildSshBaseArgs(sshHost({ sshKey: '/k', sshPort: 2222 }));
     expect(args).not.toContain('-tt');
     expect(args).toContain('-i');
     expect(args[args.indexOf('-i') + 1]).toBe('/k');
@@ -111,13 +121,13 @@ describe('buildSshBaseArgs', () => {
   });
 
   it('sanitises the mux ControlPath key from the target', () => {
-    const args = buildSshBaseArgs(sshConfig());
+    const args = buildSshBaseArgs(sshHost());
     const cp = args.find((a) => a.startsWith('ControlPath='));
     expect(cp).toBe('ControlPath=/tmp/swarm-os-ssh-mux-ubuntu_host_docker_internal.sock');
   });
 
   it('throws when sshTarget is null', () => {
-    expect(() => buildSshBaseArgs(sshConfig({ sshTarget: null }))).toThrow(/sshTarget/);
+    expect(() => buildSshBaseArgs(sshHost({ sshTarget: null }))).toThrow(/sshTarget/);
   });
 });
 
@@ -127,28 +137,28 @@ describe('buildSshBaseArgs', () => {
 
 describe('translateCwdForHost', () => {
   it('maps a /workspace path to hostWorkspaceRoot', () => {
-    expect(translateCwdForHost(sshConfig(), '/workspace/my-repo')).toBe(
+    expect(translateCwdForHost(sshHost(), '/workspace/my-repo')).toBe(
       '/home/ubuntu/projects/my-repo',
     );
   });
 
   it('maps the workspace root exactly', () => {
-    expect(translateCwdForHost(sshConfig(), '/workspace')).toBe('/home/ubuntu/projects');
+    expect(translateCwdForHost(sshHost(), '/workspace')).toBe('/home/ubuntu/projects');
   });
 
   it('maps a /data path to hostDataDir', () => {
-    expect(translateCwdForHost(sshConfig(), '/data/plugins/x')).toBe(
+    expect(translateCwdForHost(sshHost(), '/data/plugins/x')).toBe(
       '/home/ubuntu/data/plugins/x',
     );
   });
 
   it('passes a host-native path through untouched', () => {
-    expect(translateCwdForHost(sshConfig(), '/etc/nginx')).toBe('/etc/nginx');
+    expect(translateCwdForHost(sshHost(), '/etc/nginx')).toBe('/etc/nginx');
   });
 
   it('does not treat a /workspace-prefixed sibling dir as inside the workspace', () => {
     // `/workspace-other` must NOT be rewritten (only `/workspace` and `/workspace/…`).
-    expect(translateCwdForHost(sshConfig(), '/workspace-other/x')).toBe('/workspace-other/x');
+    expect(translateCwdForHost(sshHost(), '/workspace-other/x')).toBe('/workspace-other/x');
   });
 });
 
@@ -158,32 +168,32 @@ describe('translateCwdForHost', () => {
 
 describe('buildRemoteCommand', () => {
   it('builds a bash -lc exec string with each argv element quoted (no cwd)', () => {
-    const cmd = buildRemoteCommand(sshConfig(), ['echo', 'hi']);
+    const cmd = buildRemoteCommand(sshHost(), ['echo', 'hi']);
     expect(cmd).toBe(`bash -lc ${shellQuote("exec 'echo' 'hi'")}`);
   });
 
   it('prepends a cd to the translated host cwd', () => {
-    const cmd = buildRemoteCommand(sshConfig(), ['git', 'status'], { cwd: '/workspace/repo' });
+    const cmd = buildRemoteCommand(sshHost(), ['git', 'status'], { cwd: '/workspace/repo' });
     expect(cmd).toBe(
       `bash -lc ${shellQuote("cd '/home/ubuntu/projects/repo' && exec 'git' 'status'")}`,
     );
   });
 
   it('wraps in host timeout(1) when timeoutMs is given (ceil to seconds + kill grace)', () => {
-    const cmd = buildRemoteCommand(sshConfig(), ['sleep', '99'], { timeoutMs: 4500 });
+    const cmd = buildRemoteCommand(sshHost(), ['sleep', '99'], { timeoutMs: 4500 });
     // 4500ms → ceil = 5s; --kill-after uses the module grace constant.
     expect(cmd).toBe(`timeout --kill-after=5s 5s bash -lc ${shellQuote("exec 'sleep' '99'")}`);
   });
 
   it('does not wrap in timeout when timeoutMs is omitted (improve-via-ssh path)', () => {
-    const cmd = buildRemoteCommand(sshConfig(), ['echo', 'hi']);
+    const cmd = buildRemoteCommand(sshHost(), ['echo', 'hi']);
     expect(cmd.startsWith('timeout ')).toBe(false);
     expect(cmd).toBe(`bash -lc ${shellQuote("exec 'echo' 'hi'")}`);
   });
 
   it('double-quotes so an argument with spaces/quotes cannot break out of its token', () => {
     const argv = ['printf', '%s', "a b'c"];
-    const cmd = buildRemoteCommand(sshConfig(), argv);
+    const cmd = buildRemoteCommand(sshHost(), argv);
     // Structure: each argv element is shellQuote'd for the inner shell, and the
     // whole inner string is shellQuote'd again for the outer `bash -lc`. (The
     // POSIX-correctness of the quoting itself is covered by the shellQuote suite.)
@@ -196,7 +206,7 @@ describe('buildRemoteCommand', () => {
     // `bash -lc` (standing in for the host login shell) and confirm the program
     // receives the argument verbatim, spaces + single quote intact.
     const nasty = "a b'c$(touch pwned) `id` *";
-    const cmd = buildRemoteCommand(sshConfig(), ['printf', '%s', nasty]);
+    const cmd = buildRemoteCommand(sshHost(), ['printf', '%s', nasty]);
     // Strip the leading `bash -lc ` — ssh would pass the rest to the host shell,
     // which is itself a `bash -lc '<inner>'`. Running it here mirrors that hop.
     // `exec printf` is the LAST thing the (login) shell does, so its output is
@@ -211,7 +221,7 @@ describe('buildRemoteCommand', () => {
     // the host login shell sshd invokes) must reap it in ~1s, proving the remote
     // process does NOT outlive the timeout — the regression the local ssh kill
     // could not prevent through the ControlMaster mux.
-    const cmd = buildRemoteCommand(sshConfig(), ['sleep', '30'], { timeoutMs: 1000 });
+    const cmd = buildRemoteCommand(sshHost(), ['sleep', '30'], { timeoutMs: 1000 });
     const start = Date.now();
     const r = spawnSync('bash', ['-c', cmd]);
     const elapsedMs = Date.now() - start;
@@ -228,19 +238,19 @@ describe('hostExec', () => {
   it('rejects under the local transport with a clear message', async () => {
     const { spawnImpl, calls } = makeSpawn();
     await expect(
-      hostExec(sshConfig({ agentTransport: 'local' }), { argv: ['echo', 'x'] }, { spawnImpl }),
+      hostExec(sshHost({ agentTransport: 'local' }), { argv: ['echo', 'x'] }, { spawnImpl }),
     ).rejects.toThrow(/host-exec requires the ssh agent transport/);
     expect(calls).toHaveLength(0);
   });
 
   it('rejects an empty argv', async () => {
     const { spawnImpl } = makeSpawn();
-    await expect(hostExec(sshConfig(), { argv: [] }, { spawnImpl })).rejects.toThrow(/argv/);
+    await expect(hostExec(sshHost(), { argv: [] }, { spawnImpl })).rejects.toThrow(/argv/);
   });
 
   it('spawns ssh with the base args + remote command and closed stdin', async () => {
     const { spawnImpl, calls, getChild } = makeSpawn();
-    const p = hostExec(sshConfig(), { argv: ['echo', 'hi'] }, { spawnImpl });
+    const p = hostExec(sshHost(), { argv: ['echo', 'hi'] }, { spawnImpl });
     const child = getChild();
     child.stdout.emit('data', Buffer.from('hi\n'));
     child.emit('close', 0);
@@ -250,8 +260,8 @@ describe('hostExec', () => {
     expect(calls[0]!.file).toBe('ssh');
     // The default timeout (30s) is applied and threaded into the remote timeout(1) wrapper.
     const expectedArgs = [
-      ...buildSshBaseArgs(sshConfig()),
-      buildRemoteCommand(sshConfig(), ['echo', 'hi'], { timeoutMs: 30_000 }),
+      ...buildSshBaseArgs(sshHost()),
+      buildRemoteCommand(sshHost(), ['echo', 'hi'], { timeoutMs: 30_000 }),
     ];
     expect(calls[0]!.args).toEqual(expectedArgs);
     // The remote command carries the host timeout(1) guard (regression fix).
@@ -262,7 +272,7 @@ describe('hostExec', () => {
 
   it('resolves (does not reject) on a non-zero exit and captures stderr', async () => {
     const { spawnImpl, getChild } = makeSpawn();
-    const p = hostExec(sshConfig(), { argv: ['false'] }, { spawnImpl });
+    const p = hostExec(sshHost(), { argv: ['false'] }, { spawnImpl });
     const child = getChild();
     child.stderr.emit('data', Buffer.from('boom'));
     child.emit('close', 3);
@@ -274,7 +284,7 @@ describe('hostExec', () => {
 
   it('truncates a stream at maxOutputBytes with a marker', async () => {
     const { spawnImpl, getChild } = makeSpawn();
-    const p = hostExec(sshConfig(), { argv: ['cat'], maxOutputBytes: 5 }, { spawnImpl });
+    const p = hostExec(sshHost(), { argv: ['cat'], maxOutputBytes: 5 }, { spawnImpl });
     const child = getChild();
     child.stdout.emit('data', Buffer.from('abcdefgh'));
     child.emit('close', 0);
@@ -284,7 +294,7 @@ describe('hostExec', () => {
 
   it('kills the ssh process on timeout and reports timedOut with a null code', async () => {
     const { spawnImpl, getChild } = makeSpawn();
-    const p = hostExec(sshConfig(), { argv: ['sleep', '99'], timeoutMs: 20 }, { spawnImpl });
+    const p = hostExec(sshHost(), { argv: ['sleep', '99'], timeoutMs: 20 }, { spawnImpl });
     const child = getChild();
     // Let the 20ms timer fire.
     await new Promise((r) => setTimeout(r, 45));
@@ -298,7 +308,7 @@ describe('hostExec', () => {
 
   it('rejects when the ssh binary fails to spawn', async () => {
     const { spawnImpl, getChild } = makeSpawn();
-    const p = hostExec(sshConfig(), { argv: ['echo'] }, { spawnImpl });
+    const p = hostExec(sshHost(), { argv: ['echo'] }, { spawnImpl });
     getChild().emit('error', new Error('spawn ssh ENOENT'));
     await expect(p).rejects.toThrow(/ENOENT/);
   });

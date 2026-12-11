@@ -517,7 +517,13 @@ describe('deriveCodexCatalogue', () => {
       readFileImpl,
       hostExec,
       env: {},
-      config: { agentTransport: 'ssh', hostCodexDir: '/home/host/.codex' } as Config,
+      // With a target: the read goes through the built-in exec host, which
+      // refuses to exist without one (exec hosts Lot 1).
+      config: {
+        agentTransport: 'ssh',
+        sshTarget: 'ubuntu@host',
+        hostCodexDir: '/home/host/.codex',
+      } as Config,
     });
     await cat.resolve(1_000);
     expect(hostExec).toHaveBeenCalledTimes(1);

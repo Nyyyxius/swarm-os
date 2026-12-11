@@ -13,17 +13,21 @@
  * would make "install the CLI" a two-step operation whose second step is
  * "recreate the container", and nobody would connect the two.
  *
- * Keyed by `(providerId, transport)`. Transport is constant for a given
- * process today (`config.agentTransport`), but the key carries it anyway: an
- * availability verdict is a statement about a CLI *at a location*, and caching
- * a local verdict under an SSH question is exactly the class of bug that makes
- * a provider look installed when it is not.
+ * Keyed by `(providerId, exec host id, transport)`. An availability verdict is
+ * a statement about a CLI *at a location*, and caching a local verdict under an
+ * SSH question — or one host's verdict under another host's question — is
+ * exactly the class of bug that makes a provider look installed when it is not.
+ * One cache answers for ONE exec host (`opts.host`, default the built-in host);
+ * with only the built-in host (exec hosts Lot 1) the key's host part is the
+ * constant `builtin` and nothing observable changes. Per-host caches for remote
+ * hosts arrive with Lot 3.
  */
 
 import { withModule } from '../../logger.js';
 import type { AgentTransport, Config } from '../../config.js';
 import type { ProviderRegistry } from './registry.js';
 import type { ProviderAvailability, ProviderId } from './types.js';
+import { BUILTIN_EXEC_HOST_ID, type ExecHost } from '../exec-hosts/index.js';
 
 const log = withModule('providers');
 
@@ -87,6 +91,12 @@ export interface ProviderAvailabilityCacheOptions {
   config: Config;
   /** Overrides `config.agentTransport` (tests). */
   transport?: AgentTransport;
+  /**
+   * The exec host this cache answers for. Absent ⇒ the built-in host, built
+   * from `config` by the probe itself (so an incomplete ssh config still yields
+   * the historical "not configured" verdict rather than a throw here).
+   */
+  host?: ExecHost;
   ttlMs?: number;
   /** Injectable clock — same seam as `UpdateService`. */
   now?: () => number;
@@ -100,6 +110,7 @@ export class ProviderAvailabilityCache {
   private readonly registry: ProviderRegistry;
   private readonly config: Config;
   private readonly transport: AgentTransport;
+  private readonly host: ExecHost | undefined;
   private readonly ttlMs: number;
   private readonly now: () => number;
   private readonly probeTimeoutMs: number;
@@ -107,14 +118,15 @@ export class ProviderAvailabilityCache {
   constructor(opts: ProviderAvailabilityCacheOptions) {
     this.registry = opts.registry;
     this.config = opts.config;
-    this.transport = opts.transport ?? opts.config.agentTransport;
+    this.host = opts.host;
+    this.transport = opts.transport ?? opts.host?.kind ?? opts.config.agentTransport;
     this.ttlMs = opts.ttlMs ?? AVAILABILITY_TTL_MS;
     this.now = opts.now ?? (() => Date.now());
     this.probeTimeoutMs = opts.probeTimeoutMs ?? AVAILABILITY_PROBE_TIMEOUT_MS;
   }
 
   private key(id: ProviderId): string {
-    return `${id}@${this.transport}`;
+    return `${id}@${this.host?.id ?? BUILTIN_EXEC_HOST_ID}/${this.transport}`;
   }
 
   private entry(id: ProviderId): Entry {
@@ -220,6 +232,7 @@ export class ProviderAvailabilityCache {
         result = await provider.probe({
           transport: this.transport,
           config: this.config,
+          ...(this.host ? { host: this.host } : {}),
           timeoutMs: this.probeTimeoutMs,
         });
       } catch (err) {
@@ -239,6 +252,7 @@ export class ProviderAvailabilityCache {
       log.info({
         event: 'providers.availability',
         provider: id,
+        host: this.host?.id ?? BUILTIN_EXEC_HOST_ID,
         transport: this.transport,
         available: result.available,
         version: result.version ?? null,

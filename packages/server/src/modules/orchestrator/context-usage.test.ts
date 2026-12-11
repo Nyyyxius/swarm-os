@@ -25,6 +25,7 @@ import { FakeAgentProcess } from './agent-process.js';
 import { FakeProvider } from '../providers/fake.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import type { Config } from '../../config.js';
+import type { ExecHost } from '../exec-hosts/index.js';
 
 /**
  * Monitoring, Lot 2 (docs/monitoring-agents.md) — context usage of a claude
@@ -231,7 +232,8 @@ describe('tail readers', () => {
 
   it('shells out to a bounded `tail -c` over ssh, and swallows its failures', async () => {
     const calls: Array<{ argv: string[]; maxOutputBytes?: number }> = [];
-    const config = { agentTransport: 'ssh' } as Config;
+    // The reader only hands the host to the injected exec.
+    const config = { id: 'builtin', kind: 'ssh' } as unknown as ExecHost;
     const ok = createSshTailReader(config, {
       hostExec: async (_cfg, input) => {
         calls.push(input as { argv: string[]; maxOutputBytes?: number });
