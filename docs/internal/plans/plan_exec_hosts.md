@@ -1,6 +1,6 @@
 # Plan — Execution hosts (run agents on other machines over SSH)
 
-Status: **v3, Lot 0 done (§11), implementation in progress**. Written against `chore/open-source-readiness`
+Status: **v4 — Lots 0, 1, 2 done (§11, §12); Lots 3–5 in progress**. Written against `chore/open-source-readiness`
 (2026-12) and revised after a fact-check and a design review (§10). Paths and
 line numbers are hints; the code is the source of truth.
 
@@ -469,3 +469,44 @@ listeners on the server's loopback.
    Export blocked: every sync `stat`/`read`/`write` → `EIO` after 15.0 s; two
    sync calls blocked the event loop 30.2 s: §4.2. Consequence for operators:
    clone and build **on the host**, not through the mount.
+
+## 12. Lot 1–2 amendments (as implemented)
+
+- **Lot 1** — `ExecHost`, `ExecHostRegistry`, `hookUrlFor`, `mcpEndpointFor`,
+  `sessionRuntimeFor`, `pathMapperFor` in `modules/exec-hosts/`. The built-in
+  host's output (argv, settings, `mcp.json`, session dirs) is frozen by
+  `exec-hosts/builtin-freeze.test.ts`, verified against the pre-refactor code.
+  Codex sessions live under `<dirname(claudeRuntimeDir)>/.codex-runtime`, and
+  the claude setup also refreshes the shared runtime root on every spawn; the
+  per-host layout covers both. §2's "silent local fallback" was only reachable
+  from hand-built configs (`loadConfig` refuses it at boot); it now throws.
+- **§4.4** — mux clients run with `ProxyCommand=false`: a missing master fails
+  with exit 255 instead of opening a direct connection without forwards. The
+  hook-only listener binds an **ephemeral** loopback port, lazily, when a
+  remote host is first used (instances without remote hosts never open it).
+  Masters are closed **after** the DB on shutdown (closing them first let dying
+  sessions persist `killed`, which broke auto-resume). Spawning is synchronous,
+  so routes, the MCP tool and resume `await` the master + prepare step first.
+- **§4.5** — the per-host hook token is **derived** from the instance hook
+  token and the host id (nothing new stored). The `transcript_path` bound
+  applies on every host.
+- **§4.7** — pid files live in `runtime/pids/<sessionId>` (they survive the
+  deletion of provider session dirs); the environ marker is
+  `SWARM_OS_SESSION_ID`. In-place resume after `transport-lost` gives up after
+  30 min; a lead that gives up stops its team. `transport-lost` and `curl -m 5`
+  apply to remote hosts only (adding them to builtin would change its frozen
+  output).
+- **§6** — routes are `/exec-hosts` (no `/api` prefix); restart and add-worker
+  also make the host ready.
+- Skill assets are staged per host and the activation notice is rendered per
+  session with the path that agent sees; plugin assets are copied to usable
+  remote hosts but the plugin API still announces the built-in path.
+- E2E on the first host: team created in 0.98 s (master 0.58 s); MCP, both
+  hooks, context usage OK; kill leaves no marked process; master `kill -9` →
+  `transport-lost` in 8 ms, master back in 2.3 s, sessions resumed in ~3 s
+  with no orphan; server restart → team auto-resumed on the host. Not tested:
+  a silent network drop (needs root firewall changes).
+- Carried to Lot 3: boot resume of sessions `interrupted` by a transport loss
+  if the server restarts in that window; plugin `basePath` per host; one
+  context-usage read fails on clean shutdown (master already gone); the
+  shutdown race also exists, latent, in the built-in ssh transport.
