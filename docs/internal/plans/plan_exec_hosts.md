@@ -1,6 +1,6 @@
 # Plan — Execution hosts (run agents on other machines over SSH)
 
-Status: **v4 — Lots 0, 1, 2 done (§11, §12); Lots 3–5 in progress**. Written against `chore/open-source-readiness`
+Status: **v5 — Lots 0–3 done (§11–§13); Lots 4–5 in progress**. Written against `chore/open-source-readiness`
 (2026-12) and revised after a fact-check and a design review (§10). Paths and
 line numbers are hints; the code is the source of truth.
 
@@ -510,3 +510,48 @@ listeners on the server's loopback.
   if the server restarts in that window; plugin `basePath` per host; one
   context-usage read fails on clean shutdown (master already gone); the
   shutdown race also exists, latent, in the built-in ssh transport.
+
+## 13. Lot 2 review and Lot 3 amendments (as implemented)
+
+- **Security (Lot 2 review, blocker)** — the server must never follow a
+  symlink the host plants in its export. The export **must be mounted with
+  `nosymfollow`**; the readiness check reads `/proc/self/mountinfo` (never
+  blocks on a dead export) and marks the host `down` / `mount-unsafe` if the
+  option is missing or nothing is mounted. Defence in depth: the export's
+  top-level directories must be real directories; the trust seed is written
+  and read back without following links. The server only creates and deletes
+  links under the mount, never reads through one.
+- **Agent crash vs link loss (Lot 2 review, major)** — ssh also exits 255 when
+  the remote command dies from a signal with a healthy master. A 255 counts as
+  `transport-lost` only if `ssh -O check` fails; otherwise it is an agent
+  crash (`failed`, cleanup, orphan kill). The master's socket is never deleted
+  without a failed `-O check` first.
+- `ssh.target` may not start with `-` or contain whitespace/quotes; a host
+  `mount` may not overlap `dataDir`, another host's mount, or contain
+  `workspaceRoot` (a mount *under* `workspaceRoot` stays allowed, §4.2).
+- **Health** — `ok | degraded | down`; `degraded` stays usable. One SSH round
+  trip after the master answers (binaries + versions, two-way mount markers,
+  both tunnels, gemini OAuth credentials, trust seed); server-side mount I/O
+  is async, time-bounded, and only after SSH answered. TTL 60 s; a host found
+  down less than 10 s ago fails a spawn at once (503 `HOST_UNAVAILABLE`).
+- **Availability** per host; codex models from that host's CLI cache; gemini
+  `oauth-personal` where the check found credentials; opencode reported
+  unavailable on remote hosts. `GET /providers?execHost=<id>`.
+- **`maxAgents`** caps new sessions per host across the instance (409
+  `HOST_AT_CAPACITY`); resumes keep their slot.
+- **Boot** — rows on a host not ready are marked `interrupted` /
+  `host-unavailable` with the reason, never moved. `host-unavailable` and
+  `transport-lost` sessions are boot-resumable; a resume that gave up becomes
+  `*-abandoned` and is not. A lead whose host was down at boot is not retried
+  automatically (operator restarts the team).
+- **Allow-list** — a lead may spawn on its own host, else the team's
+  `execHostAllow`, else the role's (read live). `PATCH /orchestrators/:id`
+  `{execHostAllow}`; roles carry `execHostAllow`.
+- **Plugins** — `api.agentAssets.basePathFor({sessionId|execHostId})`.
+- **Shutdown** — a process shutdown no longer persists the dying sessions'
+  terminal status (a latent race on every transport); the exit-time transcript
+  read is skipped.
+- Real check on the first host: health `ok` in 0.95 s; per-host availability
+  correct; capacity refusal; agent crash classified in 15 ms with the master
+  kept; broken key → `transport-lost`, spawn refused in 0.1 s, restart
+  resumes once fixed, or marks rows `host-unavailable` while still broken.
