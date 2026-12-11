@@ -82,6 +82,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `/data` state directory must be owned by the container's `node` user
   (uid 1000 by default).
 
+### Fixed
+
+- `session.waiting` notifications post the CLI's sentence ("Claude is waiting
+  for your input") instead of the whole raw hook payload.
+- A notification kind left out of a connection's explicit `notify` list is no
+  longer re-routed to the instance Discord webhook.
+
 ## [0.12.0] - 2026-12-09
 
 ### Added

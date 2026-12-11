@@ -17,7 +17,12 @@
  *     connection never blocks the others;
  *  4. no target, or none delivered → the instance notifier (the
  *     `SWARM_OS_DISCORD_WEBHOOK_URL` channel) as the fallback, i.e. exactly
- *     what a role without connections always got.
+ *     what a role without connections always got — EXCEPT when an enabled
+ *     connection left the kind out of an explicit `notify` LIST: that is the
+ *     operator saying "not this one", and re-routing it to the instance channel
+ *     would defeat the filter. `notify: 'none'` (a connection that does no
+ *     notifications at all, e.g. a migrated Discord bot without webhook) keeps
+ *     the fallback.
  *
  * Targets are read from the role at CALL time (not from the live wiring): an
  * `orchestrator.ended` fires after `destroy()` detached the team, and a webhook
@@ -80,8 +85,12 @@ export class ConnectorFanoutNotifier implements Notifier {
   async notify(input: NotificationInput): Promise<void> {
     try {
       if (isMuted(this) || isMuted(this.opts.fallback)) return;
-      const delivered = await this.fanOut(input);
-      if (delivered === 0) await this.opts.fallback.notify(input);
+      const { delivered, targets, filteredOut } = await this.fanOut(input);
+      // A target that failed still warrants the safety net; a deliberate
+      // per-kind filter does not (see step 4 above).
+      if (delivered === 0 && (targets > 0 || !filteredOut)) {
+        await this.opts.fallback.notify(input);
+      }
     } catch (err) {
       // Belt-and-braces: the fan-out swallows per-target errors already.
       log.warn({
@@ -98,8 +107,14 @@ export class ConnectorFanoutNotifier implements Notifier {
     await this.opts.fallback.notifyCustom(input);
   }
 
-  /** Deliver to every eligible connection; returns how many succeeded. */
-  private async fanOut(input: NotificationInput): Promise<number> {
+  /**
+   * Deliver to every eligible connection. `delivered`: how many succeeded;
+   * `targets`: how many were tried; `filteredOut`: an enabled connection with a
+   * registered v2 provider excluded `input.kind` through an explicit list.
+   */
+  private async fanOut(
+    input: NotificationInput,
+  ): Promise<{ delivered: number; targets: number; filteredOut: boolean }> {
     let role: { connectors: Connector[] } | null = null;
     try {
       role = this.opts.getRole(this.opts.roleId);
@@ -108,15 +123,20 @@ export class ConnectorFanoutNotifier implements Notifier {
     }
     const orchId = input.orchestrator.id;
     const targets: Array<{ c: Connector; provider: ChannelConnectorProviderV2 }> = [];
+    let filteredOut = false;
     for (const c of role?.connectors ?? []) {
-      if (!isConnectorEnabled(c) || !connectorWantsNotification(c, input.kind)) continue;
+      if (!isConnectorEnabled(c)) continue;
       const provider = this.opts.registry.get(c.type);
       if (!provider) continue;
       // v1 providers never received system notifications — keep it that way.
       if ((provider as { legacyV1?: boolean }).legacyV1 === true) continue;
+      if (!connectorWantsNotification(c, input.kind)) {
+        if (Array.isArray(c.notify)) filteredOut = true;
+        continue;
+      }
       targets.push({ c, provider });
     }
-    if (targets.length === 0) return 0;
+    if (targets.length === 0) return { delivered: 0, targets: 0, filteredOut };
     const results = await Promise.allSettled(
       targets.map(({ c, provider }) =>
         withTimeout(this.deliverOne(orchId, c, provider, input), this.timeoutMs, `notify ${c.id}`),
@@ -143,7 +163,7 @@ export class ConnectorFanoutNotifier implements Notifier {
             : 'not delivered',
       });
     });
-    return delivered;
+    return { delivered, targets: targets.length, filteredOut };
   }
 
   private async deliverOne(

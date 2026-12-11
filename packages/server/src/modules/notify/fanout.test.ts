@@ -74,20 +74,52 @@ describe('ConnectorFanoutNotifier', () => {
     expect(fb.notify).not.toHaveBeenCalled();
   });
 
-  it('honours notify filters and disabled connections', async () => {
+  it("honours 'none' and disabled connections, and falls back to the instance notifier", async () => {
     const p = provider({ notify: vi.fn(async () => true) });
     const { n, fb } = make(
       [
         { id: 'cn_none', type: 'p', config: {}, notify: 'none' },
-        { id: 'cn_other', type: 'p', config: {}, notify: ['orchestrator.ended'] },
-        { id: 'cn_off', type: 'p', config: {}, enabled: false },
+        { id: 'cn_off', type: 'p', config: {}, enabled: false, notify: ['orchestrator.ended'] },
       ],
       { p },
     );
     await n.notify(input);
     expect(p.notify).not.toHaveBeenCalled();
-    // Nobody wanted it → the instance notifier (pre-v2 behaviour).
+    // Nobody does notifications → the instance notifier (pre-v2 behaviour).
     expect(fb.notify).toHaveBeenCalledWith(input);
+  });
+
+  it('a kind left out of an explicit list is dropped, not re-routed to the instance notifier', async () => {
+    const p = provider({ notify: vi.fn(async () => true) });
+    const { n, fb } = make(
+      [
+        { id: 'cn_none', type: 'p', config: {}, notify: 'none' },
+        { id: 'cn_other', type: 'p', config: {}, notify: ['orchestrator.ended'] },
+      ],
+      { p },
+    );
+    await n.notify(input);
+    expect(p.notify).not.toHaveBeenCalled();
+    expect(fb.notify).not.toHaveBeenCalled();
+
+    // The same connection still gets (and the fallback still skips) what it lists.
+    await n.notify({ ...input, kind: 'orchestrator.ended' });
+    expect(p.notify).toHaveBeenCalledTimes(1);
+    expect(fb.notify).not.toHaveBeenCalled();
+  });
+
+  it('an explicit filter elsewhere does not cancel the fallback when the eligible connection fails', async () => {
+    const p = provider({ notify: vi.fn(async () => false) });
+    const { n, fb } = make(
+      [
+        { id: 'cn_a', type: 'p', config: {} },
+        { id: 'cn_other', type: 'p', config: {}, notify: ['orchestrator.ended'] },
+      ],
+      { p },
+    );
+    await n.notify(input);
+    expect(p.notify).toHaveBeenCalledTimes(1);
+    expect(fb.notify).toHaveBeenCalledTimes(1);
   });
 
   it('falls back to the instance notifier when no connection delivered', async () => {

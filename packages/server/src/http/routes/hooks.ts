@@ -345,6 +345,33 @@ function readStringField(
   return null;
 }
 
+/** Longest waiting-notification text kept (the CLI's own sentence is short). */
+const WAITING_TEXT_MAX = 300;
+
+/**
+ * What a `session.waiting` notification should SAY. The raw `message` is the
+ * CLI's whole hook payload re-stringified (session id, transcript path, cwd…):
+ * posting it verbatim floods every chat with JSON. Keep only the human
+ * sentence the CLI wrote (`message`, e.g. "Claude is waiting for your input");
+ * a plain-text body is kept as is; anything else (an unreadable or truncated
+ * JSON document, a payload without a sentence) gives `null`, and the caller
+ * falls back to its generic line.
+ */
+function waitingNotificationText(
+  raw: string,
+  payload: Record<string, unknown> | null,
+): string | null {
+  let text: string | null;
+  if (payload !== null) {
+    text = readStringField(payload, 'message');
+  } else {
+    const t = raw.trim();
+    text = t.length === 0 || t.startsWith('{') || t.startsWith('[') ? null : t;
+  }
+  if (text === null) return null;
+  return text.length > WAITING_TEXT_MAX ? `${text.slice(0, WAITING_TEXT_MAX - 1)}…` : text;
+}
+
 /**
  * `transcript_path` out of a hook payload — claude's `SessionStart` and
  * `Notification` both carry it (docs/monitoring-agents.md, Lot 2).
@@ -794,7 +821,8 @@ export function createHooksRouter(
           exitCode: session.exitCode,
           stopReason: session.stopReason,
         },
-        message: message || `${session.name} is waiting for attention`,
+        message:
+          waitingNotificationText(message, payload) ?? `${session.name} is waiting for attention`,
       })
       .catch((err) => {
         log.warn({

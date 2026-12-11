@@ -315,6 +315,32 @@ describe('POST /hooks/notification — needs-human (claude)', () => {
     expect(waiting(orchNotifier)[0]?.session?.id).toBe('sess-1');
   });
 
+  it("posts the CLI's sentence, never the raw hook payload", async () => {
+    const { orchNotifier } = await fire('needs-human', {
+      message: JSON.stringify({
+        session_id: 'c-1',
+        transcript_path: '/home/ubuntu/.claude/projects/-w/abc.jsonl',
+        cwd: '/w',
+        hook_event_name: 'Notification',
+        message: 'Claude is waiting for your input',
+        notification_type: 'idle_prompt',
+      }),
+    });
+    expect(waiting(orchNotifier)[0]?.message).toBe('Claude is waiting for your input');
+  });
+
+  it('falls back to a generic line when the payload carries no sentence or is unreadable', async () => {
+    const a = await fire('needs-human', { message: JSON.stringify({ session_id: 'c-1', cwd: '/w' }) });
+    expect(waiting(a.orchNotifier)[0]?.message).toMatch(/is waiting for attention$/);
+    const b = await fire('needs-human', { message: '{"session_id":"c-1","transcript_pa' });
+    expect(waiting(b.orchNotifier)[0]?.message).toMatch(/is waiting for attention$/);
+  });
+
+  it('keeps a plain-text message as is', async () => {
+    const { orchNotifier } = await fire('needs-human', { message: 'Claude needs your permission to use Bash' });
+    expect(waiting(orchNotifier)[0]?.message).toBe('Claude needs your permission to use Bash');
+  });
+
   it('arms the /compact safety net when the option is on', async () => {
     const { session } = await fire('needs-human', { compactOnWaiting: true });
     expect(session.resets).toEqual([{ cmd: '/compact', idleMs: 2_000 }]);
