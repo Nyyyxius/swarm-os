@@ -644,7 +644,10 @@ fanned out to every connection whose `notify` covers them: your `notify` when
 implemented (return `false` if nothing was delivered), else a formatted text
 through `send`. One failing connection never blocks the others (each call is
 time-bounded); when no connection delivers, the instance notifier
-(`SWARM_OS_DISCORD_WEBHOOK_URL`) is the fallback. `notify` may be called after
+(`SWARM_OS_DISCORD_WEBHOOK_URL`) is the fallback — except for a kind that an
+enabled connection deliberately left out of an explicit `notify` list (e.g.
+everything but `session.waiting`): that kind is dropped, not re-routed to the
+instance channel. `notify` may be called after
 the team was detached (`orchestrator.ended`): use `binding.config` when you can
 deliver without a live subscription (a webhook).
 
