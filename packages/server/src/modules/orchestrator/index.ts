@@ -1,3 +1,5 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import {
   Session,
@@ -65,6 +67,8 @@ const log = withModule('orchestrator');
 
 /** `Session.stopReason` of an agent whose ssh link died (plan §4.7). */
 const TRANSPORT_LOST = 'transport-lost';
+/** Stop reason of a transport-lost session whose in-place resume gave up. */
+const TRANSPORT_RESUME_ABANDONED = 'transport-lost-abandoned';
 /** Delays between in-place resume attempts after a transport loss. */
 const TRANSPORT_RESUME_BACKOFF_MS = [2_000, 5_000, 10_000, 20_000, 30_000, 60_000];
 /** Past this, a transport-lost session stays `interrupted` (a lead stops its team). */
@@ -690,7 +694,14 @@ export class Orchestrator {
         throw new ExecHostConfigError(host.id, 'opencode cannot run on a remote exec host');
       }
       const ws = host.paths.workspaceRoot;
-      if (check.cwd !== ws && !check.cwd.startsWith(ws + '/')) {
+      // The cwd reaching here is a realpath (`resolveCwdForHost`) or a
+      // persisted one: compare against BOTH spellings of the workspace. Its
+      // canonical form is built from the realpath of the mount's PARENT — a
+      // local directory — so no sync call ever reaches the export (§4.2);
+      // `<mount>/workspace` itself is never a link (nosymfollow + lstat check).
+      const canonicalWs = canonicalUnderMount(host.remote.mount, ws);
+      const under = (root: string): boolean => check.cwd === root || check.cwd.startsWith(root + '/');
+      if (!under(ws) && !under(canonicalWs)) {
         throw new ExecHostConfigError(
           host.id,
           `cwd ${check.cwd} is not under this host's workspace (${ws})`,
@@ -2005,6 +2016,7 @@ export class Orchestrator {
     }
     this._stopReason ??= reason;
     this._cancelTransportResumes();
+    this._killTransportLostOrphans();
     for (const s of this.sessions.values()) {
       s.stop(reason, 5000);
     }
@@ -2278,6 +2290,9 @@ export class Orchestrator {
     this._cancelTransportResume(old.id);
     if (Date.now() - firstAt > TRANSPORT_RESUME_GIVE_UP_MS) {
       log.warn({ event: 'transport_resume.gave_up', orchId: this.id, sessionId: old.id, attempt });
+      // Re-labelled so a later boot does not resume it either (only
+      // `transport-lost` rows are boot-resumable).
+      old.markTransportResumeAbandoned(TRANSPORT_RESUME_ABANDONED);
       if (old.id === this._leadSessionId && this._status === 'running') this.stop('transport-lost');
       return;
     }
@@ -2330,6 +2345,14 @@ export class Orchestrator {
         const row = { ...sessionToRow(old.toView(), old.initialPromptRaw), exec_host: host.id };
         const lead = this._leadSessionFromRow(row, notice);
         this.sessions.set(lead.id, lead);
+        if (lead.status === 'failed') {
+          // A synchronous spawn failure never emits `exit`: keep the OLD
+          // session as the team's lead and retry, rather than reporting success
+          // with a dead lead under a running team.
+          this.sessions.set(old.id, old);
+          this.persistence.writeSession(old, { force: true });
+          throw new Error(`lead respawn failed: ${lead.lastError ?? 'unknown'}`);
+        }
         eventBus.emitEvent({
           kind: 'session.created',
           orchestratorId: this.id,
@@ -2340,7 +2363,7 @@ export class Orchestrator {
         lead.once('exit', () => this._onLeadExit());
       } else {
         const v = old.toView();
-        this.addWorker({
+        const worker = this.addWorker({
           name: old.name,
           role: old.role,
           prompt: old.initialPromptRaw ?? '',
@@ -2357,6 +2380,11 @@ export class Orchestrator {
           reportedCostUsd: old.reportedCostUsd,
           resumeNotice: notice,
         });
+        if (worker.status === 'failed') {
+          this.sessions.set(old.id, old);
+          this.persistence.writeSession(old, { force: true });
+          throw new Error(`worker respawn failed: ${worker.lastError ?? 'unknown'}`);
+        }
       }
       log.info({
         event: 'transport_resume.ok',
@@ -2375,6 +2403,61 @@ export class Orchestrator {
       });
       return false;
     }
+  }
+
+  /**
+   * A stopped team must not leave agents running on a host: the sessions it
+   * still counted as transport-lost may have survivors there (§4.7). Fire and
+   * forget — the kill runs only if the host answers now; otherwise sshd's
+   * `ClientAlive` reaps them on the host.
+   */
+  private _killTransportLostOrphans(): void {
+    const tunnels = this._tunnels;
+    if (!tunnels) return;
+    for (const s of this.sessions.values()) {
+      if (s.status !== 'interrupted' || s.stopReason !== TRANSPORT_LOST) continue;
+      const host = this._execHosts.get(s.execHostId);
+      if (!isRemoteExecHost(host)) continue;
+      void tunnels
+        .ensureReady(host)
+        .then(() => tunnels.killOrphans(host, s.id))
+        .catch((err: unknown) => {
+          log.info({
+            event: 'stop.orphan_kill_skipped',
+            orchId: this.id,
+            sessionId: s.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+    }
+  }
+
+  /**
+   * An ssh exit 255 classified the session `transport-lost`. Ask the master
+   * whether the link really died (`confirmTransportLoss`): if yes, resume in
+   * place; if the master still answers, the agent died on the host (OOM,
+   * signal) — re-file it as a crash and let the ordinary exit path (`onCrash`)
+   * handle it, after killing whatever it left behind.
+   */
+  private _onTransportLoss(s: Session, onCrash: () => void): void {
+    const tunnels = this._tunnels;
+    const host = this._execHosts.get(s.execHostId);
+    if (!tunnels || !isRemoteExecHost(host)) {
+      this._scheduleTransportResume(s);
+      return;
+    }
+    void tunnels
+      .confirmTransportLoss(host)
+      .catch(() => true)
+      .then((lost) => {
+        if (lost) {
+          if (this._stillResumable(s)) this._scheduleTransportResume(s);
+          return;
+        }
+        s.reclassifyTransportLossAsCrash();
+        void tunnels.killOrphans(host, s.id).catch(() => null);
+        onCrash();
+      });
   }
 
   private _cancelTransportResume(id: string): void {
@@ -2399,7 +2482,7 @@ export class Orchestrator {
     // team (workers elsewhere carry on) and bring the lead back in place.
     const lead = this.lead;
     if (lead && this._status === 'running' && lead.stopReason === TRANSPORT_LOST) {
-      this._scheduleTransportResume(lead);
+      this._onTransportLoss(lead, () => this._onLeadExit());
       return;
     }
     if (this._status === 'stopping') {
@@ -2450,7 +2533,8 @@ export class Orchestrator {
       !this._shuttingDownForRestart &&
       this.sessions.get(worker.id) === worker
     ) {
-      this._scheduleTransportResume(worker);
+      this._onTransportLoss(worker, () => this._onWorkerExit(worker));
+      return;
     }
 
     const lead = this.lead;
@@ -2541,5 +2625,18 @@ export class Orchestrator {
           error: err instanceof Error ? err.message : String(err),
         });
       });
+  }
+}
+
+/**
+ * `p` (under `mount`) with the mount's parent directory resolved — the parent is
+ * on a local filesystem, so this never touches the export. Falls back to `p`.
+ */
+function canonicalUnderMount(mount: string, p: string): string {
+  try {
+    const parent = fs.realpathSync(path.dirname(mount));
+    return path.join(parent, path.basename(mount), path.relative(mount, p));
+  } catch {
+    return p;
   }
 }

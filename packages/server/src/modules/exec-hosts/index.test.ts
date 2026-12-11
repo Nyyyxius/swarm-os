@@ -252,7 +252,7 @@ describe('ExecHostRegistry with exec-hosts.json', () => {
   }
 
   it('lists builtin + file hosts; unknown and disabled hosts are errors', () => {
-    const { reg, dir } = registryWith([DEF, { ...DEF, id: 'off', enabled: false }]);
+    const { reg, dir } = registryWith([DEF, { ...DEF, id: 'off', enabled: false, mount: '/mnt/off' }]);
     expect(reg.list().map((h) => h.id)).toEqual(['builtin', 'exec-1', 'off']);
     expect(reg.require('exec-1').id).toBe('exec-1');
     expect(() => reg.require('nope')).toThrow(ExecHostConfigError);

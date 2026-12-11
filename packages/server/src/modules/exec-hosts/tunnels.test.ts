@@ -15,9 +15,11 @@ function setup(): { reg: ExecHostRegistry; config: Config } {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'tun-'));
   dir = d;
   mount = path.join(d, 'mnt');
+  const dataDir = path.join(d, 'data');
   fs.mkdirSync(path.join(mount, 'runtime'), { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
   fs.writeFileSync(
-    path.join(d, 'exec-hosts.json'),
+    path.join(dataDir, 'exec-hosts.json'),
     JSON.stringify({
       hosts: [
         {
@@ -33,7 +35,7 @@ function setup(): { reg: ExecHostRegistry; config: Config } {
   );
   const config = {
     agentTransport: 'local',
-    dataDir: d,
+    dataDir,
     workspaceRoot: '/workspace',
     hookToken: 't',
     mcpPort: 8788,
@@ -55,6 +57,11 @@ function fakeMaster(results: Array<{ code: number; stderr?: string }>, calls: st
 }
 
 const listener = { ensureStarted: async () => 41234 };
+
+/** A mount table where the test's export is its own `nosymfollow` mount. */
+const safeMounts = (): string =>
+  `22 1 0:21 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n` +
+  `90 22 0:50 / ${mount} rw,nosymfollow,noatime shared:2 - nfs4 h:/srv/x rw\n`;
 
 afterEach(() => {
   if (dir) fs.rmSync(dir, { recursive: true, force: true });
@@ -89,6 +96,7 @@ describe('HostTunnels.ensureReady', () => {
         };
       },
       sleep: async () => undefined,
+      mountInfo: safeMounts,
     });
     const host = reg.require('exec-1');
     await t.ensureReady(host);
@@ -125,6 +133,7 @@ describe('HostTunnels.ensureReady', () => {
       sleep: async (ms) => {
         sleeps.push(ms);
       },
+      mountInfo: safeMounts,
     });
     await t.ensureReady(reg.require('exec-1'), { budgetMs: 60_000 });
     expect(calls).toHaveLength(3);
@@ -140,6 +149,7 @@ describe('HostTunnels.ensureReady', () => {
       spawnMaster: fakeMaster([busy, busy, busy, busy], []),
       runSsh: async () => ({ code: 255, stderr: '' }),
       sleep: async () => undefined,
+      mountInfo: safeMounts,
     });
     await expect(t.ensureReady(reg.require('exec-1'), { budgetMs: 3_000 })).rejects.toThrow(
       'tunnel-down: port in use',
@@ -152,6 +162,7 @@ describe('HostTunnels.ensureReady', () => {
       spawnMaster: fakeMaster([{ code: 255, stderr: 'agent@exec-1: Permission denied (publickey).\n' }], calls),
       runSsh: async () => ({ code: 255, stderr: '' }),
       sleep: async () => undefined,
+      mountInfo: safeMounts,
     });
     await expect(t2.ensureReady(reg.require('exec-1'))).rejects.toBeInstanceOf(ExecHostUnavailableError);
     expect(calls).toHaveLength(1);
@@ -166,6 +177,7 @@ describe('HostTunnels.ensureReady', () => {
       runSsh: async () => ({ code: 255, stderr: '' }),
       hostExec: async () => ({ code: 255, timedOut: false, stderr: 'Connection closed', stdout: '' }),
       sleep: async () => undefined,
+      mountInfo: safeMounts,
     });
     await expect(t.ensureReady(reg.require('exec-1'))).rejects.toThrow(/prepare/);
     expect(reg.health('exec-1').state).toBe('down');
@@ -180,6 +192,7 @@ describe('HostTunnels.ensureReady', () => {
       runSsh: async (args) => ({ code: args.includes('check') && alive ? 0 : 255, stderr: '' }),
       hostExec: async () => ({ code: 0, timedOut: false, stderr: '', stdout: '__SWARM_OS_PREPARE_OK__' }),
       sleep: async () => undefined,
+      mountInfo: safeMounts,
     });
     await t.ensureReady(reg.require('exec-1'));
     alive = false;
@@ -187,6 +200,62 @@ describe('HostTunnels.ensureReady', () => {
     expect(reg.health('exec-1')).toMatchObject({ state: 'down', reason: 'tunnel-down: master exited' });
     reg.setHealth('exec-1', 'ok');
     t.noteTransportLost('exec-1');
+    expect(reg.health('exec-1')).toMatchObject({ state: 'down', reason: 'transport-lost' });
+    await t.stopAll();
+  });
+
+  it('refuses an export mounted without nosymfollow, before any prepare (B1)', async () => {
+    const { reg, config } = setup();
+    const execs: string[][] = [];
+    const t = new HostTunnels(reg, config, {
+      hookListener: listener,
+      spawnMaster: fakeMaster([{ code: 0 }], []),
+      runSsh: async () => ({ code: 255, stderr: '' }),
+      hostExec: async (_h, input) => {
+        execs.push(input.argv);
+        return { code: 0, timedOut: false, stderr: '', stdout: '__SWARM_OS_PREPARE_OK__' };
+      },
+      sleep: async () => undefined,
+      mountInfo: () => safeMounts().replace('rw,nosymfollow,noatime', 'rw,noatime'),
+    });
+    await expect(t.ensureReady(reg.require('exec-1'))).rejects.toThrow(/without nosymfollow/);
+    expect(reg.health('exec-1').state).toBe('down');
+    expect(execs).toHaveLength(0);
+  });
+
+  it('never replaces a live master after an exit 255; confirmTransportLoss tells a crash from a loss (M1)', async () => {
+    const { reg, config } = setup();
+    const calls: string[][] = [];
+    const ctl: string[] = [];
+    let alive = true;
+    const t = new HostTunnels(reg, config, {
+      hookListener: listener,
+      spawnMaster: fakeMaster([{ code: 0 }, { code: 0 }], calls),
+      runSsh: async (args) => {
+        ctl.push(args[args.indexOf('-O') + 1] ?? '');
+        return { code: args.includes('check') && alive ? 0 : 255, stderr: '' };
+      },
+      hostExec: async () => ({ code: 0, timedOut: false, stderr: '', stdout: '__SWARM_OS_PREPARE_OK__' }),
+      sleep: async () => undefined,
+      mountInfo: safeMounts,
+    });
+    const host = reg.require('exec-1');
+    await t.ensureReady(host);
+    expect(calls).toHaveLength(1);
+    // A session's ssh exits 255 (remote command killed) — the master is fine.
+    t.noteTransportLost('exec-1');
+    expect(reg.health('exec-1').state).toBe('down');
+    expect(await t.confirmTransportLoss(host)).toBe(false);
+    expect(reg.health('exec-1').state).toBe('ok');
+    t.noteTransportLost('exec-1');
+    await t.ensureReady(host);
+    // The live master was kept: no second master, no `-O exit` after the first.
+    expect(calls).toHaveLength(1);
+    expect(ctl.filter((c) => c === 'exit')).toHaveLength(1);
+    // A real loss: the master is gone.
+    alive = false;
+    t.noteTransportLost('exec-1');
+    expect(await t.confirmTransportLoss(host)).toBe(true);
     expect(reg.health('exec-1')).toMatchObject({ state: 'down', reason: 'transport-lost' });
     await t.stopAll();
   });

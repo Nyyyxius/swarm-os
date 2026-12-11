@@ -118,6 +118,7 @@ function fakeTunnels(registry: ExecHostRegistry): HostTunnels & { calls: string[
       calls.push(`kill:${sid}`);
       return 0;
     },
+    confirmTransportLoss: async () => true,
     noteTransportLost: (id: string) => {
       calls.push(`lost:${id}`);
       registry.setHealth(id, 'down', 'transport-lost');
@@ -386,6 +387,32 @@ describe('a team on a user-defined exec host', () => {
     expect(orch.getSession(w.id)).toBeUndefined();
     expect(fs.existsSync(dir)).toBe(false);
     expect(fs.existsSync(pidFile)).toBe(false);
+  });
+
+  it('exit 255 under a LIVE master is an agent crash: re-filed failed, cleanup done, no resume (M1)', async () => {
+    const config = makeConfig();
+    const registry = new ExecHostRegistry(config);
+    registry.setHealth('exec-1', 'ok');
+    const tunnels = fakeTunnels(registry);
+    (tunnels as unknown as { confirmTransportLoss: () => Promise<boolean> }).confirmTransportLoss = async () => {
+      tunnels.calls.push('confirm');
+      registry.setHealth('exec-1', 'ok');
+      return false;
+    };
+    const orch = newOrch(config, registry, { tunnels });
+    orch.start({ agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }) });
+    const fake = new FakeAgentProcess({ command: 'x', args: [], cwd: '/' });
+    const worker = orch.addWorker({ name: 'w', role: 'dev', prompt: 'W', agentProcessOverride: fake });
+    const mcpJson = path.join(mount, 'runtime', 'mcp', `orch-${ORCH_ID}`, `session-${worker.id}`, 'mcp.json');
+    fake._simulateExit({ exitCode: 255 });
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    expect(worker.status).toBe('failed');
+    expect(worker.stopReason).toBeNull();
+    expect(worker.lastError).toMatch(/ssh link is up/);
+    expect(tunnels.calls).toEqual(['lost:exec-1', 'confirm', `kill:${worker.id}`]);
+    // The deferred exit cleanup ran once the host was known healthy.
+    expect(fs.existsSync(mcpJson)).toBe(false);
+    expect(orch.getSession(worker.id)).toBe(worker);
   });
 
   it('a non-255 exit stays an ordinary crash; a stop never reads as transport-lost', async () => {

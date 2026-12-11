@@ -624,7 +624,12 @@ export class ClaudeProvider implements AgentProvider {
     let base: Record<string, unknown>;
     try {
       if (!claudeJsonSrc) throw new Error('no .claude.json source path');
-      const raw = fs.readFileSync(claudeJsonSrc, 'utf8');
+      // A remote host's seed lives on its export, which that host's account
+      // can write: never follow a link planted there (`O_NOFOLLOW`; the mount
+      // is also `nosymfollow`, plan §4.2). The built-in source is read as is.
+      const raw = req.forceOnboarded
+        ? readFileNoFollow(claudeJsonSrc)
+        : fs.readFileSync(claudeJsonSrc, 'utf8');
       const parsed: unknown = JSON.parse(raw);
       base =
         parsed && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -816,3 +821,13 @@ export class ClaudeProvider implements AgentProvider {
  * every session, exactly like the hard-coded code path it replaces.
  */
 export const CLAUDE_PROVIDER: AgentProvider = new ClaudeProvider();
+
+/** Read a regular file without following a symlink at its final component. */
+function readFileNoFollow(file: string): string {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    return fs.readFileSync(fd, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}

@@ -3229,6 +3229,31 @@ export class Session extends EventEmitter {
     return ok;
   }
 
+  /**
+   * The ssh exit 255 that made this session `transport-lost` turned out NOT to
+   * be the link (the master still answers — `HostTunnels.confirmTransportLoss`):
+   * the agent died on the host. Re-file it as the crash it is, and run the exit
+   * cleanup the guard deferred while the host was presumed down. No-op unless
+   * the session is still in that transport-lost state.
+   */
+  reclassifyTransportLossAsCrash(): void {
+    if (this._status !== 'interrupted' || this._stopReason !== 'transport-lost') return;
+    this._stopReason = null;
+    this._lastError = `exit code ${this._exitCode ?? 255} (the agent died on its exec host; the ssh link is up)`;
+    this._appendLog(`[swarm-os] ssh exit 255 with a live master: agent crash, not a transport loss\n`);
+    this._setStatus('failed');
+    this._cleanupMcpConfig();
+    this._cleanupRemoteEnvFile();
+    this._cleanupSessionConfig();
+  }
+
+  /** A transport-lost session the orchestrator stopped trying to resume. */
+  markTransportResumeAbandoned(reason: string): void {
+    if (this._status !== 'interrupted') return;
+    this._stopReason = reason;
+    this._notifyState(true);
+  }
+
   /** Id of the exec host this agent runs on. */
   get execHostId(): string {
     return this.execHost?.id ?? BUILTIN_EXEC_HOST_ID;

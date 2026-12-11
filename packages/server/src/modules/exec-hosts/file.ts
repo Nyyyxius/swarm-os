@@ -56,7 +56,13 @@ const hostSchema = z
     enabled: z.boolean().optional(),
     ssh: z.object({
       /** ssh destination, `user@host`. */
-      target: z.string().min(1).regex(/^[^\s'"]+$/, 'no whitespace or quotes'),
+      // Never an option: a target starting with `-` would be parsed by ssh as
+      // one (`-oProxyCommand=…` runs a local command as the server).
+      target: z
+        .string()
+        .min(1)
+        .regex(/^[^\s'"]+$/, 'no whitespace or quotes')
+        .refine((t) => !t.startsWith('-'), { message: 'must not start with "-"' }),
       /** Private key, in THIS process' filesystem. */
       keyPath: absPath,
       port: port.optional(),
@@ -98,6 +104,16 @@ const fileSchema = z
         ctx.addIssue({ code: 'custom', path: ['hosts', i, 'id'], message: `duplicate id '${h.id}'` });
       }
       seen.add(h.id);
+      for (const [j, o] of f.hosts.entries()) {
+        if (j >= i) break;
+        if (nested(h.mount, o.mount) || nested(o.mount, h.mount)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['hosts', i, 'mount'],
+            message: `overlaps the mount of '${o.id}'`,
+          });
+        }
+      }
       if (h.remotePorts && h.remotePorts.mcp === h.remotePorts.hook) {
         ctx.addIssue({
           code: 'custom',
@@ -110,8 +126,39 @@ const fileSchema = z
 
 export type ExecHostDefinition = z.output<typeof hostSchema>;
 
+/** `child` is `parent` or lies under it. */
+function nested(child: string, parent: string): boolean {
+  return child === parent || parent === '/' || child.startsWith(parent + '/');
+}
+
+/**
+ * Server roots a mount must stay clear of. A mount may sit UNDER
+ * `workspaceRoot` (the documented layout for a built-in host of kind ssh,
+ * §4.2), but never contain it, and never touch `dataDir` either way: the
+ * server's own state (DB, keys, sockets) must not live on — or hide — a
+ * filesystem another machine writes.
+ */
+export interface ReservedRoots {
+  dataDir?: string | undefined;
+  workspaceRoot?: string | undefined;
+}
+
+function reservedIssues(hosts: readonly ExecHostDefinition[], roots: ReservedRoots): string[] {
+  const out: string[] = [];
+  for (const [i, h] of hosts.entries()) {
+    const at = `hosts.${i}.mount`;
+    if (roots.dataDir && (nested(h.mount, roots.dataDir) || nested(roots.dataDir, h.mount))) {
+      out.push(`${at}: overlaps the server's dataDir (${roots.dataDir})`);
+    }
+    if (roots.workspaceRoot && nested(roots.workspaceRoot, h.mount)) {
+      out.push(`${at}: contains the server's workspaceRoot (${roots.workspaceRoot})`);
+    }
+  }
+  return out;
+}
+
 /** Parse + validate a file body. Throws an `Error` whose message names every issue. */
-export function parseExecHostsFile(raw: string): ExecHostDefinition[] {
+export function parseExecHostsFile(raw: string, roots: ReservedRoots = {}): ExecHostDefinition[] {
   let json: unknown;
   try {
     json = JSON.parse(raw);
@@ -125,6 +172,8 @@ export function parseExecHostsFile(raw: string): ExecHostDefinition[] {
       .join('; ');
     throw new Error(`invalid exec-hosts file: ${issues}`);
   }
+  const reserved = reservedIssues(r.data.hosts, roots);
+  if (reserved.length > 0) throw new Error(`invalid exec-hosts file: ${reserved.join('; ')}`);
   return r.data.hosts;
 }
 
@@ -147,7 +196,10 @@ export class ExecHostsFile {
   private _hosts: readonly ExecHostDefinition[] = [];
   private _error: string | null = null;
 
-  constructor(readonly filePath: string) {}
+  constructor(
+    readonly filePath: string,
+    private readonly roots: ReservedRoots = {},
+  ) {}
 
   read(): ExecHostsFileState {
     let st: fs.Stats;
@@ -173,7 +225,7 @@ export class ExecHostsFile {
     if (key === this._key) return { hosts: this._hosts, error: this._error };
     this._key = key;
     try {
-      const hosts = parseExecHostsFile(fs.readFileSync(this.filePath, 'utf8'));
+      const hosts = parseExecHostsFile(fs.readFileSync(this.filePath, 'utf8'), this.roots);
       this._hosts = hosts;
       this._error = null;
       log.info({ event: 'exec_hosts.loaded', count: hosts.length, ids: hosts.map((h) => h.id) });

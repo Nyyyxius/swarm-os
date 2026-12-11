@@ -464,7 +464,10 @@ export class ExecHostRegistry {
       opts.file !== undefined
         ? opts.file
         : config.dataDir
-          ? new ExecHostsFile(path.join(config.dataDir, EXEC_HOSTS_FILENAME))
+          ? new ExecHostsFile(path.join(config.dataDir, EXEC_HOSTS_FILENAME), {
+              dataDir: config.dataDir,
+              workspaceRoot: config.workspaceRoot,
+            })
           : null;
   }
 

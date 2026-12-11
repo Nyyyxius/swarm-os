@@ -27,12 +27,30 @@ describe('parseExecHostsFile', () => {
     ['target with a space', { ...HOST, ssh: { ...HOST.ssh, target: 'a b' } }, 'hosts.0.ssh.target'],
     ['unknown field', { ...HOST, keyPathh: '/x' }, 'hosts.0'],
     ['same ports', { ...HOST, remotePorts: { mcp: 20000, hook: 20000 } }, 'must differ'],
+    ['target as an option', { ...HOST, ssh: { ...HOST.ssh, target: '-oProxyCommand=x' } }, 'must not start with "-"'],
   ])('rejects %s', (_label, host, msg) => {
     expect(() => parseExecHostsFile(JSON.stringify({ hosts: [host] }))).toThrow(msg);
   });
 
+  it('rejects overlapping mounts and mounts over the server roots (m3)', () => {
+    const nested = { ...HOST, id: 'exec-2', mount: '/mnt/exec-1/sub' };
+    expect(() => parseExecHostsFile(JSON.stringify({ hosts: [HOST, nested] }))).toThrow(
+      "overlaps the mount of 'exec-1'",
+    );
+    const body = JSON.stringify({ hosts: [{ ...HOST, mount: '/data/mnt' }] });
+    expect(() => parseExecHostsFile(body, { dataDir: '/data' })).toThrow("overlaps the server's dataDir");
+    const over = JSON.stringify({ hosts: [{ ...HOST, mount: '/srv' }] });
+    expect(() => parseExecHostsFile(over, { workspaceRoot: '/srv/ws' })).toThrow('contains the server');
+    // Under the workspace root is allowed (built-in ssh layout, §4.2).
+    const under = JSON.stringify({ hosts: [{ ...HOST, mount: '/srv/ws/exec-1' }] });
+    expect(parseExecHostsFile(under, { workspaceRoot: '/srv/ws', dataDir: '/data' })).toHaveLength(1);
+  });
+
   it('rejects duplicate ids and invalid JSON', () => {
     expect(() => parseExecHostsFile(JSON.stringify({ hosts: [HOST, HOST] }))).toThrow('duplicate id');
+    expect(() =>
+      parseExecHostsFile(JSON.stringify({ hosts: [HOST, { ...HOST, id: 'exec-2', mount: '/mnt/e2' }] })),
+    ).not.toThrow();
     expect(() => parseExecHostsFile('{')).toThrow('invalid JSON');
   });
 });

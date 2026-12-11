@@ -23,12 +23,12 @@ import type { Config } from '../../config.js';
 import { withModule } from '../../logger.js';
 import { hostExec, type HostExecResult } from '../orchestrator/ssh-exec.js';
 import { CLAUDE_SHARED_ENTRIES } from '../providers/claude.js';
-import { writeSessionFile } from '../providers/session-config.js';
 import {
   ExecHostUnavailableError,
   isRemoteExecHost,
   sshEndpointOf,
   type ExecHost,
+  type ExecHostHealthState,
   type ExecHostRegistry,
   type RemoteExecHost,
 } from './index.js';
@@ -42,6 +42,13 @@ import {
   parsePrepareOutput,
   remotePidFile,
 } from './ssh.js';
+import {
+  checkExportTopDirs,
+  checkMountOptions,
+  readProcMountInfo,
+  withDeadline,
+  type MountInfoReader,
+} from './mount-safety.js';
 
 const log = withModule('exec-hosts.tunnels');
 
@@ -76,6 +83,8 @@ export interface HostTunnelsDeps {
   runSsh?: (args: string[], timeoutMs: number) => Promise<{ code: number | null; stderr: string }>;
   hostExec?: TunnelHostExec;
   sleep?: (ms: number) => Promise<void>;
+  /** `/proc/self/mountinfo` reader (`mount-safety.ts`). */
+  mountInfo?: MountInfoReader;
 }
 
 interface HostState {
@@ -85,6 +94,8 @@ interface HostState {
   touched: boolean;
   preparedAt: number;
   inflight: Promise<void> | null;
+  /** Health before `noteTransportLost`, restored when the loss is disproved. */
+  beforeLoss: { state: ExecHostHealthState; reason: string | null } | null;
 }
 
 /** Classify a failed master start from its stderr. */
@@ -131,6 +142,7 @@ export class HostTunnels {
   private readonly _runSsh: NonNullable<HostTunnelsDeps['runSsh']>;
   private readonly _hostExec: TunnelHostExec;
   private readonly _sleep: (ms: number) => Promise<void>;
+  private readonly _mountInfo: MountInfoReader;
   private _hookListener: HookListenerPort | null;
 
   constructor(
@@ -149,6 +161,7 @@ export class HostTunnels {
     this._runSsh = deps.runSsh ?? defaultRunSsh;
     this._hostExec = deps.hostExec ?? ((h, i) => hostExec(h, i));
     this._sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms).unref?.()));
+    this._mountInfo = deps.mountInfo ?? readProcMountInfo;
   }
 
   /** Wire the hook listener once the HTTP layer has built its handler. */
@@ -159,7 +172,7 @@ export class HostTunnels {
   private _st(id: string): HostState {
     let s = this._state.get(id);
     if (!s) {
-      s = { masterUp: false, touched: false, preparedAt: 0, inflight: null };
+      s = { masterUp: false, touched: false, preparedAt: 0, inflight: null, beforeLoss: null };
       this._state.set(id, s);
     }
     return s;
@@ -194,10 +207,14 @@ export class HostTunnels {
       await this._ensureMaster(host, st, opts.budgetMs ?? 20_000);
       const fresh = Date.now() - st.preparedAt < PREPARE_TTL_MS;
       if (!fresh || opts.force) {
+        // Order matters (§4.2): ssh first — it answered above, so the host is
+        // up — then the mount checks, all of them local or asynchronous.
+        await this._assertMountSafe(host);
         await this._prepare(host);
         st.preparedAt = Date.now();
       }
       this.registry.setHealth(host.id, 'ok');
+      st.beforeLoss = null;
       this._armPoll();
     } catch (err) {
       const reason =
@@ -220,17 +237,28 @@ export class HostTunnels {
 
   private async _ensureMaster(host: RemoteExecHost, st: HostState, budgetMs: number): Promise<void> {
     const ep = sshEndpointOf(host);
-    if (st.masterUp && (await this.checkMaster(host))) return;
-    st.masterUp = false;
-    // A master this process did not start (a previous server run, a hand-made
-    // one) may carry forwards to ports we no longer listen on: replace it. A
-    // socket nobody answers on is stale (master killed) and would make the new
-    // master print "already exists, disabling multiplexing" and run as a plain
-    // connection — unlink it (Lot 0).
-    if (!st.touched) {
+    // ALWAYS ask the socket before replacing anything, whatever `masterUp`
+    // says: a session's ssh also exits 255 when the remote command dies of a
+    // signal (OOM, SIGSEGV) while the master is perfectly healthy. Deleting
+    // that live master's socket would orphan it — still holding both remote
+    // forwards, now uncontrollable — and every new master would then fail with
+    // "port in use" until the give-up.
+    if (st.touched) {
+      if (await this.checkMaster(host)) {
+        st.masterUp = true;
+        return;
+      }
+    } else {
+      // A master this process did not start (a previous server run, a
+      // hand-made one) may carry forwards to ports we no longer listen on:
+      // replace it, once.
       await this._runSsh(buildMasterControlArgs(ep, 'exit'), 5_000);
     }
+    st.masterUp = false;
     st.touched = true;
+    // Nobody answers on the socket: it is stale (master killed) and would make
+    // the new master print "already exists, disabling multiplexing" and run as
+    // a plain connection — unlink it (Lot 0).
     try {
       fs.rmSync(ep.controlPath, { force: true });
     } catch {
@@ -341,6 +369,24 @@ export class HostTunnels {
   }
 
   /**
+   * The export must be mounted with `nosymfollow` and its top-level dirs must
+   * be real directories (`mount-safety.ts`); otherwise the host is `down`.
+   */
+  private async _assertMountSafe(host: RemoteExecHost): Promise<void> {
+    let info: string;
+    try {
+      info = this._mountInfo();
+    } catch (err) {
+      throw new ExecHostUnavailableError(
+        host.id,
+        `mount-unsafe: cannot read the mount table (${err instanceof Error ? err.message : String(err)})`,
+      );
+    }
+    const why = checkMountOptions(host.remote.mount, info) ?? (await checkExportTopDirs(host.remote.mount));
+    if (why) throw new ExecHostUnavailableError(host.id, why);
+  }
+
+  /**
    * The prepare round trip (§4.3): mkdir the shared `~/.claude` dirs and the
    * pid dir on the host, fetch its `~/.claude.json`, and write the trust seed
    * under the mount with `hasCompletedOnboarding` FORCED (a fresh account's
@@ -365,13 +411,7 @@ export class HostTunnels {
     }
     const seed = { ...(parsed.seed ?? {}), hasCompletedOnboarding: true };
     const seedPath = host.runtime.claudeJsonSource;
-    if (seedPath) {
-      // Through the mount: the health is not `ok` yet at this point, but the
-      // master just answered, so the host is up. A mount that is down while
-      // ssh is up is Lot 3's marker check; here it costs one bounded EIO.
-      fs.mkdirSync(path.dirname(seedPath), { recursive: true, mode: 0o700 });
-      writeSessionFile(seedPath, JSON.stringify(seed, null, 2));
-    }
+    if (seedPath) await writeSeed(host.id, seedPath, JSON.stringify(seed, null, 2));
     log.info({ event: 'exec_host.prepared', hostId: host.id, seed: parsed.seed !== null });
   }
 
@@ -406,9 +446,40 @@ export class HostTunnels {
    */
   noteTransportLost(hostId: string): void {
     const st = this._st(hostId);
+    const prev = this.registry.health(hostId);
+    if (prev.state !== 'down') st.beforeLoss = { state: prev.state, reason: prev.reason };
     st.masterUp = false;
     st.preparedAt = 0;
     this.registry.setHealth(hostId, 'down', 'transport-lost');
+  }
+
+  /**
+   * Was that ssh exit 255 really the LINK? OpenSSH also exits 255 when the
+   * remote command dies of a signal (OOM, SIGSEGV) under a healthy master. A
+   * real loss takes the master down with it (or the master noticed first —
+   * that is what kills its clients), so `ssh -O check` tells the two apart.
+   * When the master still answers, the host's previous health is restored and
+   * `false` is returned: an agent crash, not a transport loss.
+   */
+  async confirmTransportLoss(host: ExecHost): Promise<boolean> {
+    if (!isRemoteExecHost(host)) return false;
+    let alive = false;
+    try {
+      alive = await this.checkMaster(host);
+    } catch {
+      alive = false;
+    }
+    if (!alive) return true;
+    const st = this._st(host.id);
+    st.masterUp = true;
+    const prev = st.beforeLoss;
+    st.beforeLoss = null;
+    const cur = this.registry.health(host.id);
+    if (cur.state === 'down' && cur.reason === 'transport-lost') {
+      this.registry.setHealth(host.id, prev?.state ?? 'ok', prev?.reason ?? null);
+    }
+    log.info({ event: 'exec_host.exit_255_master_alive', hostId: host.id });
+    return false;
   }
 
   private _armPoll(): void {
@@ -452,6 +523,33 @@ export class HostTunnels {
         st.masterUp = false;
         await this._runSsh(buildMasterControlArgs(sshEndpointOf(host), 'exit'), 5_000);
       }),
+    );
+  }
+}
+
+/**
+ * Write the trust seed under the mount: asynchronously and bounded (a stalled
+ * export must not block the event loop, §4.2), and never through a link the
+ * host may have planted there — the old file is removed (`rm` does not follow)
+ * and the new one created with `O_EXCL`, which refuses an existing path,
+ * symlink included.
+ */
+async function writeSeed(hostId: string, seedPath: string, body: string): Promise<void> {
+  const fsp = fs.promises;
+  try {
+    await withDeadline(
+      (async () => {
+        await fsp.mkdir(path.dirname(seedPath), { recursive: true, mode: 0o700 });
+        await fsp.rm(seedPath, { force: true });
+        await fsp.writeFile(seedPath, body, { mode: 0o600, flag: 'wx' });
+      })(),
+      10_000,
+      `write ${seedPath}`,
+    );
+  } catch (err) {
+    throw new ExecHostUnavailableError(
+      hostId,
+      `mount-unavailable: trust seed not written (${err instanceof Error ? err.message : String(err)})`,
     );
   }
 }
