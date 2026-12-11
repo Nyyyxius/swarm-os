@@ -51,6 +51,16 @@ export interface OrchestratorView {
    * and the UI must degrade to "unknown provider" rather than crash.
    */
   defaultProvider?: string;
+  /**
+   * Exec hosts (docs/internal/plans/plan_exec_hosts.md §3) — the team's default
+   * host, absent when the team named none (role, then `builtin`, apply).
+   */
+  defaultExecHost?: string;
+  /**
+   * `team.spawn_worker` host allow-list of this team (plan §4.5), absent when
+   * unset — the role's list applies then. Editable with `PATCH /orchestrators/:id`.
+   */
+  execHostAllow?: string[];
   leadPreamble: string | null;
   workerPreamble: string | null;
   createdAt: string;
@@ -168,7 +178,67 @@ export interface ProvidersView {
    * host still reads as unavailable in `local` transport, and vice-versa.
    */
   transport: string;
+  /** The exec host this answer is about (`?execHost=`); absent on older servers. */
+  execHost?: string;
   providers: ProviderInfo[];
+}
+
+/**
+ * Health verdict of an exec host (`ok` and `degraded` are both usable;
+ * `unknown` = never checked since the server started).
+ */
+export type ExecHostHealthState = 'unknown' | 'ok' | 'degraded' | 'down';
+
+/** What the last full host check saw (`GET /exec-hosts`, plan §13). */
+export interface ExecHostCheckDetails {
+  /** Epoch ms the check completed. */
+  checkedAt: number;
+  latencyMs: number;
+  /** Provider binaries keyed by binary name; `path: null` = not on PATH. */
+  binaries: Record<string, { path: string | null; version: string | null }>;
+  mount: { hostWritable: boolean; serverToHost: boolean; hostToServer: boolean };
+  /** HTTP status each reverse forward answered with; `null` = not proven. */
+  tunnel: { mcp: string | null; hook: string | null };
+  seed: boolean;
+  geminiOAuth: boolean;
+  /** Every problem seen, most severe first. */
+  issues: string[];
+}
+
+/**
+ * One execution host (`GET /exec-hosts`). Hosts are declared in
+ * `<dataDir>/exec-hosts.json` on the server — the UI lists them read-only.
+ */
+export interface ExecHostView {
+  id: string;
+  kind: 'local' | 'ssh';
+  /** The synthesised host every deployment has (`id: 'builtin'`). */
+  builtin: boolean;
+  enabled: boolean;
+  target: string | null;
+  maxAgents: number | null;
+  liveAgents: number;
+  mount?: string;
+  hostRoot?: string;
+  remotePorts?: { mcp: number; hook: number };
+  /** `<type> SHA256:<b64>` per pinned host key; `[]` before the first connect. */
+  hostKeyFingerprints?: string[];
+  health: {
+    state: ExecHostHealthState;
+    reason: string | null;
+    /** Epoch ms of the last transition / check. */
+    at: number;
+    /** The last full check is older than its TTL. */
+    stale: boolean;
+    details: ExecHostCheckDetails | null;
+  };
+}
+
+/** Body of `GET /exec-hosts`. */
+export interface ExecHostsView {
+  hosts: ExecHostView[];
+  /** `exec-hosts.json` is invalid (the last good version is kept), or `null`. */
+  fileError: string | null;
 }
 
 export interface DiscordConnectorView {
@@ -356,6 +426,13 @@ export interface RoleView {
    * that never sent the field keep type-checking.
    */
   defaultProvider?: string | null;
+  /**
+   * Exec hosts — the host teams of this role run on unless the team names one
+   * (`null` = `builtin`), and the hosts their lead may target with
+   * `team.spawn_worker` besides its own. Optional: older servers omit both.
+   */
+  defaultExecHost?: string | null;
+  execHostAllow?: string[] | null;
   connectors: ConnectorView[];
   /**
    * How many crons target this role (docs/crons-agents.md). READ-ONLY: computed
@@ -903,6 +980,8 @@ export interface SessionView {
    * reason as `OrchestratorView.defaultProvider`.
    */
   provider?: string;
+  /** Exec host this agent runs on — present only when it is not `builtin`. */
+  execHost?: string;
   status:
     | 'starting'
     | 'running'
@@ -1796,12 +1875,16 @@ export function apiErrorMessage(err: unknown): string {
       | {
           error?: string; code?: string; message?: string;
           unavailableReason?: string | null; known?: string[];
+          reason?: string | null;
         }
       | undefined;
     const head = body?.error ?? err.message;
     const parts = [body?.code ? `${body.code}: ${head}` : head];
     if (body?.message && body.message !== head) parts.push(body.message);
     if (body?.unavailableReason) parts.push(body.unavailableReason);
+    // `HOST_UNAVAILABLE` carries its `reason`; the written error usually ends
+    // with it already, so only add it when it says something new.
+    if (body?.reason && !head.includes(body.reason)) parts.push(body.reason);
     if (body?.known?.length) parts.push(`known providers: ${body.known.join(', ')}`);
     return parts.join(' — ');
   }
@@ -1887,6 +1970,10 @@ export const api = {
       model?: string;
       effort?: string;
       permissionMode?: string;
+      /** Exec host of the team — body > role > `builtin`. */
+      execHost?: string;
+      /** `team.spawn_worker` host allow-list; omitted = the role's. */
+      execHostAllow?: string[];
     };
   }) =>
     request<{ orchestrator: OrchestratorView; lead: SessionView }>(
@@ -1917,6 +2004,8 @@ export const api = {
       model?: string;
       effort?: string;
       permissionMode?: string;
+      /** Exec host of THIS worker — omitted = team > role > `builtin`. */
+      execHost?: string;
     },
   ) =>
     request<{ session: SessionView }>(
@@ -1924,6 +2013,12 @@ export const api = {
       `/orchestrators/${orchestratorId}/workers`,
       body,
     ),
+  /**
+   * Exec hosts — the one team setting editable after creation: the hosts its
+   * lead may spawn workers on besides its own. `null` = back to the role's.
+   */
+  patchOrchestrator: (id: string, body: { execHostAllow: string[] | null }) =>
+    request<OrchestratorView>('PATCH', `/orchestrators/${id}`, body),
   getPreambleDefaults: () =>
     request<{ lead: string; worker: string }>('GET', '/preambles/defaults'),
   improveText: (body: {
@@ -2082,7 +2177,16 @@ export const api = {
    * installed on the host shows up on the next call — which is why the dialogs
    * re-fetch on open instead of only on mount.
    */
-  listProviders: () => request<ProvidersView>('GET', '/providers'),
+  listProviders: (execHost?: string | null) =>
+    request<ProvidersView>(
+      'GET',
+      execHost ? `/providers?execHost=${encodeURIComponent(execHost)}` : '/providers',
+    ),
+  /** Exec hosts, read-only, with their cached health (plan_exec_hosts §6). */
+  listExecHosts: () => request<ExecHostsView>('GET', '/exec-hosts'),
+  /** Force a full check of one host; answers its refreshed view. */
+  checkExecHost: (id: string) =>
+    request<ExecHostView>('POST', `/exec-hosts/${encodeURIComponent(id)}/check`),
   // ---- Plugins (J1 socle) --------------------------------------------------
   listPlugins: () => request<{ plugins: PluginView[] }>('GET', '/plugins'),
   getPlugin: (name: string) =>

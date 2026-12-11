@@ -54,6 +54,12 @@ export function buildRightPanelTeam(
     // Multi-provider Lot 3 — the team default, used to flag an agent that
     // diverges from it.
     provider: orch.defaultProvider,
+    // Exec hosts — the team's host and spawn allow-list (CONFIG tab). Absent
+    // on a server that predates exec hosts; `live` gates the PATCH.
+    execHost: orch.defaultExecHost ?? null,
+    execHostAllow: orch.execHostAllow ?? null,
+    live: orch.status === 'running' || orch.status === 'starting',
+    roleExecHost: role?.defaultExecHost ?? null,
     cwd: leadCwd,
     leadPrompt: role?.leadPrompt ?? null,
     leadPreamble: orch.leadPreamble,
@@ -94,6 +100,7 @@ export function buildRightPanelAgent(
     logLines,
     writer,
     provider: session.provider,
+    execHost: session.execHost,
     contextUsage: session.contextUsage ?? null,
     contextResetPending: session.contextResetPending ?? false,
     exitCode: session.exitCode,

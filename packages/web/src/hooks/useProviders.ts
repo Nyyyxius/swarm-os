@@ -18,7 +18,7 @@
  *    free-text model entry). `error` is exposed so the surface can say so
  *    rather than silently offering nothing.
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, apiErrorMessage, type ProviderInfo } from '../api/client';
 
 interface State {
@@ -39,12 +39,25 @@ const EMPTY: State = {
   error: null,
 };
 
-export function useProviders(): State & { refresh: () => Promise<void> } {
+/**
+ * `execHost` — exec hosts (plan_exec_hosts §6): availability and catalogue as
+ * seen FROM that host (`GET /providers?execHost=`). Omitted, `null` or
+ * `'builtin'` asks the historical question, with the historical URL. Changing
+ * it re-fetches; an answer for a host the caller already moved away from is
+ * dropped, so a slow probe cannot paint another machine's verdict.
+ */
+export function useProviders(
+  execHost?: string | null,
+): State & { refresh: () => Promise<void> } {
   const [state, setState] = useState<State>(EMPTY);
+  const host = execHost && execHost !== 'builtin' ? execHost : null;
+  const latest = useRef<string | null>(host);
+  latest.current = host;
 
   const refresh = useCallback(async () => {
     try {
-      const r = await api.listProviders();
+      const r = host ? await api.listProviders(host) : await api.listProviders();
+      if (latest.current !== host) return;
       setState({
         providers: r.providers,
         defaultProvider: r.defaultProvider,
@@ -53,11 +66,12 @@ export function useProviders(): State & { refresh: () => Promise<void> } {
         error: null,
       });
     } catch (err) {
+      if (latest.current !== host) return;
       // Keep whatever catalogue we already had: a transient failure must not
       // empty a dialog the operator is in the middle of using.
       setState((s) => ({ ...s, loading: false, error: apiErrorMessage(err) }));
     }
-  }, []);
+  }, [host]);
 
   useEffect(() => {
     void refresh();
