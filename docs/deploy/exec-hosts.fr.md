@@ -87,8 +87,10 @@ Ce qu'il **ne peut pas** faire :
   qu'il a déposé dans l'export : le serveur le monte en
   `nosymfollow,nodev,nosuid` (obligatoire — un hôte monté sans est refusé, §5),
   y ouvre les fichiers sans suivre les liens et seulement s'ils sont des
-  fichiers ordinaires, et vérifie que les répertoires de premier niveau de
-  l'export sont de vrais répertoires ;
+  fichiers ordinaires (une FIFO échoue aussitôt au lieu de bloquer le serveur ;
+  un fichier de session que l'hôte a remplacé par autre chose, comme le
+  `config.toml` de codex, est supprimé puis réécrit), et vérifie que les
+  répertoires de premier niveau de l'export sont de vrais répertoires ;
 - **lancer des agents sur d'autres machines** : un lead ne peut créer des
   workers que sur son propre hôte ou sur les hôtes autorisés par son équipe (ou
   son rôle) (§7.2). Par défaut, un lead sur un hôte distant ne peut pas créer de
@@ -465,17 +467,30 @@ supprime ce fichier pour accepter la nouvelle clé.
 `<dataDir>/s/<id>.sock` (ou sous le répertoire temporaire du système quand ce
 chemin serait trop long) et son journal `<id>.sock.log`.
 
-Vérifie l'hôte une fois le fichier enregistré :
+Vérifie l'hôte une fois le fichier enregistré — dans l'UI, **Settings ▸ HOSTS ▸
+CHECK NOW** sur la carte de l'hôte, ou :
 
 ```sh
 curl -s -X POST -H "X-Auth-Token: $TOKEN" http://127.0.0.1:8787/exec-hosts/agent-host/check
 ```
 
-La réponse est la vue de l'hôte : `health.state` (`ok`, `degraded`, `down`),
-`health.reason`, et `health.details` (chemins et versions des CLI, les deux sens
-du montage, les deux tunnels, seed de confiance, OAuth gemini).
-`GET /exec-hosts` liste chaque hôte avec la même vue plus
-`liveAgents` / `maxAgents`.
+La réponse est la vue de l'hôte : `health.state` (`ok`, `degraded`, `down`, ou
+`unknown` avant la première vérification), `health.reason`, et
+`health.details` (chemins et versions des CLI, les deux sens du montage, les
+deux tunnels, seed de confiance, OAuth gemini). `GET /exec-hosts` liste chaque
+hôte avec la même vue plus `liveAgents` / `maxAgents`.
+
+**Settings ▸ HOSTS** dans l'UI montre la même chose, une carte par hôte (en
+lecture seule — les hôtes se déclarent dans le fichier, pas dans l'UI) : la
+pastille de santé (`OK`, `DEGRADED`, `DOWN`, `NOT CHECKED` pour `unknown`,
+`DISABLED`, plus `STALE` quand la dernière vérification complète a plus de
+60 s) et sa raison, `TARGET`, `AGENTS` (vivants / plafond), `LAST CHECK` (âge et
+latence), `MOUNT` (→ `hostRoot`), `HOST KEY` (empreintes épinglées),
+`BINARIES` (version de chaque CLI, ou « not on PATH »), `LINKS` (montage dans
+les deux sens, statut HTTP des tunnels `mcp` et `hook`, seed de confiance), la
+liste des problèmes, et **CHECK NOW**. Un fichier invalide affiche son
+`fileError` en tête. La section est masquée sur une instance sans hôte
+déclaré.
 
 ---
 
@@ -494,10 +509,23 @@ une reprise revient toujours sur le même hôte.
 | Création / édition de rôle, `/roles` | `defaultExecHost` |
 | Outil MCP du lead `team.spawn_worker` | `exec_host` (absent : l'hôte du lead lui-même) |
 
-Dans l'UI, l'hôte se choisit à côté du provider à la création d'une équipe, à
-l'ajout d'un worker ou à l'édition d'un rôle ; les cartes d'agents affichent
-leur hôte, et un panneau Hosts en lecture seule montre la santé de chaque hôte,
-l'empreinte de sa clé et ses agents vivants / son plafond.
+Dans l'UI (tous les contrôles d'hôte sont masqués sur une instance sans hôte
+déclaré) :
+
+- un sélecteur **HOST** est à côté de PROVIDER dans la boîte New Team, l'ajout
+  de worker, la boîte de rôle et la page Roles. Sa première entrée hérite (le
+  défaut du rôle, sinon l'hôte intégré) ; un hôte qui ne peut pas prendre
+  d'agent reste listé avec la raison (`unchecked`, `degraded`, `down`, `full`),
+  seul un hôte désactivé n'est pas sélectionnable. La liste des providers est
+  alors sondée sur cet hôte ;
+- la boîte New Team et les rôles ont aussi **SPAWN HOSTS**, la liste
+  d'autorisation du §7.2, en pastilles à bascule (la première pastille d'une
+  équipe, **role's**, hérite de la liste du rôle) ;
+- un agent qui n'est pas sur l'hôte intégré porte un badge **⇄ hôte** sur son
+  nœud de la carte et dans son en-tête (desktop et mobile) ;
+- l'onglet **CONFIG** d'une équipe a un bloc **EXEC HOSTS** : l'hôte de
+  l'agent, celui de l'équipe (`// from role` ou `// default` s'il est hérité)
+  et ses SPAWN HOSTS, modifiables (EDIT / SAVE) tant que l'équipe tourne.
 
 Une équipe sur un hôte distant a le `cwd` de son lead sous le workspace de cet
 hôte : donne-le relatif à `workspace/` (`mon-depot`), ou tel que l'hôte le voit
@@ -522,6 +550,10 @@ d'autorisation de son équipe, à défaut de celle de son rôle :
   (`null` l'efface et renvoie à celle du rôle ; `[]` veut dire « son propre
   hôte seulement », en ignorant le rôle) ;
 - rôle : `execHostAllow`.
+
+Dans l'UI : les pastilles SPAWN HOSTS de la boîte New Team et des rôles, et
+EDIT dans le bloc EXEC HOSTS de l'onglet CONFIG d'une équipe vivante
+(**role's** = `null` ; aucune pastille = `[]`).
 
 Les ids sont vérifiés à l'enregistrement (id inconnu → 400
 `UNKNOWN_EXEC_HOST`) ; la liste du rôle est lue en direct. Tout le reste est
@@ -562,8 +594,11 @@ tout arbre sous un montage d'hôte.
 
 `maxAgents` plafonne les **nouvelles** sessions sur un hôte pour toute
 l'instance ; un spawn au-delà reçoit `HOST_AT_CAPACITY` (409). Les sessions
-reprises (boot, restart, perte de lien) gardent la place qu'elles avaient. Les
-plafonds habituels d'équipes et de workers de l'instance s'appliquent en plus.
+reprises (boot, restart, perte de lien) gardent la place qu'elles avaient — et
+une session **en attente** de reprise (lien perdu, ou worker dont l'hôte était
+tombé au démarrage) compte toujours, pour qu'un nouveau spawn ne prenne pas sa
+place entre-temps. Les plafonds habituels d'équipes et de workers de l'instance
+s'appliquent en plus.
 
 ### 7.6 Quand le lien tombe
 
@@ -590,6 +625,17 @@ hôte répond (même délai et même limite de 30 minutes, puis
 n'est pas réessayé : l'équipe reste `interrupted`, et tu la relances une fois
 l'hôte revenu.
 
+### 7.8 Arrêt
+
+Arrêter une session sur un hôte (KILL, retrait d'un worker, arrêt ou
+suppression de l'équipe) termine son client SSH, ce qui raccroche le terminal
+de l'agent sur l'hôte. Une CLI qui l'ignore (ainsi que SIGTERM) continuerait d'y
+tourner : environ 5 s après la fin de la session, le serveur lance donc aussi
+pour elle le nettoyage des orphelins sur l'hôte (SIGTERM, puis SIGKILL 3 s plus
+tard, sur chaque process qui porte le marqueur de cette session). Il tourne en
+arrière-plan — l'arrêt lui-même ne l'attend jamais — et il est sauté (journal
+`stop.orphan_kill_skipped`) si l'hôte n'est pas utilisable à ce moment.
+
 ---
 
 ## 8. Dépannage
@@ -602,7 +648,7 @@ tels quels.
 | Raison / erreur | Cause | Correction |
 |---|---|---|
 | `mount-unsafe: nothing is mounted at <mount>` | L'export n'est pas monté là où le dit `mount` — ou pas visible dans le conteneur. | Monte-le (§5.1) ; sous Docker, vérifie le bind et sa propagation `rslave` (§5.2). |
-| `mount-unsafe: <chemin> is mounted without nosymfollow` (ou `nodev`, `nosuid`) | Il manque une option de montage obligatoire. | Ajoute `nosymfollow,nodev,nosuid` à la ligne fstab, `umount` + `mount`, puis revérifie. Sous Docker, vérifie aussi l'option dans le conteneur. |
+| `mount-unsafe: <chemin> is mounted without <options>` (par ex. `without nodev,nosuid`) | Il manque des options de montage obligatoires — chacune est listée. | Ajoute `nosymfollow,nodev,nosuid` à la ligne fstab, `umount` + `mount`, puis revérifie. Sous Docker, vérifie aussi l'option dans le conteneur. |
 | `mount-unsafe: <chemin> is not a real directory` | Une entrée de premier niveau de l'export (`workspace`, `runtime`, `runtime/…`) est un lien ou un fichier. | Remplace-la par un vrai répertoire sur l'hôte. |
 | `mount-unavailable: …` | Le serveur n'a pas pu écrire ou lire à travers le montage à temps (export bloqué, permissions), ou pas pu écrire le seed de confiance. | Vérifie le VPN et `nfs-server` sur l'hôte, la ligne d'export, et que `/srv/swarm-exec` appartient au compte de `anonuid`. |
 | `mount-mismatch: …` | Le serveur et l'hôte ne voient pas le même répertoire. | `mount` et `hostRoot` doivent désigner le même arbre : compare le chemin exporté avec `hostRoot`. |
@@ -640,8 +686,10 @@ tels quels.
    sessions laissées dessus ne pourront plus être reprises une fois l'hôte
    retiré.
 3. Copie ce que tu veux garder hors de `/srv/swarm-exec/workspace/`.
-4. Retire l'entrée de `exec-hosts.json`, puis redémarre l'instance (ce qui ferme
-   aussi la connexion SSH de l'hôte ; retirer l'entrée seule la laisse ouverte).
+4. Retire l'entrée de `exec-hosts.json`. Pas besoin de redémarrer : à la
+   relecture suivante du fichier, le serveur ferme la connexion SSH de l'hôte
+   (et ses deux tunnels) dès qu'aucune session ne l'utilise plus. Mettre
+   `"enabled": false` fait de même.
 5. Sur le serveur : supprime `<dataDir>/ssh/known_hosts.<id>` et
    `<dataDir>/s/<id>.sock*`, retire le bind compose si c'était le dernier hôte,
    `umount` l'export, retire sa ligne fstab, supprime la clé.

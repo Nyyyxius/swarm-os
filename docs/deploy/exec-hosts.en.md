@@ -82,8 +82,10 @@ What it **cannot** do:
 - **make the server follow a symlink or open a special file** it planted in the
   export: the server mounts it with `nosymfollow,nodev,nosuid` (mandatory — a
   host mounted without them is refused, §5), opens files there without following
-  links and only if they are regular files, and checks that the export's
-  top-level directories are real directories;
+  links and only if they are regular files (a FIFO fails at once instead of
+  blocking the server; a per-session file the host swapped for something else,
+  such as codex's `config.toml`, is removed and written again), and checks that
+  the export's top-level directories are real directories;
 - **start agents on other machines**: a lead may spawn workers only on its own
   host or on hosts its team (or role) allow-lists (§7.2). By default a lead on a
   remote host cannot spawn on the built-in host, next to the server.
@@ -450,16 +452,29 @@ delete that file to accept the new key.
 `<dataDir>/s/<id>.sock` (or under the system temp dir when that path would be too
 long) and its log `<id>.sock.log`.
 
-Check the host once the file is saved:
+Check the host once the file is saved — in the UI, **Settings ▸ HOSTS ▸ CHECK
+NOW** on the host's card, or:
 
 ```sh
 curl -s -X POST -H "X-Auth-Token: $TOKEN" http://127.0.0.1:8787/exec-hosts/agent-host/check
 ```
 
-The answer is the host's view: `health.state` (`ok`, `degraded`, `down`),
-`health.reason`, and `health.details` (CLI paths and versions, both mount
-directions, both tunnels, trust seed, gemini OAuth). `GET /exec-hosts` lists
-every host with the same view plus `liveAgents` / `maxAgents`.
+The answer is the host's view: `health.state` (`ok`, `degraded`, `down`, or
+`unknown` before the first check), `health.reason`, and `health.details` (CLI
+paths and versions, both mount directions, both tunnels, trust seed, gemini
+OAuth). `GET /exec-hosts` lists every host with the same view plus
+`liveAgents` / `maxAgents`.
+
+**Settings ▸ HOSTS** in the UI shows the same thing, one card per host
+(read-only — hosts are declared in the file, not in the UI): the health chip
+(`OK`, `DEGRADED`, `DOWN`, `NOT CHECKED` for `unknown`, `DISABLED`, plus
+`STALE` when the last full check is older than 60 s) and its reason, `TARGET`,
+`AGENTS` (live / cap), `LAST CHECK` (age and latency), `MOUNT` (→ `hostRoot`),
+`HOST KEY` (pinned fingerprints), `BINARIES` (version per CLI, or "not on
+PATH"), `LINKS` (mount both ways, the `mcp` and `hook` tunnels' HTTP status,
+trust seed), the issues list, and **CHECK NOW**. An invalid file shows its
+`fileError` at the top. The section is hidden on an instance with no
+user-defined host.
 
 ---
 
@@ -478,9 +493,22 @@ goes back to the same host.
 | Role create / edit, `/roles` | `defaultExecHost` |
 | Lead's MCP tool `team.spawn_worker` | `exec_host` (omitted: the lead's own host) |
 
-In the UI, the host is picked next to the provider when creating a team, adding
-a worker or editing a role; agent cards carry their host, and a read-only Hosts
-panel shows each host's health, key fingerprint and live agents / cap.
+In the UI (every host control is hidden on an instance with no user-defined
+host):
+
+- a **HOST** selector sits next to PROVIDER in the New Team dialog, the add-worker
+  dialog, the role dialog and the Roles page. Its first entry inherits (the
+  role's default, else the built-in host); a host that cannot take an agent
+  stays listed with why (`unchecked`, `degraded`, `down`, `full`), only a
+  disabled one cannot be picked. The provider list is then probed on that host;
+- the New Team dialog and roles also carry **SPAWN HOSTS**, the allow-list of
+  §7.2, as toggle chips (a team's first chip, **role's**, inherits the role's
+  list);
+- an agent not on the built-in host carries a **⇄ host** badge on its map node
+  and in its header (desktop and mobile);
+- a team's **CONFIG** tab has an **EXEC HOSTS** block: the agent's host, the
+  team's host (`// from role` or `// default` when inherited) and its SPAWN
+  HOSTS, editable (EDIT / SAVE) while the team is live.
 
 A team on a remote host has its lead's `cwd` under that host's workspace: give
 it relative to `workspace/` (`my-repo`), or as the host sees it
@@ -504,6 +532,10 @@ allow-list, else its role's:
   (`null` clears it, falling back to the role's; `[]` means "own host only",
   ignoring the role);
 - role: `execHostAllow`.
+
+In the UI: the SPAWN HOSTS chips of the New Team dialog and of roles, and
+EDIT in the EXEC HOSTS block of a live team's CONFIG tab (**role's** = `null`;
+no chip selected = `[]`).
 
 Ids are checked when you set them (unknown id → 400 `UNKNOWN_EXEC_HOST`); the
 role's list is read live. Anything else is refused to the lead with
@@ -540,8 +572,10 @@ repositories. **Codegraph is disabled** for any tree under a host mount.
 
 `maxAgents` caps the **new** sessions on a host across the whole instance; a
 spawn beyond it gets `HOST_AT_CAPACITY` (409). Resumed sessions (boot, restart,
-link loss) keep the slot they had. The instance's usual team and worker caps
-apply on top.
+link loss) keep the slot they had — and a session **waiting** to be resumed
+(lost link, or a worker whose host was down at boot) still counts, so new spawns
+cannot take its slot meanwhile. The instance's usual team and worker caps apply
+on top.
 
 ### 7.6 When the link drops
 
@@ -567,6 +601,17 @@ backoff and 30-minute limit, then `host-unavailable-abandoned`). A **lead** whos
 host was down at boot is not retried: the team stays `interrupted`, and you
 restart it once the host is back.
 
+### 7.8 Stopping
+
+Stopping a session on a host (KILL, removing a worker, stopping or deleting the
+team) ends its SSH client, which hangs up the agent's terminal on the host. A
+CLI that ignores that (and SIGTERM) would keep running there, so about 5 s after
+the session has exited the server also runs the orphan kill for it on the host
+(SIGTERM, then SIGKILL 3 s later, on every process carrying that session's
+marker). It runs in the background — the stop itself never waits for it — and
+is skipped (logged as `stop.orphan_kill_skipped`) when the host is not usable at
+that moment.
+
 ---
 
 ## 8. Troubleshooting
@@ -578,7 +623,7 @@ Start with `POST /exec-hosts/<id>/check` and read `health.reason` and
 | Reason / error | Cause | Fix |
 |---|---|---|
 | `mount-unsafe: nothing is mounted at <mount>` | The export is not mounted where `mount` says — or not visible in the container. | Mount it (§5.1); under Docker check the bind and its `rslave` propagation (§5.2). |
-| `mount-unsafe: <path> is mounted without nosymfollow` (or `nodev`, `nosuid`) | A mandatory mount option is missing. | Add `nosymfollow,nodev,nosuid` to the fstab line, `umount` + `mount`, then check again. Under Docker, check the option inside the container too. |
+| `mount-unsafe: <path> is mounted without <options>` (e.g. `without nodev,nosuid`) | Mandatory mount options are missing — every missing one is listed. | Add `nosymfollow,nodev,nosuid` to the fstab line, `umount` + `mount`, then check again. Under Docker, check the option inside the container too. |
 | `mount-unsafe: <path> is not a real directory` | A top-level entry of the export (`workspace`, `runtime`, `runtime/…`) is a symlink or a file. | Replace it with a real directory on the host. |
 | `mount-unavailable: …` | The server could not write or read through the mount in time (stalled export, permissions), or could not write the trust seed. | Check the VPN and `nfs-server` on the host, the export line, and that `/srv/swarm-exec` belongs to the account in `anonuid`. |
 | `mount-mismatch: …` | The server and the host do not see the same directory. | `mount` and `hostRoot` must name the same tree: compare the export path with `hostRoot`. |
@@ -615,8 +660,10 @@ Start with `POST /exec-hosts/<id>/check` and read `health.reason` and
    (`execHostAllow`). Sessions left on it can no longer be resumed once it is
    gone.
 3. Copy anything you want to keep out of `/srv/swarm-exec/workspace/`.
-4. Remove the entry from `exec-hosts.json`, then restart the instance (this also
-   closes the host's SSH connection; removing the entry alone leaves it open).
+4. Remove the entry from `exec-hosts.json`. No restart is needed: at the next
+   re-read of the file the server closes the host's SSH connection (and its two
+   tunnels) once no session uses it any more. Setting `"enabled": false` does
+   the same.
 5. On the server: delete `<dataDir>/ssh/known_hosts.<id>` and
    `<dataDir>/s/<id>.sock*`, remove the compose bind if it was the last host,
    `umount` the export, remove its fstab line, delete the key.
