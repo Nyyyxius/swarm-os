@@ -70,6 +70,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { withModule } from '../../logger.js';
+import { readRegularFileSync } from '../exec-hosts/safe-fs.js';
 import type { Config, EffortLevel, PermissionMode } from '../../config.js';
 import { hostExec as nodeHostExec } from '../orchestrator/ssh-exec.js';
 import { isSshExecHost, tryBuiltinExecHost, type ExecHost } from '../exec-hosts/index.js';
@@ -1289,7 +1290,9 @@ export class GeminiProvider implements AgentProvider {
   /** Parse a `settings.json`, or `null` when it is missing / unreadable / not an object. */
   private _readSettings(file: string): GeminiSettings | null {
     try {
-      const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+      // Never a plain read: on a remote host this file sits on its export
+      // (`safe-fs.ts` — a planted FIFO must fail fast, not hang).
+      const parsed: unknown = JSON.parse(readRegularFileSync(file));
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
       return parsed as GeminiSettings;
     } catch {

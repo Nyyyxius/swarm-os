@@ -7,6 +7,7 @@ import * as path from 'node:path';
 import type { Config } from '../../config.js';
 import { ExecHostRegistry, ExecHostUnavailableError } from './index.js';
 import { HostTunnels, classifyMasterFailure, type MasterSpawn } from './tunnels.js';
+import { FAST_MS, killFifoRescuers, plantFifo } from './fifo.fixture.js';
 
 let dir: string | undefined;
 let mount: string;
@@ -62,11 +63,11 @@ const listener = { ensureStarted: async () => 41234 };
  * A healthy host, simulated: it sees the server's marker under the test mount
  * (the export), writes its own, answers both forwards, has claude only.
  */
-function healthyHost(extra: { seed?: string; facts?: string[] } = {}) {
+function healthyHost(extra: { seed?: string; facts?: string[]; mount?: string } = {}) {
   return async (_h: unknown, input: { argv: string[] }) => {
     const script = input.argv[2] ?? '';
     const nonce = /host-([a-z0-9-]+)/.exec(script)?.[1] ?? '';
-    const hd = path.join(mount, 'runtime', '.health');
+    const hd = path.join(extra.mount ?? mount, 'runtime', '.health');
     const seen = fs.existsSync(path.join(hd, `server-${nonce}`));
     fs.writeFileSync(path.join(hd, `host-${nonce}`), nonce);
     const lines = [
@@ -89,9 +90,10 @@ function healthyHost(extra: { seed?: string; facts?: string[] } = {}) {
 /** A mount table where the test's export is its own `nosymfollow` mount. */
 const safeMounts = (): string =>
   `22 1 0:21 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n` +
-  `90 22 0:50 / ${mount} rw,nosymfollow,noatime shared:2 - nfs4 h:/srv/x rw\n`;
+  `90 22 0:50 / ${mount} rw,nosuid,nodev,nosymfollow,noatime shared:2 - nfs4 h:/srv/x rw\n`;
 
 afterEach(() => {
+  killFifoRescuers();
   if (dir) fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -286,7 +288,7 @@ describe('HostTunnels.ensureReady', () => {
         return healthyHost()(h, input);
       },
       sleep: async () => undefined,
-      mountInfo: () => safeMounts().replace('rw,nosymfollow,noatime', 'rw,noatime'),
+      mountInfo: () => safeMounts().replace('rw,nosuid,nodev,nosymfollow,noatime', 'rw,nosuid,nodev,noatime'),
     });
     await expect(t.ensureReady(reg.require('exec-1'))).rejects.toThrow(/without nosymfollow/);
     expect(reg.health('exec-1').state).toBe('down');
@@ -330,6 +332,163 @@ describe('HostTunnels.ensureReady', () => {
     expect(await t.confirmTransportLoss(host)).toBe(true);
     expect(reg.health('exec-1')).toMatchObject({ state: 'down', reason: 'transport-lost' });
     await t.stopAll();
+  });
+
+  it('an exit 255 on a host already down keeps its reason, even with a live master (M2)', async () => {
+    const { reg, config } = setup();
+    const t = new HostTunnels(reg, config, {
+      hookListener: listener,
+      spawnMaster: fakeMaster([{ code: 0 }], []),
+      runSsh: async (args) => ({ code: args.includes('check') ? 0 : 255, stderr: '' }),
+      hostExec: healthyHost(),
+      sleep: async () => undefined,
+      mountInfo: safeMounts,
+    });
+    const host = reg.require('exec-1');
+    await t.ensureReady(host);
+    // The host went down for a reason of its own (an unsafe remount)…
+    reg.setHealth('exec-1', 'down', 'mount-unsafe: /mnt is mounted without nodev');
+    // …then an agent crashes there; the master still answers.
+    t.noteTransportLost('exec-1');
+    expect(reg.health('exec-1').reason).toMatch(/^mount-unsafe/);
+    expect(await t.confirmTransportLoss(host)).toBe(false);
+    expect(reg.health('exec-1')).toMatchObject({ state: 'down', reason: 'mount-unsafe: /mnt is mounted without nodev' });
+    await t.stopAll();
+  });
+
+  it('a master replaced since the session spawned makes its exit 255 a transport loss', async () => {
+    const { reg, config } = setup();
+    let alive = true;
+    const t = new HostTunnels(reg, config, {
+      hookListener: listener,
+      spawnMaster: fakeMaster([{ code: 0 }, { code: 0 }], []),
+      runSsh: async (args) => ({ code: args.includes('check') && alive ? 0 : 255, stderr: '' }),
+      hostExec: healthyHost(),
+      sleep: async () => undefined,
+      mountInfo: safeMounts,
+    });
+    const host = reg.require('exec-1');
+    await t.ensureReady(host);
+    const gen = t.masterGeneration('exec-1');
+    expect(gen).toBe(1);
+    // The link drops; a concurrent spawn re-creates the master before this
+    // session's exit is examined.
+    t.noteTransportLost('exec-1');
+    alive = false;
+    const restarting = t.ensureReady(host, { retry: true });
+    alive = true;
+    await restarting;
+    expect(t.masterGeneration('exec-1')).toBe(2);
+    expect(await t.confirmTransportLoss(host, gen)).toBe(true);
+    // A session spawned under the new master: its exit 255 is a crash.
+    t.noteTransportLost('exec-1');
+    expect(await t.confirmTransportLoss(host, 2)).toBe(false);
+    expect(reg.health('exec-1').state).toBe('ok');
+    await t.stopAll();
+  });
+
+  it('a FIFO the host plants as its marker fails the check fast, no worker pinned', async () => {
+    const { reg, config } = setup();
+    const t = new HostTunnels(reg, config, {
+      hookListener: listener,
+      spawnMaster: fakeMaster([{ code: 0 }], []),
+      runSsh: async (args) => ({ code: args.includes('check') ? 0 : 255, stderr: '' }),
+      hostExec: async (h, input) => {
+        const r = await healthyHost()(h, input);
+        const nonce = /host-([a-z0-9-]+)/.exec(input.argv[2] ?? '')?.[1] ?? '';
+        const marker = path.join(mount, 'runtime', '.health', `host-${nonce}`);
+        fs.rmSync(marker);
+        plantFifo(marker);
+        return r;
+      },
+      sleep: async () => undefined,
+      mountInfo: safeMounts,
+    });
+    const t0 = Date.now();
+    await expect(t.ensureReady(reg.require('exec-1'))).rejects.toBeInstanceOf(ExecHostUnavailableError);
+    expect(Date.now() - t0).toBeLessThan(FAST_MS);
+    expect(reg.health('exec-1').details?.mount?.hostToServer).toBe(false);
+    await t.stopAll();
+  });
+
+  it('closes the master of a host removed or disabled in the file, unless sessions still use it', async () => {
+    const { reg, config } = setup();
+    const file = path.join(config.dataDir, 'exec-hosts.json');
+    const def = JSON.parse(fs.readFileSync(file, 'utf8')) as { hosts: Array<Record<string, unknown>> };
+    const second = { ...def.hosts[0], id: 'exec-2', mount: `${mount}-2`, remotePorts: { mcp: 20020, hook: 20021 } };
+    fs.mkdirSync(path.join(`${mount}-2`, 'runtime'), { recursive: true });
+    const write = (hosts: Array<Record<string, unknown>>): void => {
+      fs.writeFileSync(file, JSON.stringify({ hosts }));
+      // A distinct mtime even on a coarse-grained filesystem.
+      const at = new Date(Date.now() + Math.floor(Math.random() * 1e6));
+      fs.utimesSync(file, at, at);
+    };
+    write([def.hosts[0] as Record<string, unknown>, second]);
+    const exits: string[] = [];
+    let live = 1;
+    const t = new HostTunnels(reg, config, {
+      hookListener: listener,
+      spawnMaster: fakeMaster([{ code: 0 }, { code: 0 }], []),
+      runSsh: async (args) => {
+        if (args.includes('exit')) exits.push(args.find((a) => a.startsWith('ControlPath=')) ?? '');
+        return { code: args.includes('check') ? 0 : 255, stderr: '' };
+      },
+      hostExec: (h, input) => healthyHost({ mount: h.id === 'exec-2' ? `${mount}-2` : mount })(h, input),
+      sleep: async () => undefined,
+      mountInfo: () =>
+        safeMounts() + `91 22 0:51 / ${mount}-2 rw,nosuid,nodev,nosymfollow shared:3 - nfs4 h:/srv/y rw\n`,
+      liveSessions: (id) => (id === 'exec-2' ? live : 0),
+    });
+    await t.ensureReady(reg.require('exec-1'));
+    await t.ensureReady(reg.require('exec-2'));
+    exits.length = 0; // the start-up `-O exit` of each (stale-master policy)
+
+    // exec-2 removed while a session still uses it: kept.
+    write([def.hosts[0] as Record<string, unknown>]);
+    await t.retireRemovedMasters();
+    expect(exits).toHaveLength(0);
+    // Its last session is gone: closed at the next pass.
+    live = 0;
+    await t.retireRemovedMasters();
+    expect(exits).toHaveLength(1);
+    expect(exits[0]).toContain('exec-2');
+
+    // exec-1 disabled: closed through the file-change notification alone.
+    write([{ ...(def.hosts[0] as Record<string, unknown>), enabled: false }]);
+    reg.listRemote();
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    expect(exits).toHaveLength(2);
+    expect(exits[1]).toContain('exec-1');
+    await t.stopAll();
+  });
+
+  it('shutdown closes every master it started, including a removed host kept for its sessions', async () => {
+    const { reg, config } = setup();
+    const file = path.join(config.dataDir, 'exec-hosts.json');
+    const exits: string[] = [];
+    const t = new HostTunnels(reg, config, {
+      hookListener: listener,
+      spawnMaster: fakeMaster([{ code: 0 }], []),
+      runSsh: async (args) => {
+        if (args.includes('exit')) exits.push(args.join(' '));
+        return { code: args.includes('check') ? 0 : 255, stderr: '' };
+      },
+      hostExec: healthyHost(),
+      sleep: async () => undefined,
+      mountInfo: safeMounts,
+      liveSessions: () => 1,
+    });
+    await t.ensureReady(reg.require('exec-1'));
+    exits.length = 0;
+    fs.writeFileSync(file, JSON.stringify({ hosts: [] }));
+    const at = new Date(Date.now() + 5_000);
+    fs.utimesSync(file, at, at);
+    expect(reg.listRemote()).toHaveLength(0);
+    await t.retireRemovedMasters();
+    expect(exits).toHaveLength(0);
+    await t.stopAll();
+    expect(exits).toHaveLength(1);
+    expect(exits[0]).toContain('exec-1');
   });
 
   it('killOrphans runs the kill script and reports what remains', async () => {

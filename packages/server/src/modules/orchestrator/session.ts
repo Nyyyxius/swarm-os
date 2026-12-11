@@ -27,6 +27,7 @@ import {
   SESSION_MARKER_ENV,
 } from '../exec-hosts/ssh.js';
 import { sessionDirFor } from './mcp-config.js';
+import { replaceRegularFileSync } from '../exec-hosts/safe-fs.js';
 import {
   ContextUsageTracker,
   addTokenUsage,
@@ -475,11 +476,15 @@ export interface SessionInit {
    *    than blocking the event loop ~15 s on a dead soft-NFS export;
    *  - `onTransportLost()`: called synchronously when the agent's ssh exits 255
    *    without a stop request — BEFORE that cleanup — so the host is marked
-   *    `down` first and the guard above already says no.
+   *    `down` first and the guard above already says no;
+   *  - `masterGeneration`: the generation of the host's ssh master when this
+   *    session was spawned (`HostTunnels.masterGeneration`), so an exit 255
+   *    can be told apart from a crash even if the master was replaced since.
    */
   hostHooks?: {
     mayTouchMount(): boolean;
     onTransportLost(): void;
+    masterGeneration?: number;
   } | null;
   /**
    * Monitoring (docs/monitoring-agents.md, Lot 2) — TTL, model limit resolver
@@ -3094,23 +3099,9 @@ export class Session extends EventEmitter {
     try {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       // Replace rather than write through: a stale symlink at this path would
-      // send the secrets wherever it points.
-      try {
-        fs.rmSync(file, { force: true });
-      } catch {
-        /* nothing to remove */
-      }
-      const fd = fs.openSync(file, 'w', 0o600);
-      try {
-        fs.writeSync(fd, `${lines.join('\n')}\n`);
-      } finally {
-        fs.closeSync(fd);
-      }
-      try {
-        fs.chmodSync(file, 0o600);
-      } catch {
-        /* best-effort */
-      }
+      // send the secrets wherever it points, and on a remote host's export a
+      // FIFO planted here would hang a plain `open('w')` forever (`safe-fs.ts`).
+      replaceRegularFileSync(file, `${lines.join('\n')}\n`, 0o600);
       this._remoteEnvFile = file;
       log.info({
         event: 'session.secret_env_written',
@@ -3261,6 +3252,11 @@ export class Session extends EventEmitter {
     if (this._status !== 'interrupted') return;
     this._stopReason = reason;
     this._notifyState(true);
+  }
+
+  /** See `SessionInit.hostHooks.masterGeneration`; `undefined` off a remote host. */
+  get masterGenerationAtSpawn(): number | undefined {
+    return this._hostHooks?.masterGeneration;
   }
 
   /** Id of the exec host this agent runs on. */

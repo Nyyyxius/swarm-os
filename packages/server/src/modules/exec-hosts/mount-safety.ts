@@ -20,6 +20,11 @@
  * READS through a link under a mount: the session files it reads back
  * (`.claude.json`, `settings.json`, `config.toml`) are regular files it wrote.
  *
+ * `nodev` and `nosuid` are required alongside it (a device node or setuid
+ * binary planted in the export means nothing on the server side then). No
+ * mount option covers FIFOs: every server-side open under a mount goes
+ * through `safe-fs.ts` instead.
+ *
  * Checked from `/proc/self/mountinfo` (a local pseudo-file: never blocks on a
  * dead export), so a missing option marks the host `down` with a reason before
  * anything touches the mount. Defence in depth: the top-level directories of
@@ -30,6 +35,10 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 export interface MountInfoEntry {
+  /** Field 1: this mount's id. */
+  id: number;
+  /** Field 2: the id of the mount it sits on. */
+  parentId: number;
   mountPoint: string;
   /** Per-mount options (field 6): `rw`, `nosymfollow`, `noatime`, … */
   options: string[];
@@ -50,6 +59,8 @@ export function parseMountInfo(text: string): MountInfoEntry[] {
     const sep = fields.indexOf('-');
     if (fields.length < 7 || sep < 6) continue;
     out.push({
+      id: Number(fields[0]),
+      parentId: Number(fields[1]),
       mountPoint: unescapeMountField(fields[4] as string),
       options: (fields[5] as string).split(','),
       fsType: fields[sep + 1] ?? '',
@@ -59,8 +70,12 @@ export function parseMountInfo(text: string): MountInfoEntry[] {
 }
 
 /**
- * The mount `p` lives on: the LAST entry (a later mount over the same point
- * shadows the earlier one) with the longest mount point containing `p`.
+ * The mount `p` lives on. Entries are in mount order: a later entry at the
+ * same point shadows an earlier one, and a deeper mount point wins over its
+ * ancestors — UNLESS the ancestor was mounted afterwards ON TOP of it (a mount
+ * over `/mnt` made after `/mnt/dev2` hides `/mnt/dev2` entirely: the path now
+ * resolves into the new `/mnt`). A deeper entry mounted on that later
+ * ancestor (its `parentId`) is visible again and wins as usual.
  */
 export function mountFor(p: string, entries: readonly MountInfoEntry[]): MountInfoEntry | null {
   let best: MountInfoEntry | null = null;
@@ -68,13 +83,23 @@ export function mountFor(p: string, entries: readonly MountInfoEntry[]): MountIn
     const mp = e.mountPoint;
     const covers = mp === '/' || p === mp || p.startsWith(mp + '/');
     if (!covers) continue;
-    if (!best || mp.length >= best.mountPoint.length) best = e;
+    if (!best || mp.length >= best.mountPoint.length) {
+      best = e;
+      continue;
+    }
+    // `e` is a shallower mount made after `best`: it hides `best` unless
+    // `best` was mounted on it (impossible in mount order, but cheap to rule
+    // out for a namespace whose table is not in order).
+    if (best.parentId !== e.id) best = e;
   }
   return best;
 }
 
+/** Per-mount options the export must carry (`/proc/self/mountinfo` field 6). */
+export const REQUIRED_MOUNT_OPTIONS = ['nosymfollow', 'nodev', 'nosuid'] as const;
+
 /**
- * `null` when `mount` is on its own mount with `nosymfollow`, else the reason
+ * `null` when `mount` is on its own mount with `REQUIRED_MOUNT_OPTIONS`, else the reason
  * the host must not be used. Pure over the mountinfo text.
  */
 export function checkMountOptions(mount: string, mountInfoText: string): string | null {
@@ -82,8 +107,13 @@ export function checkMountOptions(mount: string, mountInfoText: string): string 
   if (!entry || entry.mountPoint === '/') {
     return `mount-unsafe: nothing is mounted at ${mount}`;
   }
-  if (!entry.options.includes('nosymfollow')) {
-    return `mount-unsafe: ${entry.mountPoint} is mounted without nosymfollow`;
+  // nosymfollow: no server-side path resolution through a host's link.
+  // nodev: a device node the host plants is not a device for the server.
+  // nosuid: a setuid binary on the export gains nothing on the server side.
+  // (FIFOs are not covered by any option: `safe-fs.ts` handles those.)
+  const missing = REQUIRED_MOUNT_OPTIONS.filter((o) => !entry.options.includes(o));
+  if (missing.length > 0) {
+    return `mount-unsafe: ${entry.mountPoint} is mounted without ${missing.join(',')}`;
   }
   return null;
 }

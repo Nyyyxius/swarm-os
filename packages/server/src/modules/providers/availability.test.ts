@@ -63,6 +63,21 @@ function setup(opts: {
 }
 
 describe('ProviderAvailabilityCache', () => {
+  it('invalidateUnavailable drops a negative verdict (host recovered) but keeps a positive one', async () => {
+    const s = setup({ probe: (n) => (n === 1 ? { available: false, reason: 'host down' } : { available: true }) });
+    expect((await s.cache.resolve('scriptable', 50)).available).toBe(false);
+    // Within the TTL: still served from the cache…
+    expect((await s.cache.resolve('scriptable', 50)).available).toBe(false);
+    expect(s.calls()).toBe(1);
+    // …until the host's health changes.
+    s.cache.invalidateUnavailable();
+    expect((await s.cache.resolve('scriptable', 50)).available).toBe(true);
+    expect(s.calls()).toBe(2);
+    s.cache.invalidateUnavailable();
+    await s.cache.resolve('scriptable', 50);
+    expect(s.calls()).toBe(2);
+  });
+
   it('probes once and then serves the cached verdict within the TTL', async () => {
     const s = setup({ probe: () => ({ available: true, version: '1.2.3' }) });
 

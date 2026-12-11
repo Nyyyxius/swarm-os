@@ -6,6 +6,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { replaceRegularFileSync } from '../exec-hosts/safe-fs.js';
 
 /** Default mode for a per-session file: readable by the agent's user only. */
 export const SESSION_FILE_MODE = 0o600;
@@ -33,29 +34,22 @@ export const SESSION_EXEC_MODE = 0o700;
  *     re-preparing the same session id.
  *
  * `fs.rmSync` on a symlink removes the LINK and never touches its target, so
- * the shared file is safe by construction. The explicit `chmodSync` is there
- * because `writeFileSync`'s `mode` is masked by the process umask on create and
- * ignored entirely for a file that already exists.
+ * the shared file is safe by construction. The new file is created with
+ * `O_EXCL` and its mode set on the fd (`open`'s mode is masked by the umask).
  *
- * Throws whatever `writeFileSync` throws — every caller already treats a failed
- * per-session write as a phase-A failure. Only the removal is best-effort.
+ * Throws whatever the open / write throws — every caller already treats a
+ * failed per-session write as a phase-A failure. Only the removal is
+ * best-effort.
  */
 export function writeSessionFile(
   file: string,
   contents: string,
   mode: number = SESSION_FILE_MODE,
 ): void {
-  try {
-    fs.rmSync(file, { force: true });
-  } catch {
-    /* nothing to remove — or a directory we are about to fail on anyway */
-  }
-  fs.writeFileSync(file, contents, { mode });
-  try {
-    fs.chmodSync(file, mode);
-  } catch {
-    /* best-effort */
-  }
+  // Remove + exclusive create, never blocking on a special file: the per-session
+  // dir of a remote host sits on its export, where that host's account can
+  // plant a FIFO at this very path (`exec-hosts/safe-fs.ts`).
+  replaceRegularFileSync(file, contents, mode);
 }
 
 /** `writeSessionFile` for a JSON body: 2-space indent, trailing newline, 0600. */

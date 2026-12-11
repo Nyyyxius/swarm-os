@@ -58,6 +58,7 @@ import type { ExecHost } from '../exec-hosts/index.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { withModule } from '../../logger.js';
+import { readRegularFileSync } from '../exec-hosts/safe-fs.js';
 import type { Config, EffortLevel, PermissionMode } from '../../config.js';
 import {
   buildNotificationHookCommand,
@@ -641,7 +642,18 @@ export class CodexProvider implements AgentProvider {
    * so a second write must replace the first instead of stacking onto it.
    */
   private _rewriteMcpSection(configPath: string, block: string | null): void {
-    const raw = fs.readFileSync(configPath, 'utf8');
+    // Never a plain read: on a remote host this file sits on its export, and
+    // a FIFO planted here would block the event loop forever (`safe-fs.ts`).
+    // Something that is not OUR regular file (a link, a FIFO) holds nothing of
+    // ours to keep: start from empty and replace it below.
+    let raw: string;
+    try {
+      raw = readRegularFileSync(configPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ELOOP' && code !== 'ENOTREG') throw err;
+      raw = '';
+    }
     const idx = raw.indexOf(MCP_SECTION_MARKER);
     const head =
       idx >= 0 ? raw.slice(0, idx) : raw.length === 0 || raw.endsWith('\n') ? raw : `${raw}\n`;

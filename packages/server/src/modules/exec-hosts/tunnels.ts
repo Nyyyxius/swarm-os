@@ -44,6 +44,7 @@ import {
   claudeSharedDirs,
   parseOrphanKillOutput,
   remotePidFile,
+  type SshEndpoint,
 } from './ssh.js';
 import {
   checkExportTopDirs,
@@ -53,6 +54,7 @@ import {
   type MountInfoReader,
 } from './mount-safety.js';
 import { evaluateHostCheck, type HostCheckVerdict } from './health.js';
+import { createRegularFile, readRegularFile, replaceRegularFile } from './safe-fs.js';
 
 /** Budget of each server-side I/O on a host mount during the check. */
 const MOUNT_IO_TIMEOUT_MS = 5_000;
@@ -98,6 +100,11 @@ export interface HostTunnelsDeps {
   mountInfo?: MountInfoReader;
   /** Provider binaries the check resolves on the host (live: plugins add providers). */
   binaries?: () => readonly string[];
+  /**
+   * Sessions still bound to a host (live, or waiting for an in-place resume).
+   * A removed / disabled host's master is closed only when this says 0.
+   */
+  liveSessions?: (hostId: string) => number;
 }
 
 interface HostState {
@@ -111,6 +118,18 @@ interface HostState {
   lastCheck: { state: 'ok' | 'degraded' | 'down'; reason: string | null } | null;
   /** Health before `noteTransportLost`, restored when the loss is disproved. */
   beforeLoss: { state: ExecHostHealthState; reason: string | null } | null;
+  /**
+   * Bumped each time this process starts a new master. A session records it at
+   * spawn: if it changed by the time that session's exit 255 is examined, the
+   * master the session used is gone, whatever `-O check` says now.
+   */
+  generation: number;
+  /** Where the last master was started — kept so it can still be closed after its host left the file. */
+  ep: SshEndpoint | null;
+  /** A retire (`-O exit`) is running. */
+  closing: boolean;
+  /** The "kept: sessions still bound" warning was logged for this retirement. */
+  retireWarned: boolean;
 }
 
 /** Classify a failed master start from its stderr. */
@@ -159,6 +178,7 @@ export class HostTunnels {
   private readonly _sleep: (ms: number) => Promise<void>;
   private readonly _mountInfo: MountInfoReader;
   private readonly _binaries: () => readonly string[];
+  private readonly _liveSessions: (hostId: string) => number;
   private _hookListener: HookListenerPort | null;
 
   constructor(
@@ -179,6 +199,13 @@ export class HostTunnels {
     this._sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms).unref?.()));
     this._mountInfo = deps.mountInfo ?? readProcMountInfo;
     this._binaries = deps.binaries ?? (() => DEFAULT_CHECK_BINARIES);
+    this._liveSessions = deps.liveSessions ?? (() => 0);
+    // A host removed from (or disabled in) the file must not keep its master —
+    // and both reverse forwards into this server — alive until the process
+    // exits. Checked whenever the file is re-read with a change.
+    registry.onDefinitionsChanged(() => {
+      void this.retireRemovedMasters();
+    });
   }
 
   /** Wire the hook listener once the HTTP layer has built its handler. */
@@ -189,7 +216,18 @@ export class HostTunnels {
   private _st(id: string): HostState {
     let s = this._state.get(id);
     if (!s) {
-      s = { masterUp: false, touched: false, preparedAt: 0, inflight: null, lastCheck: null, beforeLoss: null };
+      s = {
+        masterUp: false,
+        touched: false,
+        preparedAt: 0,
+        inflight: null,
+        lastCheck: null,
+        beforeLoss: null,
+        generation: 0,
+        ep: null,
+        closing: false,
+        retireWarned: false,
+      };
       this._state.set(id, s);
     }
     return s;
@@ -294,6 +332,8 @@ export class HostTunnels {
     }
     st.masterUp = false;
     st.touched = true;
+    st.ep = ep;
+    st.retireWarned = false;
     // Nobody answers on the socket: it is stale (master killed) and would make
     // the new master print "already exists, disabling multiplexing" and run as
     // a plain connection — unlink it (Lot 0).
@@ -323,6 +363,7 @@ export class HostTunnels {
       const res = await this._startMasterOnce(host, args);
       if (res.code === 0) {
         st.masterUp = true;
+        st.generation++;
         log.info({
           event: 'exec_host.master_up',
           hostId: host.id,
@@ -447,10 +488,7 @@ export class HostTunnels {
       await withDeadline(
         (async () => {
           await fs.promises.mkdir(healthDir, { recursive: true, mode: 0o700 });
-          await fs.promises.writeFile(path.join(healthDir, `server-${nonce}`), nonce, {
-            mode: 0o600,
-            flag: 'wx',
-          });
+          await createRegularFile(path.join(healthDir, `server-${nonce}`), nonce, 0o600);
         })(),
         MOUNT_IO_TIMEOUT_MS,
         'server marker write',
@@ -484,7 +522,14 @@ export class HostTunnels {
     if (output.facts.hostWrite === 'ok' && serverWriteError === null) {
       const marker = path.join(healthDir, `host-${nonce}`);
       try {
-        const got = await withDeadline(fs.promises.readFile(marker, 'utf8'), MOUNT_IO_TIMEOUT_MS, 'host marker read');
+        // `readRegularFile`, not `readFile`: the HOST writes this file, and a
+        // FIFO in its place would pin a libuv worker forever — the deadline
+        // frees the caller, not the worker; four checks would drain the pool.
+        const got = await withDeadline(
+          readRegularFile(marker, { maxBytes: 4096 }),
+          MOUNT_IO_TIMEOUT_MS,
+          'host marker read',
+        );
         hostMarker = got.trim() === nonce ? true : 'wrong content';
         await withDeadline(fs.promises.rm(marker, { force: true }), MOUNT_IO_TIMEOUT_MS, 'host marker rm');
       } catch (err) {
@@ -549,22 +594,50 @@ export class HostTunnels {
   noteTransportLost(hostId: string): void {
     const st = this._st(hostId);
     const prev = this.registry.health(hostId);
-    if (prev.state !== 'down') st.beforeLoss = { state: prev.state, reason: prev.reason };
     st.masterUp = false;
     st.preparedAt = 0;
+    // Already down: KEEP that reason (`mount-unsafe`, a stalled export…).
+    // Overwriting it with `transport-lost` would let `confirmTransportLoss`
+    // — which only knows "the master answers" — put the host back to `ok`,
+    // and the crash path would then run its cleanups on that very mount.
+    if (prev.state === 'down') return;
+    if (st.beforeLoss === null) st.beforeLoss = { state: prev.state, reason: prev.reason };
     this.registry.setHealth(hostId, 'down', 'transport-lost');
+  }
+
+  /** The master generation a session spawned now would use (see `HostState.generation`). */
+  masterGeneration(hostId: string): number {
+    return this._state.get(hostId)?.generation ?? 0;
   }
 
   /**
    * Was that ssh exit 255 really the LINK? OpenSSH also exits 255 when the
    * remote command dies of a signal (OOM, SIGSEGV) under a healthy master. A
    * real loss takes the master down with it (or the master noticed first —
-   * that is what kills its clients), so `ssh -O check` tells the two apart.
-   * When the master still answers, the host's previous health is restored and
-   * `false` is returned: an agent crash, not a transport loss.
+   * that is what kills its clients), so `ssh -O check` tells the two apart —
+   * provided it is still the SAME master: a concurrent `ensureReady` (another
+   * spawn, the resume of a sibling) may already have replaced a dead one, and
+   * the new one answering proves nothing about the session's link. Hence
+   * `spawnGeneration`, the generation the session was spawned under: a
+   * different current generation is a transport loss.
+   *
+   * When the session's master still answers, the host's health from before
+   * `noteTransportLost` is restored (only if that call recorded one — a host
+   * already `down` keeps its own reason) and `false` is returned: an agent
+   * crash, not a transport loss.
    */
-  async confirmTransportLoss(host: ExecHost): Promise<boolean> {
+  async confirmTransportLoss(host: ExecHost, spawnGeneration?: number): Promise<boolean> {
     if (!isRemoteExecHost(host)) return false;
+    const st = this._st(host.id);
+    if (spawnGeneration !== undefined && spawnGeneration !== st.generation) {
+      log.info({
+        event: 'exec_host.exit_255_master_replaced',
+        hostId: host.id,
+        spawnGeneration,
+        generation: st.generation,
+      });
+      return true;
+    }
     let alive = false;
     try {
       alive = await this.checkMaster(host);
@@ -572,16 +645,56 @@ export class HostTunnels {
       alive = false;
     }
     if (!alive) return true;
-    const st = this._st(host.id);
+    // Re-checked after the await: a master restarted meanwhile is not the
+    // session's master either.
+    if (spawnGeneration !== undefined && spawnGeneration !== st.generation) return true;
     st.masterUp = true;
     const prev = st.beforeLoss;
     st.beforeLoss = null;
     const cur = this.registry.health(host.id);
-    if (cur.state === 'down' && cur.reason === 'transport-lost') {
-      this.registry.setHealth(host.id, prev?.state ?? 'ok', prev?.reason ?? null);
+    if (prev !== null && cur.state === 'down' && cur.reason === 'transport-lost') {
+      this.registry.setHealth(host.id, prev.state, prev.reason);
     }
     log.info({ event: 'exec_host.exit_255_master_alive', hostId: host.id });
     return false;
+  }
+
+  /**
+   * Close the master of every host this process started one for that is no
+   * longer in the file, or is now `enabled: false` — unless sessions are still
+   * bound to it (live, or waiting for an in-place resume): killing their master
+   * would turn an edit into a transport loss for each of them. Those are kept
+   * and logged; the next file change or supervision poll tries again.
+   */
+  async retireRemovedMasters(): Promise<void> {
+    const current = new Map(this.registry.listRemote().map((h) => [h.id, h]));
+    await Promise.all(
+      [...this._state.entries()].map(async ([id, st]) => {
+        if (!st.touched || st.ep === null || st.closing || st.inflight) return;
+        const host = current.get(id);
+        if (host && host.enabled) return;
+        const live = this._liveSessions(id);
+        if (live > 0) {
+          if (!st.retireWarned) {
+            st.retireWarned = true;
+            log.warn({ event: 'exec_host.retired_master_kept', hostId: id, liveSessions: live });
+          }
+          return;
+        }
+        st.closing = true;
+        try {
+          await this._runSsh(buildMasterControlArgs(st.ep, 'exit'), 5_000);
+        } finally {
+          st.closing = false;
+        }
+        st.masterUp = false;
+        st.touched = false;
+        st.preparedAt = 0;
+        st.lastCheck = null;
+        if (!host) this._state.delete(id);
+        log.info({ event: 'exec_host.master_retired', hostId: id, reason: host ? 'disabled' : 'removed' });
+      }),
+    );
   }
 
   private _armPoll(): void {
@@ -594,6 +707,7 @@ export class HostTunnels {
 
   /** Supervision: a started master that stopped answering marks its host `down`. */
   async _pollOnce(): Promise<void> {
+    await this.retireRemovedMasters();
     for (const host of this.registry.listRemote()) {
       const st = this._state.get(host.id);
       if (!st?.masterUp || st.inflight) continue;
@@ -612,18 +726,21 @@ export class HostTunnels {
     }
   }
 
-  /** Shutdown: close every master this process started. Best-effort. */
+  /**
+   * Shutdown: close every master this process started — listed in the file or
+   * not (a host removed while sessions still used it keeps its master until
+   * here). Best-effort.
+   */
   async stopAll(): Promise<void> {
     if (this._poll) {
       clearInterval(this._poll);
       this._poll = null;
     }
     await Promise.all(
-      this.registry.listRemote().map(async (host) => {
-        const st = this._state.get(host.id);
-        if (!st?.touched) return;
+      [...this._state.values()].map(async (st) => {
+        if (!st.touched || st.ep === null) return;
         st.masterUp = false;
-        await this._runSsh(buildMasterControlArgs(sshEndpointOf(host), 'exit'), 5_000);
+        await this._runSsh(buildMasterControlArgs(st.ep, 'exit'), 5_000);
       }),
     );
   }
@@ -633,8 +750,8 @@ export class HostTunnels {
  * Write the trust seed under the mount: asynchronously and bounded (a stalled
  * export must not block the event loop, §4.2), and never through a link the
  * host may have planted there — the old file is removed (`rm` does not follow)
- * and the new one created with `O_EXCL`, which refuses an existing path,
- * symlink included.
+ * and the new one created with `O_EXCL | O_NONBLOCK` (`safe-fs.ts`), which
+ * refuses anything planted in between, symlink or FIFO.
  */
 async function writeSeed(hostId: string, seedPath: string, body: string): Promise<void> {
   const fsp = fs.promises;
@@ -642,8 +759,7 @@ async function writeSeed(hostId: string, seedPath: string, body: string): Promis
     await withDeadline(
       (async () => {
         await fsp.mkdir(path.dirname(seedPath), { recursive: true, mode: 0o700 });
-        await fsp.rm(seedPath, { force: true });
-        await fsp.writeFile(seedPath, body, { mode: 0o600, flag: 'wx' });
+        await replaceRegularFile(seedPath, body, 0o600);
       })(),
       10_000,
       `write ${seedPath}`,

@@ -359,7 +359,14 @@ export class Spawner {
             .list()
             .filter((p) => p.id !== 'opencode')
             .map((p) => p.binary),
+        liveSessions: (hostId) => this.liveSessionsOnHost(hostId),
       });
+    // A negative availability verdict on a remote host is cached for the TTL;
+    // once the host recovers, or a fresh check finds a binary it lacked, the
+    // UI must not keep reporting "unavailable" for up to a minute.
+    this.execHosts.onHealthChanged((hostId) => {
+      this._hostAvailability.get(hostId)?.cache.invalidateUnavailable();
+    });
     this.pluginTools = deps.pluginTools ?? null;
     this.features = deps.features ?? null;
     this.providerAvailability = new ProviderAvailabilityCache({

@@ -31,6 +31,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import * as path from 'node:path';
 import type { AgentTransport, Config } from '../../config.js';
+import { withModule } from '../../logger.js';
 import { ExecHostsFile, EXEC_HOSTS_FILENAME, type ExecHostDefinition } from './file.js';
 import {
   controlPathFor,
@@ -40,6 +41,8 @@ import {
 } from './ssh.js';
 import { toHostPath } from '../orchestrator/path-translate.js';
 import { IDENTITY_PATH_MAPPER, type AgentPathMapper } from '../providers/types.js';
+
+const log = withModule('exec-hosts');
 
 /** Id of the host synthesised from the env config. Persisted rows with no host mean this one. */
 export const BUILTIN_EXEC_HOST_ID = 'builtin';
@@ -515,6 +518,8 @@ export class ExecHostRegistry {
   /** Built hosts, keyed by id, rebuilt when the definition object changes. */
   private readonly _built = new Map<string, { def: ExecHostDefinition; host: RemoteExecHost }>();
   private readonly _health = new Map<string, ExecHostHealth>();
+  private readonly _defListeners = new Set<() => void>();
+  private readonly _healthListeners = new Set<(id: string) => void>();
 
   constructor(
     private readonly config: Config,
@@ -544,6 +549,7 @@ export class ExecHostRegistry {
     const { hosts } = this._file.read();
     const out: RemoteExecHost[] = [];
     const live = new Set<string>();
+    let changed = false;
     for (const def of hosts) {
       live.add(def.id);
       const cached = this._built.get(def.id);
@@ -554,9 +560,46 @@ export class ExecHostRegistry {
       const host = userExecHost(def, this.config);
       this._built.set(def.id, { def, host });
       out.push(host);
+      changed = true;
     }
-    for (const id of [...this._built.keys()]) if (!live.has(id)) this._built.delete(id);
+    for (const id of [...this._built.keys()]) {
+      if (!live.has(id)) {
+        this._built.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) this._emit(this._defListeners, undefined);
     return out;
+  }
+
+  /**
+   * Called (synchronously, after the new definitions are in place) whenever a
+   * read of the file finds hosts added, removed or redefined. The file is read
+   * lazily, so this fires at the first use after an edit — the tunnels'
+   * supervision poll is such a use, every 15 s. Returns an unsubscribe.
+   */
+  onDefinitionsChanged(fn: () => void): () => void {
+    this._defListeners.add(fn);
+    return () => this._defListeners.delete(fn);
+  }
+
+  /**
+   * Called after `setHealth` records a transition (state or reason changed) or
+   * a fresh check's details. Returns an unsubscribe.
+   */
+  onHealthChanged(fn: (id: string) => void): () => void {
+    this._healthListeners.add(fn);
+    return () => this._healthListeners.delete(fn);
+  }
+
+  private _emit<A>(set: Set<(a: A) => void>, arg: A): void {
+    for (const fn of [...set]) {
+      try {
+        fn(arg);
+      } catch (err) {
+        log.warn({ event: 'exec_hosts.listener_failed', error: err instanceof Error ? err.message : String(err) });
+      }
+    }
   }
 
   /** The last error of the hosts file, or `null` (absent or valid). */
@@ -624,9 +667,11 @@ export class ExecHostRegistry {
     if (prev && prev.state === state && prev.reason === reason) {
       prev.at = Date.now();
       prev.details = keep;
+      if (details) this._emit(this._healthListeners, id);
       return;
     }
     this._health.set(id, { state, reason, at: Date.now(), details: keep });
+    this._emit(this._healthListeners, id);
   }
 
   /**

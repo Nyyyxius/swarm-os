@@ -213,6 +213,19 @@ export class ProviderAvailabilityCache {
   }
 
   /**
+   * Drop the cached NEGATIVE verdicts (not the in-flight ones): their cause —
+   * a host down, a binary the last check did not find — may be gone, and the
+   * next read must probe again instead of serving a stale "unavailable" for
+   * the rest of the TTL. Positive verdicts stay: a host going down is already
+   * caught by the spawn path's own readiness check.
+   */
+  invalidateUnavailable(): void {
+    for (const [k, e] of this.entries) {
+      if (e.inflight === null && !e.value.pending && !e.value.available) this.entries.delete(k);
+    }
+  }
+
+  /**
    * Returns the in-flight probe when one is running or was just started, and
    * `null` when the cached value is still fresh. Mirrors
    * `UpdateService.maybeRefresh`.

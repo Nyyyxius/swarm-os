@@ -15,9 +15,15 @@ import * as path from 'node:path';
  */
 
 const spawned = vi.hoisted(() => [] as Array<{ file: string; args: string[] }>);
+/** > 0: the next spawns throw synchronously (a failed respawn). */
+const ptyFail = vi.hoisted(() => ({ count: 0 }));
 
 vi.mock('node-pty', () => ({
   spawn: (file: string, args: string[]) => {
+    if (ptyFail.count > 0) {
+      ptyFail.count--;
+      throw new Error('pty spawn failed (test)');
+    }
     spawned.push({ file, args: [...args] });
     return {
       pid: 4242,
@@ -43,6 +49,8 @@ import { ExecHostCapacityError, ExecHostRegistry, ExecHostUnavailableError } fro
 import { NoOpPersistence, sessionToRow } from '../orchestrator/persistence.js';
 import type { SessionRow } from '../db/index.js';
 import type { HostTunnels } from './tunnels.js';
+import { FAST_MS, killFifoRescuers, plantFifo } from './fifo.fixture.js';
+import { eventBus, type SwarmEvent } from '../../events.js';
 
 let tmpRoot: string;
 let mount: string;
@@ -121,6 +129,7 @@ function fakeTunnels(registry: ExecHostRegistry): HostTunnels & { calls: string[
       return 0;
     },
     confirmTransportLoss: async () => true,
+    masterGeneration: () => 1,
     noteTransportLost: (id: string) => {
       calls.push(`lost:${id}`);
       registry.setHealth(id, 'down', 'transport-lost');
@@ -153,6 +162,66 @@ function newOrch(
   openOrchs.push(orch);
   return orch;
 }
+
+/** An Orchestrator with explicit deps (boot tests). */
+function newOrchWith(
+  config: Config,
+  registry: ExecHostRegistry,
+  extra: { tunnels?: HostTunnels; persistence?: NoOpPersistence; over?: Partial<Orchestrator['init']> },
+): Orchestrator {
+  const orch = new Orchestrator(
+    {
+      id: ORCH_ID,
+      name: 'boot',
+      role: 'tester',
+      defaultModel: 'claude-opus-4-8',
+      defaultEffort: 'high',
+      defaultPermissionMode: 'bypassPermissions',
+      leadPreamble: null,
+      workerPreamble: null,
+      lead: { cwd: path.join(mount, 'workspace', 'proj'), prompt: 'x' },
+      ...extra.over,
+    },
+    config,
+    {
+      execHosts: registry,
+      ...(extra.tunnels ? { execHostTunnels: extra.tunnels } : {}),
+      ...(extra.persistence ? { persistence: extra.persistence } : {}),
+    },
+  );
+  openOrchs.push(orch);
+  return orch;
+}
+
+/** A persisted session row on `exec-1`, as a previous incarnation left it. */
+function bootRow(id: string, type: 'lead' | 'worker'): SessionRow {
+  return sessionToRow(
+    {
+      id,
+      orchestratorId: ORCH_ID,
+      name: id,
+      role: 'tester',
+      type,
+      cwd: path.join(mount, 'workspace', 'proj'),
+      model: 'claude-opus-4-8',
+      effort: 'high',
+      permissionMode: 'bypassPermissions',
+      provider: 'claude',
+      execHost: 'exec-1',
+      status: 'running',
+      pid: null,
+      startedAt: new Date().toISOString(),
+      endedAt: null,
+      exitCode: null,
+      lastError: null,
+      stopReason: null,
+      logPath: path.join(tmpRoot, `${id}.log`),
+      lastActivityAt: new Date().toISOString(),
+    } as never,
+    'x',
+  );
+}
+
 
 function dumpTree(root: string): string[] {
   const out: string[] = [];
@@ -191,6 +260,7 @@ function normalise(text: string, sessions: Session[]): string {
 
 beforeEach(() => {
   spawned.length = 0;
+  ptyFail.count = 0;
   tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-remote-host-')));
   mount = path.join(tmpRoot, 'mnt');
   fs.mkdirSync(path.join(mount, 'workspace', 'proj'), { recursive: true });
@@ -203,6 +273,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  killFifoRescuers();
   for (const o of openOrchs) {
     try {
       for (const s of o.listSessions()) s.stop('test-cleanup', 0);
@@ -278,6 +349,68 @@ describe('a team on a user-defined exec host', () => {
     expect(() => orch.addWorker({ name: 'w', role: 'dev', prompt: 'x', execHost: 'nope' })).toThrow(
       /unknown exec host/,
     );
+  });
+
+  it('a FIFO the host plants at any session file path never blocks: spawn and exit cleanup fail fast (M1)', async () => {
+    const config = makeConfig();
+    const registry = new ExecHostRegistry(config);
+    registry.setHealth('exec-1', 'ok');
+    const rt = path.join(mount, 'runtime');
+    // The trust seed itself.
+    const seed = path.join(rt, 'seed', 'claude.json');
+    fs.rmSync(seed);
+    plantFifo(seed);
+    // Every file a resumed claude worker (known id) gets under the mount.
+    const wid = 'w-claude';
+    const claudeDir = path.join(rt, 'claude', 'sessions', wid);
+    const mcpDir = path.join(rt, 'mcp', `orch-${ORCH_ID}`, `session-${wid}`);
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(mcpDir, { recursive: true });
+    for (const f of [path.join(claudeDir, 'settings.json'), path.join(claudeDir, '.claude.json'), path.join(mcpDir, 'mcp.json')]) {
+      plantFifo(f);
+    }
+    const orch = newOrch(config, registry, { tunnels: fakeTunnels(registry) });
+    let t0 = Date.now();
+    const lead = orch.start({ agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }) });
+    const w = orch.addWorker({
+      name: 'w',
+      role: 'dev',
+      prompt: 'W',
+      existingId: wid,
+      execHost: 'exec-1',
+      agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }),
+    });
+    expect(Date.now() - t0).toBeLessThan(FAST_MS);
+    expect([lead.status, w.status]).toEqual(['running', 'running']);
+    // The FIFO seed was refused: the minimal seed, still forced onboarded.
+    const leadSeed = JSON.parse(fs.readFileSync(path.join(lead.claudeConfigDir ?? '', '.claude.json'), 'utf8'));
+    expect(leadSeed).toMatchObject({ hasCompletedOnboarding: true });
+    expect(leadSeed.userID).toBeUndefined();
+    // The planted FIFOs were replaced by regular files.
+    for (const f of [path.join(claudeDir, 'settings.json'), path.join(claudeDir, '.claude.json'), path.join(mcpDir, 'mcp.json')]) {
+      expect(fs.lstatSync(f).isFile()).toBe(true);
+    }
+
+    // codex / gemini read their config back at exit (`removeMcpConfig`): the
+    // host swaps a FIFO in while the agent runs.
+    const fc = new FakeAgentProcess({ command: 'x', args: [], cwd: '/' });
+    const codex = orch.addWorker({ name: 'c', role: 'dev', prompt: 'C', provider: 'codex', model: 'gpt-5.5', agentProcessOverride: fc });
+    const fg = new FakeAgentProcess({ command: 'x', args: [], cwd: '/' });
+    const gemini = orch.addWorker({ name: 'g', role: 'dev', prompt: 'G', provider: 'gemini', agentProcessOverride: fg });
+    const codexToml = path.join(codex.claudeConfigDir ?? '', 'config.toml');
+    const geminiSettings = path.join(gemini.claudeConfigDir ?? '', '.gemini', 'settings.json');
+    for (const f of [codexToml, geminiSettings]) {
+      fs.rmSync(f);
+      plantFifo(f);
+    }
+    t0 = Date.now();
+    codex.stop('user', 0);
+    gemini.stop('user', 0);
+    fc._simulateExit({ exitCode: 0 });
+    fg._simulateExit({ exitCode: 0 });
+    await new Promise((r) => setImmediate(r));
+    expect(Date.now() - t0).toBeLessThan(FAST_MS);
+    expect([codex.status, gemini.status]).toEqual(['killed', 'killed']);
   });
 
   it('accepts only transcript paths under the session own projects dir', () => {
@@ -592,5 +725,179 @@ describe('a team on a user-defined exec host', () => {
     expect(orch2.getSession('w-1')).toBeUndefined();
     const marked = written.find((r) => r.id === 'w-1');
     expect(marked).toMatchObject({ status: 'interrupted', stop_reason: 'host-unavailable', exec_host: 'exec-1' });
+  });
+
+  it('a lead whose in-place respawn fails synchronously stays the lead, the team stays running, a later attempt succeeds (m1)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const events: SwarmEvent[] = [];
+    const unsubscribe = eventBus.onEvent((ev) => events.push(ev));
+    try {
+      const config = makeConfig();
+      const registry = new ExecHostRegistry(config);
+      registry.setHealth('exec-1', 'ok');
+      const tunnels = fakeTunnels(registry);
+      const orch = newOrch(config, registry, { tunnels });
+      const fake = new FakeAgentProcess({ command: 'x', args: [], cwd: '/' });
+      const lead = orch.start({ agentProcessOverride: fake });
+      fake._simulateExit({ exitCode: 255 });
+      await vi.advanceTimersByTimeAsync(0);
+      await new Promise((r) => setImmediate(r));
+      expect(lead.status).toBe('interrupted');
+
+      events.length = 0;
+      ptyFail.count = 1;
+      await vi.advanceTimersByTimeAsync(2_000);
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+      expect(ptyFail.count).toBe(0); // the attempt did run, and failed
+      expect(orch.lead).toBe(lead);
+      expect(orch.getSession(lead.id)).toBe(lead);
+      expect(orch.status).toBe('running');
+      const mine = events.filter((e) => e.sessionId === lead.id);
+      expect(mine.some((e) => e.kind === 'session.created')).toBe(false);
+      // The last word on this id restores the old view.
+      const last = mine.filter((e) => e.kind === 'session.status_changed').pop();
+      expect((last?.payload as { status?: string }).status).toBe('interrupted');
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+      const back = orch.lead;
+      expect(back?.id).toBe(lead.id);
+      expect(back).not.toBe(lead);
+      expect(back?.status).toBe('running');
+      expect(orch.status).toBe('running');
+      expect(events.filter((e) => e.sessionId === lead.id && e.kind === 'session.created')).toHaveLength(1);
+    } finally {
+      unsubscribe();
+      vi.useRealTimers();
+    }
+  });
+
+  it('a worker failing its in-place respawn announces nothing new and keeps its old session', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const events: SwarmEvent[] = [];
+    const unsubscribe = eventBus.onEvent((ev) => events.push(ev));
+    try {
+      const config = makeConfig();
+      const registry = new ExecHostRegistry(config);
+      registry.setHealth('exec-1', 'ok');
+      const orch = newOrch(config, registry, { tunnels: fakeTunnels(registry) });
+      orch.start({ agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }) });
+      const fake = new FakeAgentProcess({ command: 'x', args: [], cwd: '/' });
+      const worker = orch.addWorker({ name: 'w', role: 'dev', prompt: 'W', agentProcessOverride: fake });
+      fake._simulateExit({ exitCode: 255 });
+      await vi.advanceTimersByTimeAsync(0);
+      await new Promise((r) => setImmediate(r));
+      events.length = 0;
+      ptyFail.count = 1;
+      await vi.advanceTimersByTimeAsync(2_000);
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+      expect(ptyFail.count).toBe(0);
+      expect(orch.getSession(worker.id)).toBe(worker);
+      const mine = events.filter((e) => e.sessionId === worker.id);
+      expect(mine.some((e) => e.kind === 'session.created')).toBe(false);
+      expect((mine.filter((e) => e.kind === 'session.status_changed').pop()?.payload as { status?: string }).status).toBe(
+        'interrupted',
+      );
+    } finally {
+      unsubscribe();
+      vi.useRealTimers();
+    }
+  });
+
+  it('maxAgents reserves the slots of sessions waiting for an in-place resume', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const config = makeConfig();
+      const file = path.join(config.dataDir, 'exec-hosts.json');
+      const def = JSON.parse(fs.readFileSync(file, 'utf8')) as { hosts: Array<Record<string, unknown>> };
+      def.hosts[0] = { ...def.hosts[0], maxAgents: 2 };
+      fs.writeFileSync(file, JSON.stringify(def));
+      const registry = new ExecHostRegistry(config);
+      registry.setHealth('exec-1', 'ok');
+      const orch = newOrch(config, registry, { tunnels: fakeTunnels(registry) });
+      orch.start({ agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }) });
+      const fake = new FakeAgentProcess({ command: 'x', args: [], cwd: '/' });
+      orch.addWorker({ name: 'w', role: 'dev', prompt: 'W', agentProcessOverride: fake });
+      fake._simulateExit({ exitCode: 255 });
+      await vi.advanceTimersByTimeAsync(0);
+      await new Promise((r) => setImmediate(r));
+      registry.setHealth('exec-1', 'ok');
+      // The worker is interrupted, its resume pending: its slot is still taken.
+      expect(orch.liveSessionsOnHost('exec-1')).toBe(2);
+      expect(() => orch.addWorker({ name: 'w2', role: 'dev', prompt: 'W' })).toThrow(ExecHostCapacityError);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('boot: survivors the orphan kill could not remove keep the lead from starting next to them', async () => {
+    const config = makeConfig();
+    const registry = new ExecHostRegistry(config);
+    registry.setHealth('exec-1', 'ok');
+    const written: SessionRow[] = [];
+    const persistence = new NoOpPersistence();
+    (persistence.db as unknown as { upsertSession: (r: SessionRow) => void }).upsertSession = (r) => {
+      written.push(r);
+    };
+    const tunnels = fakeTunnels(registry);
+    (tunnels as unknown as { killOrphans: (h: unknown, id: string) => Promise<number | null> }).killOrphans = async (
+      _h,
+      id,
+    ) => {
+      tunnels.calls.push(`kill:${id}`);
+      return id === 'lead-1' ? 1 : 0;
+    };
+    const orch = newOrchWith(config, registry, { tunnels, persistence });
+    const lead = bootRow('lead-1', 'lead');
+    await expect(orch.resume({ leadRow: lead, workerRows: [], staggerMs: 0 })).rejects.toThrow(/orphan kill left 1/);
+    expect(spawned).toHaveLength(0);
+    expect(written.find((r) => r.id === 'lead-1')).toMatchObject({ status: 'interrupted', stop_reason: 'host-unavailable' });
+  });
+
+  it('boot: a worker row waiting for its host holds its slot and is orphan-killed when the team stops', async () => {
+    const config = makeConfig();
+    const registry = new ExecHostRegistry(config);
+    const persistence = new NoOpPersistence();
+    (persistence.db as unknown as { upsertSession: (r: SessionRow) => void }).upsertSession = () => undefined;
+    let down = true;
+    const calls: string[] = [];
+    const tunnels = {
+      ensureReady: async (h: { id: string }) => {
+        if (h.id !== 'exec-1') return;
+        if (down) {
+          registry.setHealth('exec-1', 'down', 'unreachable: test');
+          throw new ExecHostUnavailableError('exec-1', 'unreachable: test');
+        }
+        registry.setHealth('exec-1', 'ok');
+      },
+      killOrphans: async (_h: unknown, id: string) => {
+        calls.push(`kill:${id}`);
+        return 0;
+      },
+      confirmTransportLoss: async () => true,
+      masterGeneration: () => 1,
+      noteTransportLost: () => undefined,
+    } as unknown as HostTunnels;
+    fs.mkdirSync(path.join(tmpRoot, 'workspace'), { recursive: true });
+    const orch = newOrchWith(config, registry, {
+      tunnels,
+      persistence,
+      over: { defaultExecHost: null, lead: { cwd: path.join(tmpRoot, 'workspace'), prompt: 'x' } },
+    });
+    const lead = { ...bootRow('lead-1', 'lead'), exec_host: null, cwd: path.join(tmpRoot, 'workspace') };
+    const worker = { ...bootRow('w-1', 'worker'), status: 'interrupted' as const, stop_reason: 'transport-lost' };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await orch.resume({ leadRow: lead, workerRows: [worker], staggerMs: 0 });
+      expect(orch.getSession('w-1')).toBeUndefined();
+      expect(orch.liveSessionsOnHost('exec-1')).toBe(1);
+      down = false;
+      orch.stop('user');
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+      expect(calls).toContain('kill:w-1');
+      expect(orch.liveSessionsOnHost('exec-1')).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

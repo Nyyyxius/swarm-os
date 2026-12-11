@@ -289,4 +289,28 @@ describe('ExecHostRegistry with exec-hosts.json', () => {
     expect(reg.mountRoots()).toEqual(['/mnt/exec-1']);
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  it('notifies health transitions / fresh checks and definition changes', () => {
+    const { reg, dir } = registryWith([DEF]);
+    const health: string[] = [];
+    let defs = 0;
+    reg.onHealthChanged((id) => health.push(id));
+    reg.onDefinitionsChanged(() => defs++);
+    reg.list();
+    expect(defs).toBe(1);
+    reg.list();
+    expect(defs).toBe(1);
+    reg.setHealth('exec-1', 'down', 'x');
+    reg.setHealth('exec-1', 'down', 'x'); // no transition, no details: silent
+    reg.setHealth('exec-1', 'ok');
+    reg.setHealth('exec-1', 'ok', null, {} as never); // a fresh check
+    expect(health).toEqual(['exec-1', 'exec-1', 'exec-1']);
+    const file = nodePath.join(dir, 'exec-hosts.json');
+    fs.writeFileSync(file, JSON.stringify({ hosts: [] }));
+    const at = new Date(Date.now() + 5_000);
+    fs.utimesSync(file, at, at);
+    expect(reg.list().map((h) => h.id)).toEqual(['builtin']);
+    expect(defs).toBe(2);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });

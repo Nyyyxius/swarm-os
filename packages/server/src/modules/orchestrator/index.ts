@@ -363,6 +363,14 @@ export interface WorkerSpec {
   existingId?: string;
   startedAt?: string;
   /**
+   * In-place resume only (a transport loss, a boot-marked row): the caller
+   * keeps the PREVIOUS session (or row) when the spawn fails synchronously and
+   * retries later, so a failed attempt must not announce itself — no
+   * `session.created` (the UI would replay its spawn animation on every
+   * retry) and no row write over the previous incarnation's.
+   */
+  inPlaceResume?: boolean;
+  /**
    * Auto-resume only — seed for the worker's cumulative "messages processed"
    * counter, read from its persisted row (docs/monitoring-agents.md).
    */
@@ -528,6 +536,13 @@ export class Orchestrator {
    * §4.7), keyed by session id. Holds the pending timer so a stop can cancel it.
    */
   private readonly _transportResumes = new Map<string, NodeJS.Timeout>();
+  /**
+   * Worker ROWS whose host was down at boot, waiting to be resumed in place
+   * (`_scheduleRowResume`). They have no `Session` in `sessions`, yet they
+   * still hold a slot on their host (`maxAgents`) and may have survivors
+   * there that a team stop must kill.
+   */
+  private readonly _pendingRows = new Map<string, SessionRow>();
   /**
    * Monitoring — transcript tail / range readers and codex rollout lister, ONE
    * SET PER EXEC HOST, built on first use. They used to be chosen once per
@@ -780,13 +795,34 @@ export class Orchestrator {
     return this.liveSessionsOnHost(hostId);
   }
 
-  /** This team's live sessions on `hostId` (what `Spawner` sums across teams). */
+  /**
+   * This team's sessions holding a slot on `hostId` (what `Spawner` sums
+   * across teams): the live ones, plus those waiting for an in-place resume —
+   * a transport-lost session and a boot-marked worker row. Their resume
+   * bypasses the cap (`resumed`), so without the reservation new spawns
+   * would take their slots while the link was down and the resumes would
+   * then push the host past `maxAgents`.
+   */
   liveSessionsOnHost(hostId: string): number {
     let n = 0;
     for (const s of this.sessions.values()) {
-      if (s.execHostId === hostId && this._isActive(s)) n++;
+      if (s.execHostId !== hostId) continue;
+      if (this._isActive(s) || this._awaitsTransportResume(s)) n++;
+    }
+    for (const r of this._pendingRows.values()) {
+      if ((r.exec_host ?? BUILTIN_EXEC_HOST_ID) === hostId) n++;
     }
     return n;
+  }
+
+  /** Interrupted by a transport loss, and the team still wants it back. */
+  private _awaitsTransportResume(s: Session): boolean {
+    return (
+      s.status === 'interrupted' &&
+      s.stopReason === TRANSPORT_LOST &&
+      this._status === 'running' &&
+      !this._shuttingDownForRestart
+    );
   }
 
   /**
@@ -807,6 +843,9 @@ export class Orchestrator {
     const registry = this._execHosts;
     const tunnels = this._tunnels;
     return {
+      // Read now, i.e. right before the synchronous construction + spawn the
+      // hooks are built for: the master this session's ssh client will use.
+      ...(tunnels ? { masterGeneration: tunnels.masterGeneration(host.id) } : {}),
       mayTouchMount: () => isUsableHealth(registry.health(host.id).state),
       onTransportLost: () => {
         if (tunnels) tunnels.noteTransportLost(host.id);
@@ -1137,8 +1176,11 @@ export class Orchestrator {
   /**
    * Resume-time readiness of every user-defined host among `rows`: master +
    * full check (`ensureReady`), then the orphan kill of each of those
-   * sessions. Never throws: returns the hosts that are NOT ready, with their
-   * reason — their sessions are then marked, not spawned (§4.7).
+   * sessions. Never throws: returns the ROWS that must not be spawned now,
+   * keyed by row id, with the reason — their host is not ready, or the orphan
+   * kill could not prove their previous incarnation gone (a second agent on
+   * the same cwd and transcript must never start, §4.7). They are then
+   * marked, not spawned.
    */
   private async _readyHostsForResume(rows: readonly SessionRow[]): Promise<Map<string, string>> {
     const down = new Map<string, string>();
@@ -1160,7 +1202,19 @@ export class Orchestrator {
           continue;
         }
         await tunnels.ensureReady(host, { budgetMs: 60_000, retry: true });
-        for (const r of list) await tunnels.killOrphans(host, r.id);
+        for (const r of list) {
+          let remaining: number | null;
+          try {
+            remaining = await tunnels.killOrphans(host, r.id);
+          } catch {
+            remaining = null;
+          }
+          if (remaining !== 0) {
+            const reason = `orphan kill left ${remaining ?? 'an unknown number of'} process(es)`;
+            down.set(r.id, reason);
+            log.warn({ event: 'resume.orphans_survive', orchId: this.id, hostId, sessionId: r.id, reason });
+          }
+        }
       } catch (err) {
         const reason =
           err instanceof ExecHostUnavailableError
@@ -1168,7 +1222,7 @@ export class Orchestrator {
             : err instanceof Error
               ? err.message
               : String(err);
-        down.set(hostId, reason);
+        for (const r of list) down.set(r.id, reason);
         log.warn({ event: 'resume.exec_host_not_ready', orchId: this.id, hostId, reason });
       }
     }
@@ -1207,7 +1261,9 @@ export class Orchestrator {
     const tunnels = this._tunnels;
     if (!tunnels) return;
     this._cancelTransportResume(row.id);
+    this._pendingRows.set(row.id, row);
     if (Date.now() - firstAt > TRANSPORT_RESUME_GIVE_UP_MS) {
+      this._pendingRows.delete(row.id);
       log.warn({ event: 'row_resume.gave_up', orchId: this.id, sessionId: row.id, attempt });
       this._markRowHostInterrupted(row, HOST_UNAVAILABLE_ABANDONED, row.last_error ?? 'host-unavailable');
       return;
@@ -1217,7 +1273,9 @@ export class Orchestrator {
     const timer = setTimeout(() => {
       this._transportResumes.delete(row.id);
       void this._attemptRowResume(row, tunnels).then((done) => {
-        if (!done) this._scheduleRowResume(row, attempt + 1, firstAt);
+        if (done) this._pendingRows.delete(row.id);
+        else if (this._rowStillResumable(row)) this._scheduleRowResume(row, attempt + 1, firstAt);
+        else this._pendingRows.delete(row.id);
       });
     }, delay);
     timer.unref?.();
@@ -1238,10 +1296,21 @@ export class Orchestrator {
         throw new Error(`orphan kill left ${remaining ?? 'an unknown number of'} process(es)`);
       }
       if (!this._rowStillResumable(row)) return true;
-      const worker = this.addWorker(this._workerSpecFromRow(row));
+      // Its reserved slot is handed to the session that now takes it.
+      this._pendingRows.delete(row.id);
+      const worker = this.addWorker({ ...this._workerSpecFromRow(row), inPlaceResume: true });
       if (worker.status === 'failed') {
         this.sessions.delete(row.id);
+        this._pendingRows.set(row.id, row);
         this._markRowHostInterrupted(row, HOST_UNAVAILABLE, worker.lastError ?? 'respawn failed');
+        // The failed attempt announced `failed` for this id; the row is still
+        // waiting for its host (same reason as `_restoreAfterFailedRespawn`).
+        eventBus.emitEvent({
+          kind: 'session.status_changed',
+          orchestratorId: this.id,
+          sessionId: row.id,
+          payload: { status: 'interrupted', stopReason: HOST_UNAVAILABLE },
+        });
         return false;
       }
       log.info({ event: 'row_resume.ok', orchId: this.id, sessionId: row.id, hostId: host.id });
@@ -1325,17 +1394,18 @@ export class Orchestrator {
     // there killed: a server restart closes our ssh clients, but a remote CLI
     // and its tool subprocesses may survive it (plan §4.7). Every host the team
     // used, once.
-    const downHosts = await this._readyHostsForResume([leadRow, ...opts.workerRows]);
-    // Host down at boot (§4.7): the lead is NOT moved elsewhere — its row says
-    // why, and the team stays `interrupted` (with that reason) for the
-    // operator to restart once the host is back.
+    const notReady = await this._readyHostsForResume([leadRow, ...opts.workerRows]);
+    // Host down at boot (§4.7) — or survivors of the previous lead there that
+    // could not be killed: the lead is NOT moved elsewhere nor started next to
+    // them — its row says why, and the team stays `interrupted` (with that
+    // reason) for the operator to restart once the host is back.
     const leadHostId = leadRow.exec_host ?? BUILTIN_EXEC_HOST_ID;
-    const leadDown = downHosts.get(leadHostId);
+    const leadDown = notReady.get(leadRow.id);
     if (leadDown !== undefined) {
       this._markRowHostInterrupted(leadRow, HOST_UNAVAILABLE, `host-unavailable: ${leadDown}`);
       // Its workers on a down host too, so every row says why it did not come back.
       for (const w of opts.workerRows) {
-        const why = downHosts.get(w.exec_host ?? BUILTIN_EXEC_HOST_ID);
+        const why = notReady.get(w.id);
         if (why !== undefined) this._markRowHostInterrupted(w, HOST_UNAVAILABLE, `host-unavailable: ${why}`);
       }
       throw new ExecHostUnavailableError(leadHostId, leadDown);
@@ -1372,7 +1442,7 @@ export class Orchestrator {
       // SIGSTOP target is gone. Bring them back as 'running' with a
       // last_error stamp so the operator sees what happened.
       const wasPaused = workerRow.status === 'paused';
-      const workerDown = downHosts.get(workerRow.exec_host ?? BUILTIN_EXEC_HOST_ID);
+      const workerDown = notReady.get(workerRow.id);
       if (workerDown !== undefined) {
         // Never moved (§4.7): marked, and resumed in place once its host answers.
         const marked = { ...workerRow, last_error: `host-unavailable: ${workerDown}` };
@@ -1536,6 +1606,10 @@ export class Orchestrator {
     });
 
     this.sessions.set(worker.id, worker);
+
+    // See `WorkerSpec.inPlaceResume`: the caller restores the previous
+    // session and its view; nothing of this failed attempt is announced.
+    if (spec.inPlaceResume && worker.status === 'failed') return worker;
 
     eventBus.emitEvent({
       kind: 'session.created',
@@ -2538,6 +2612,24 @@ export class Orchestrator {
     this._transportResumes.set(old.id, timer);
   }
 
+  /**
+   * A synchronous respawn of `old` (same id) failed: put `old` back in the map
+   * and its row back in the DB, and tell the UI. The failed attempt already
+   * emitted `session.status_changed`/`session.exited` with `failed` for this
+   * id; without this event the UI would show the session failed while the
+   * server still holds it `interrupted`, awaiting the next attempt.
+   */
+  private _restoreAfterFailedRespawn(old: Session): void {
+    this.sessions.set(old.id, old);
+    this.persistence.writeSession(old, { force: true });
+    eventBus.emitEvent({
+      kind: 'session.status_changed',
+      orchestratorId: this.id,
+      sessionId: old.id,
+      payload: { status: old.status, stopReason: old.stopReason, view: old.toView() },
+    });
+  }
+
   /** The team still wants `old` back, and nothing replaced it meanwhile. */
   private _stillResumable(old: Session): boolean {
     return (
@@ -2569,8 +2661,7 @@ export class Orchestrator {
           // A synchronous spawn failure never emits `exit`: keep the OLD
           // session as the team's lead and retry, rather than reporting success
           // with a dead lead under a running team.
-          this.sessions.set(old.id, old);
-          this.persistence.writeSession(old, { force: true });
+          this._restoreAfterFailedRespawn(old);
           throw new Error(`lead respawn failed: ${lead.lastError ?? 'unknown'}`);
         }
         eventBus.emitEvent({
@@ -2599,10 +2690,10 @@ export class Orchestrator {
           tokenUsage: old.tokenUsage,
           reportedCostUsd: old.reportedCostUsd,
           resumeNotice: notice,
+          inPlaceResume: true,
         });
         if (worker.status === 'failed') {
-          this.sessions.set(old.id, old);
-          this.persistence.writeSession(old, { force: true });
+          this._restoreAfterFailedRespawn(old);
           throw new Error(`worker respawn failed: ${worker.lastError ?? 'unknown'}`);
         }
       }
@@ -2634,23 +2725,35 @@ export class Orchestrator {
   private _killTransportLostOrphans(): void {
     const tunnels = this._tunnels;
     if (!tunnels) return;
+    const targets: Array<{ id: string; hostId: string }> = [];
     for (const s of this.sessions.values()) {
       if (s.status !== 'interrupted' || s.stopReason !== TRANSPORT_LOST) continue;
-      const host = this._execHosts.get(s.execHostId);
+      targets.push({ id: s.id, hostId: s.execHostId });
+    }
+    // Boot-marked worker rows (host down at boot) are not in `sessions`, but
+    // their previous incarnation may well have survived on the host too.
+    for (const r of this._pendingRows.values()) {
+      if (this.sessions.has(r.id)) continue;
+      targets.push({ id: r.id, hostId: r.exec_host ?? BUILTIN_EXEC_HOST_ID });
+    }
+    this._pendingRows.clear();
+    for (const t of targets) {
+      const host = this._execHosts.get(t.hostId);
       if (!isRemoteExecHost(host)) continue;
       void tunnels
         .ensureReady(host)
-        .then(() => tunnels.killOrphans(host, s.id))
+        .then(() => tunnels.killOrphans(host, t.id))
         .catch((err: unknown) => {
           log.info({
             event: 'stop.orphan_kill_skipped',
             orchId: this.id,
-            sessionId: s.id,
+            sessionId: t.id,
             error: err instanceof Error ? err.message : String(err),
           });
         });
     }
   }
+
 
   /**
    * An ssh exit 255 classified the session `transport-lost`. Ask the master
@@ -2667,7 +2770,7 @@ export class Orchestrator {
       return;
     }
     void tunnels
-      .confirmTransportLoss(host)
+      .confirmTransportLoss(host, s.masterGenerationAtSpawn)
       .catch(() => true)
       .then((lost) => {
         if (lost) {

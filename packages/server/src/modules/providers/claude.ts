@@ -16,6 +16,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { withModule } from '../../logger.js';
+import { readRegularFileSync } from '../exec-hosts/safe-fs.js';
 import type { EffortLevel, PermissionMode } from '../../config.js';
 import {
   writeSessionMcpConfig,
@@ -58,6 +59,12 @@ import type {
 } from './types.js';
 
 const log = withModule('session');
+
+/**
+ * Cap of a remote host's trust seed read: `~/.claude.json` grows with the
+ * account's project history (a few MB on a busy account), far below this.
+ */
+const SEED_MAX_BYTES = 32 * 1024 * 1024;
 
 /**
  * Whether claude's on-demand tool loading (ToolSearch) stays ON for a session
@@ -625,10 +632,12 @@ export class ClaudeProvider implements AgentProvider {
     try {
       if (!claudeJsonSrc) throw new Error('no .claude.json source path');
       // A remote host's seed lives on its export, which that host's account
-      // can write: never follow a link planted there (`O_NOFOLLOW`; the mount
-      // is also `nosymfollow`, plan §4.2). The built-in source is read as is.
+      // can write: never follow a link planted there, never block on a FIFO
+      // swapped in for it, never slurp an unbounded file (`safe-fs.ts`; the
+      // mount is also `nosymfollow`, plan §4.2). The built-in source is read
+      // as is.
       const raw = req.forceOnboarded
-        ? readFileNoFollow(claudeJsonSrc)
+        ? readRegularFileSync(claudeJsonSrc, { maxBytes: SEED_MAX_BYTES })
         : fs.readFileSync(claudeJsonSrc, 'utf8');
       const parsed: unknown = JSON.parse(raw);
       base =
@@ -821,13 +830,3 @@ export class ClaudeProvider implements AgentProvider {
  * every session, exactly like the hard-coded code path it replaces.
  */
 export const CLAUDE_PROVIDER: AgentProvider = new ClaudeProvider();
-
-/** Read a regular file without following a symlink at its final component. */
-function readFileNoFollow(file: string): string {
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-  try {
-    return fs.readFileSync(fd, 'utf8');
-  } finally {
-    fs.closeSync(fd);
-  }
-}
