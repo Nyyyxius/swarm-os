@@ -1,6 +1,6 @@
 # Plan — Execution hosts (run agents on other machines over SSH)
 
-Status: **v5 — Lots 0–3 done (§11–§13); Lots 4–5 in progress**. Written against `chore/open-source-readiness`
+Status: **implemented — Lots 0–5 done (§11–§14)**. Written against `chore/open-source-readiness`
 (2026-12) and revised after a fact-check and a design review (§10). Paths and
 line numbers are hints; the code is the source of truth.
 
@@ -555,3 +555,34 @@ listeners on the server's loopback.
   correct; capacity refusal; agent crash classified in 15 ms with the master
   kept; broken key → `transport-lost`, spawn refused in 0.1 s, restart
   resumes once fixed, or marks rows `host-unavailable` while still broken.
+
+## 14. Closing notes (Lots 4–5, final review round)
+
+- **Lot 4 (UI)** — host selector next to the provider selector (team
+  creation, add-worker, roles), SPAWN HOSTS allow-list chips, EXEC HOSTS block
+  in a team's CONFIG tab, host badges on map nodes and agent headers, read-only
+  Settings ▸ HOSTS panel with CHECK NOW. Hidden entirely when only the built-in
+  host exists. Health has a fourth state, `unknown` (never checked).
+- **Lot 5 (docs)** — `docs/deploy/exec-hosts.{en,fr}.md`. `exec-hosts.json`
+  has a required `home` field (default root of the CLI state dirs); crons have
+  no host field (a cron-launched team uses its role's host).
+- **Final review round** — a hostile host could freeze the server with a FIFO
+  planted in its export: every server-side file access under a host mount now
+  goes through `exec-hosts/safe-fs.ts` (`O_NOFOLLOW|O_NONBLOCK`, regular files
+  only, size caps, delete-then-`O_EXCL` writes), and the mount must also carry
+  `nodev,nosuid`. A requested stop of a remote session now runs the orphan
+  kill (5 s after exit, never blocking the stop). Masters of hosts removed from
+  the file are closed once unused.
+- Final E2E through the UI on the first host: health check 363 ms; team
+  created from the dialog, lead up in ~5 s, worker in ~1 s, file edited on the
+  host and reported over team-comms; STOP TEAM left no marked process (a
+  planted TERM-ignoring process was killed ~8 s after the stop); no tunnel
+  listener left after shutdown.
+
+Follow-ups (not blocking):
+- `./install.sh` re-runs only its own compose files and drops an operator's
+  extra file mounting the export and key — make it a kit option.
+- Cron-level host selection (§6).
+- A lead whose host was down at boot is not retried automatically.
+- Silent network drop never tested (needs firewall changes on the host).
+- Desktop map: in a two-agent team the worker node can be cut at the top.
