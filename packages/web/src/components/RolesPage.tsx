@@ -32,11 +32,9 @@ import { useRoles } from '../hooks/useRoles';
 import {
   api,
   apiErrorMessage,
-  isDiscordConnectorView,
   type BudgetAction,
-  type ConnectorView,
+  type ConnectorLiveStatus,
   type ConnectorTypeInfo,
-  type ConnectorSchema,
   type RoleView,
   type RoleInput,
   type RoleApprovalSettings,
@@ -50,7 +48,13 @@ import {
 import {
   hasToolRestrictions, parseToolList, toolListFieldValue, toolListSummary,
 } from '../lib/toolList';
-import { DiscordOnboarding } from './DiscordOnboarding';
+import {
+  ConnectorListEditor,
+  draftsToConnectors,
+  statusSummary,
+  toDrafts,
+  type ConnectorDraft,
+} from './ConnectorListEditor';
 import { useShellMode } from '../hooks/useShellMode';
 import { useProviders } from '../hooks/useProviders';
 import {
@@ -229,7 +233,10 @@ export function RolesPage({ open, onClose, onOpenCrons, approvalsVisible = true 
         defaultEffort: role.defaultEffort,
         defaultPermissionMode: role.defaultPermissionMode,
         defaultProvider: role.defaultProvider,
+        // Connections are copied SERVER-side (secrets included, new ids): the
+        // masked values echoed here are restored from the source role.
         connectors: role.connectors,
+        copyConnectorsFrom: role.id,
         // The role's CRONS are deliberately not copied (docs/crons-agents.md
         // §5): they carry unique names and their own history, and silently
         // duplicating a cadence would double every scheduled wake-up.
@@ -1684,88 +1691,12 @@ const ROLE_BUDGET_ACTIONS: ReadonlyArray<{ value: BudgetAction; label: string }>
 ];
 
 // ───────────────────────────── CONNECTORS ───────────────────────────────────
-/** Is a value present (non-empty)? Shared by the generic connector form. */
-function connNonEmpty(v: unknown): boolean {
-  return v !== undefined && v !== null && String(v).trim() !== '';
-}
-
 /**
- * Generic connector form — renders inputs from a connector type's declared
- * schema (J4). Password fields pre-fill with the server's sentinel (`•••`) when
- * a value is stored; leaving them untouched preserves the secret server-side.
+ * Connectors v2 — the role's connections (any number, any type). Read view:
+ * one line per connection (label, type, status, allow-list warning). Edit
+ * view: the shared `ConnectorListEditor`. A connection whose provider is not
+ * registered is kept and sent back untouched (pre-v2 it was dropped on save).
  */
-function GenericConnectorFields({
-  schema,
-  value,
-  onChange,
-}: {
-  schema: ConnectorSchema;
-  value: Record<string, unknown>;
-  onChange: (key: string, v: unknown) => void;
-}) {
-  return (
-    <div style={{ display: 'grid', gap: 8 }}>
-      {Object.entries(schema.properties).map(([key, prop]) => {
-        const label = prop.title ?? key;
-        const required = schema.required?.includes(key) ?? false;
-        const cur = value[key];
-        if (prop.type === 'boolean') {
-          return (
-            <label key={key} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-              <input
-                type="checkbox"
-                checked={Boolean(cur)}
-                onChange={(e) => onChange(key, e.target.checked)}
-              />
-              <span className="k">{label}</span>
-            </label>
-          );
-        }
-        if (prop.enum && prop.enum.length > 0) {
-          return (
-            <label key={key} style={{ display: 'grid', gap: 4 }}>
-              <span className="k">
-                {label}
-                {required ? ' *' : ''}
-              </span>
-              <select
-                value={String(cur ?? '')}
-                onChange={(e) => onChange(key, e.target.value)}
-              >
-                <option value="">(unset)</option>
-                {prop.enum.map((o) => (
-                  <option key={String(o)} value={String(o)}>
-                    {String(o)}
-                  </option>
-                ))}
-              </select>
-            </label>
-          );
-        }
-        const inputType =
-          prop.format === 'password' ? 'password' : prop.type === 'number' ? 'number' : 'text';
-        return (
-          <label key={key} style={{ display: 'grid', gap: 4 }}>
-            <span className="k">
-              {label}
-              {required ? ' *' : ''}
-            </span>
-            <input
-              type={inputType}
-              value={String(cur ?? '')}
-              placeholder={prop.description ?? ''}
-              onChange={(e) =>
-                onChange(key, prop.type === 'number' ? e.target.value : e.target.value)
-              }
-            />
-            {prop.description && <span className="field-help">{prop.description}</span>}
-          </label>
-        );
-      })}
-    </div>
-  );
-}
-
 function ConnectorsSection({
   role,
   editing,
@@ -1779,19 +1710,10 @@ function ConnectorsSection({
   onCancel: () => void;
   onSave: (body: Partial<RoleInput>) => Promise<void>;
 }) {
-  const discord = role.connectors.find(isDiscordConnectorView);
-  const genericConnectors = role.connectors.filter(
-    (c): c is Extract<ConnectorView, { config: Record<string, unknown> }> =>
-      !isDiscordConnectorView(c),
-  );
-  const [url, setUrl] = useState(discord?.webhookUrl ?? '');
-  const [channelId, setChannelId] = useState(discord?.channelId ?? '');
-  const [botToken, setBotToken] = useState(discord?.botToken ?? '');
   const [error, setError] = useState<string | null>(null);
-  // J4 — available connector types (built-in discord + plugin-provided).
   const [types, setTypes] = useState<ConnectorTypeInfo[]>([]);
-  // Working config per non-discord connector type (keyed by type).
-  const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({});
+  const [drafts, setDrafts] = useState<ConnectorDraft[]>(() => toDrafts(role.connectors));
+  const [status, setStatus] = useState<Record<string, ConnectorLiveStatus>>({});
 
   useEffect(() => {
     let live = true;
@@ -1801,7 +1723,7 @@ function ConnectorsSection({
         if (live) setTypes(r.connectorTypes);
       })
       .catch(() => {
-        /* connector types unavailable — only built-in discord editable */
+        /* connector types unavailable — Discord stays editable */
       });
     return () => {
       live = false;
@@ -1809,94 +1731,45 @@ function ConnectorsSection({
   }, []);
 
   useEffect(() => {
-    setUrl(discord?.webhookUrl ?? '');
-    setChannelId(discord?.channelId ?? '');
-    setBotToken(discord?.botToken ?? '');
-    const d: Record<string, Record<string, unknown>> = {};
-    for (const c of genericConnectors) d[c.type] = { ...c.config };
-    setDrafts(d);
+    let live = true;
+    api
+      .connectorStatus(role.id)
+      .then((r) => {
+        if (live) setStatus(r.status);
+      })
+      .catch(() => {
+        /* status is cosmetic — older servers have no endpoint */
+      });
+    return () => {
+      live = false;
+    };
+  }, [role.id, editing]);
+
+  useEffect(() => {
+    setDrafts(toDrafts(role.connectors));
     setError(null);
     // role.connectors is intentionally excluded from deps — we reset the draft
     // on role change / entering edit, not on every poll refresh.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [role.id, editing]);
 
-  const pluginTypes = types.filter((t) => t.type !== 'discord' && t.schema);
-
-  function buildGenericConnectors(): ConnectorView[] {
-    const out: ConnectorView[] = [];
-    for (const t of pluginTypes) {
-      const schema = t.schema;
-      if (!schema) continue;
-      const draft = drafts[t.type] ?? {};
-      const required = schema.required ?? [];
-      const configured =
-        required.length > 0
-          ? required.every((k) => connNonEmpty(draft[k]))
-          : Object.keys(schema.properties).some((k) => connNonEmpty(draft[k]));
-      if (!configured) continue;
-      const config: Record<string, unknown> = {};
-      for (const [k, prop] of Object.entries(schema.properties)) {
-        const v = draft[k];
-        if (prop.type === 'boolean') {
-          if (v !== undefined) config[k] = Boolean(v);
-          continue;
-        }
-        if (connNonEmpty(v)) config[k] = prop.type === 'number' ? Number(v) : v;
-      }
-      out.push({ type: t.type, config });
-    }
-    return out;
-  }
-
   async function save() {
     setError(null);
-    const u = url.trim();
-    const cid = channelId.trim();
-    const tok = botToken.trim();
-    if (u && !/^https?:\/\//i.test(u)) {
-      setError('Webhook URL must start with http:// or https://');
+    const r = draftsToConnectors(drafts, types);
+    if (!r.ok) {
+      setError(r.error);
       return;
     }
-    if (cid && !/^\d{17,20}$/.test(cid)) {
-      setError('Channel ID must be 17–20 digits (a Discord snowflake)');
+    // The stored (unreadable) connections are only replaced on an explicit
+    // confirmation — the server keeps them verbatim otherwise.
+    if (
+      role.connectorsUnreadable &&
+      !confirm('Replace the unreadable stored connections of this role? The stored data will be lost.')
+    ) {
       return;
     }
-    if (tok && !cid) {
-      setError('Set a channel ID alongside the bot token (the bot needs a channel to listen on)');
-      return;
-    }
-    if (u === '' || (tok && cid) || (!tok && !cid)) {
-      // valid discord shapes: webhook-only, bot+channel, both, or none
-    } else {
-      setError('Set a webhook URL, or a bot token + channel ID (or both)');
-      return;
-    }
-    const hasDiscord = !!u || !!(tok && cid);
-    const discordConnector: ConnectorView[] = hasDiscord
-      ? [
-          {
-            type: 'discord',
-            ...(u ? { webhookUrl: u } : {}),
-            ...(cid ? { channelId: cid } : {}),
-            ...(tok ? { botToken: tok } : {}),
-          },
-        ]
-      : [];
-    const connectors: ConnectorView[] = [...discordConnector, ...buildGenericConnectors()];
     try {
-      await onSave({ connectors });
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
-  }
-
-  async function removeDiscord() {
-    if (!confirm('Remove Discord connector from this role?')) return;
-    setError(null);
-    try {
-      // Keep any plugin connectors; only drop discord.
-      await onSave({ connectors: genericConnectors });
+      await onSave({ connectors: r.value });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -1929,95 +1802,63 @@ function ConnectorsSection({
         )}
       </h3>
 
+      {role.connectorsUnreadable && (
+        <div
+          role="alert"
+          style={{
+            border: '1px solid var(--bad, #ef4444)',
+            color: 'var(--bad, #ef4444)',
+            padding: '6px 8px',
+            margin: '6px 0',
+            fontSize: 12,
+          }}
+        >
+          ⚠ The stored connections of this role are unreadable (corrupt data): the role runs without any connection.
+          They are kept as is (other edits of the role never touch them); saving connections here replaces them after
+          a confirmation.
+        </div>
+      )}
+
       {!editing ? (
-        discord || genericConnectors.length > 0 ? (
+        role.connectors.length > 0 ? (
           <>
-            {discord?.webhookUrl && (
-              <div className="cfg-kv">
-                <span className="k">DISCORD</span>
-                <span
-                  className="v"
-                  style={{
-                    fontSize: 10.5,
-                    color: 'var(--text-dim)',
-                    wordBreak: 'break-all',
-                  }}
-                >
-                  {discord.webhookUrl}
-                </span>
-              </div>
-            )}
-            {discord?.channelId && (
-              <div className="cfg-kv">
-                <span className="k">CHANNEL ID</span>
-                <span className="v" style={{ fontSize: 10.5, color: 'var(--text-dim)' }}>
-                  {discord.channelId}
-                </span>
-              </div>
-            )}
-            {discord?.botToken && (
-              <div className="cfg-kv">
-                <span className="k">BOT TOKEN</span>
-                <span className="v" style={{ fontSize: 10.5, color: 'var(--text-dim)' }}>
-                  configured
-                </span>
-              </div>
-            )}
-            {genericConnectors.map((c) => (
-              <div className="cfg-kv" key={c.type}>
-                <span className="k">{labelFor(c.type).toUpperCase()}</span>
-                <span className="v" style={{ fontSize: 10.5, color: 'var(--text-dim)' }}>
-                  {Object.keys(c.config).length > 0 ? 'configured' : 'no config'}
-                </span>
-              </div>
-            ))}
+            {role.connectors.map((c, i) => {
+              const live = c.id ? statusSummary(status[c.id]) : null;
+              const registered = c.type === 'discord' || types.some((t) => t.type === c.type);
+              return (
+                <div className="cfg-kv" key={c.id ?? `${c.type}-${i}`}>
+                  <span className="k">{labelFor(c.type).toUpperCase()}</span>
+                  <span
+                    className="v"
+                    style={{ fontSize: 10.5, color: 'var(--text-dim)', wordBreak: 'break-all' }}
+                  >
+                    {c.label ? `${c.label} · ` : ''}
+                    {c.enabled === false
+                      ? 'disabled'
+                      : !registered && types.length > 0
+                        ? 'provider absent'
+                        : live ?? (Object.keys(c.config ?? {}).length > 0 ? 'configured' : 'no config')}
+                    {c.access?.allowAll ? ' · ⚠ open to everyone' : ''}
+                  </span>
+                </div>
+              );
+            })}
           </>
         ) : (
           <div className="field-help">
-            No connectors. Configure Discord (webhook and/or bot), or a
-            plugin-provided channel connector below.
+            No connectors. Add a Discord connection (webhook and/or bot), or any
+            plugin-provided channel.
           </div>
         )
       ) : (
         <div style={{ display: 'grid', gap: 16 }}>
-          <div style={{ display: 'grid', gap: 12 }}>
-            <DiscordOnboarding
-              webhookUrl={url}
-              setWebhookUrl={setUrl}
-              channelId={channelId}
-              setChannelId={setChannelId}
-              botToken={botToken}
-              setBotToken={setBotToken}
-            />
-            {discord && (
-              <button
-                className="btn danger"
-                style={{ alignSelf: 'flex-start' }}
-                onClick={() => void removeDiscord()}
-              >
-                REMOVE DISCORD
-              </button>
-            )}
-          </div>
-
-          {pluginTypes.map((t) => (
-            <div key={t.type} style={{ display: 'grid', gap: 8 }}>
-              <h4 style={{ margin: 0, fontSize: 12, letterSpacing: 0.5 }}>
-                {t.label.toUpperCase()}
-              </h4>
-              <GenericConnectorFields
-                schema={t.schema as ConnectorSchema}
-                value={drafts[t.type] ?? {}}
-                onChange={(key, v) =>
-                  setDrafts((prev) => ({
-                    ...prev,
-                    [t.type]: { ...(prev[t.type] ?? {}), [key]: v },
-                  }))
-                }
-              />
-            </div>
-          ))}
-
+          <ConnectorListEditor
+            value={drafts}
+            onChange={setDrafts}
+            types={types}
+            status={status}
+            roleId={role.id}
+          />
           {error && (
             <div
               className="field-warn"

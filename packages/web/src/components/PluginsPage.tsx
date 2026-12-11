@@ -30,6 +30,7 @@ const STATUS_COLOR: Record<PluginStatus, string> = {
   error: 'var(--bad)',
   crashed: 'var(--bad)',
   quarantined: 'var(--warn)',
+  installing: 'var(--warn)',
 };
 
 function StatusBadge({ status }: { status: PluginStatus }) {

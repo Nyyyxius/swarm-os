@@ -34,9 +34,12 @@ export function buildRightPanelTeam(
 ): RightPanelTeam {
   // Discord chip : derived from role.connectors. Multiple Discord
   // webhooks per role aren't surfaced individually by the UI v1; we
-  // pick the first one.
-  const discordWebhook =
-    role?.connectors.find(isDiscordConnectorView)?.webhookUrl ?? null;
+  // pick the first ENABLED one carrying a webhook (connectors v2 envelope).
+  const hook = role?.connectors
+    .filter((c) => isDiscordConnectorView(c) && c.enabled !== false)
+    .map((c) => c.config?.webhookUrl)
+    .find((u): u is string => typeof u === 'string' && u.length > 0);
+  const discordWebhook = hook ?? null;
 
   return {
     id: orch.id,

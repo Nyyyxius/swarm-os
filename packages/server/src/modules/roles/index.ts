@@ -27,48 +27,255 @@ const log = withModule('roles');
  */
 export type ConnectorType = 'discord' | (string & {});
 
-export interface DiscordConnector {
-  type: 'discord';
-  /**
-   * Discord webhook URL for outbound system notifications (session waiting,
-   * orchestrator ended, exit anomaly). Optional — a connector can run with
-   * only the bot (`botToken`+`channelId`) when the operator does not want
-   * system embeds in the channel.
-   * At least one of `webhookUrl` or (`botToken`+`channelId`) must be set;
-   * the route layer enforces that invariant.
-   */
-  webhookUrl?: string;
-  /**
-   * Discord channel id (snowflake) the lead converses in. Optional —
-   * when set AND `botToken` is also set, the bot subscribes to this
-   * channel: every human message becomes an entry in the lead's inbox
-   * (`from: 'discord:<username>'`) and the lead can write back via
-   * the `discord.send_message` MCP tool.
-   */
-  channelId?: string;
-  /**
-   * Discord bot OAuth token for this role. When set, swarm-os opens a
-   * dedicated Gateway connection so the role's leads listen on
-   * `channelId` and post via `discord.send_message` under this bot's
-   * identity. Multiple roles can share the same token (the pool dedups),
-   * but each role can also have its own bot user — that's the whole
-   * point of moving from a global token to a per-role one.
-   */
-  botToken?: string;
+/**
+ * System-notification kinds a connection can opt into (connectors v2, §4.6).
+ * Mirrors `notify/index.ts` `NotificationKind` — duplicated as a plain string
+ * union here so the roles module does not import the notifier layer.
+ */
+export type ConnectorNotifyKind =
+  | 'session.waiting'
+  | 'session.approval_requested'
+  | 'orchestrator.ended'
+  | 'session.exit_anomaly'
+  | 'session.budget_exceeded';
+
+/**
+ * Author allow-list of one connection, ENFORCED BY THE HOST (connectors v2,
+ * decision 2). Fail-closed: an absent/empty list with `allowAll !== true` lets
+ * NOTHING in — no inbox delivery, no approval decision. `allowedUserIds` is a
+ * comma-separated string (the config schema stays flat), matched verbatim
+ * against the platform author id the provider reports.
+ */
+export interface ConnectorAccess {
+  allowedUserIds?: string;
+  allowAll?: boolean;
 }
 
 /**
- * A plugin-provided connector (J4). Unlike the flat built-in `DiscordConnector`,
- * its provider-specific fields live under `config` (validated at the route layer
- * against the connector type's declared schema). `type` is any non-`'discord'`
- * string with a provider registered in the `ConnectorRegistry`.
+ * One connection of a role (connectors v2, docs/internal/analyses/connecteurs/
+ * 00-architecture.md §4.1). The SAME envelope for every type — the built-in
+ * Discord included: provider-specific fields live under `config` (validated at
+ * the route layer against the type's declared schema), the common knobs sit
+ * beside it.
+ *
+ * `id` is minted by the server (`cn_…`), stable for the life of the connection
+ * and never reused; it is the subscription key `(orchId, connectorId)`
+ * everywhere downstream (spawner, registry, providers, approvals, MCP tools).
+ *
+ * Legacy rows (flat Discord `{type, webhookUrl, channelId, botToken}`, or
+ * entries without `id`) are normalised on read (`normalizeConnectors`) and
+ * rewritten once at boot (`RoleStore.migrateConnectorsV2`).
  */
-export interface GenericConnector {
-  type: string;
+export interface Connector {
+  id: string;
+  type: ConnectorType;
+  /** Operator label shown in the UI and to the lead (« Slack #ops »). */
+  label?: string;
+  /** Default true. `false` keeps the connection (and its secrets) but never wires it. */
+  enabled?: boolean;
   config: Record<string, unknown>;
+  /** Default true. `false` = outbound only: inbound messages are dropped by the host. */
+  inbound?: boolean;
+  /** Which system notifications this connection receives. Default `'all'`. */
+  notify?: 'all' | 'none' | ConnectorNotifyKind[];
+  /** Default true. Post approval cards on this connection. */
+  approvals?: boolean;
+  /** Author allow-list (fail-closed). See `ConnectorAccess`. */
+  access?: ConnectorAccess;
 }
 
-export type Connector = DiscordConnector | GenericConnector;
+/** Common (non-config) fields of a connection, in a stable order. */
+export const CONNECTOR_COMMON_FIELDS = [
+  'label',
+  'enabled',
+  'inbound',
+  'notify',
+  'approvals',
+  'access',
+] as const;
+
+/** `cn_` + 10 url-safe chars. Random for new connections. */
+export function mintConnectorId(): string {
+  return `cn_${crypto.randomBytes(8).toString('base64url').slice(0, 10)}`;
+}
+
+/**
+ * DETERMINISTIC id for a legacy connection that predates ids, derived from its
+ * role, position and type. Deterministic on purpose: a row read before the boot
+ * migration rewrote it (or by a downgraded/upgraded process) yields the SAME id
+ * every time, so the id is stable from one boot to the next even if the
+ * migration never persisted it.
+ */
+export function legacyConnectorId(roleId: string, index: number, type: string): string {
+  const h = crypto.createHash('sha256').update(`${roleId}\u0000${index}\u0000${type}`).digest();
+  return `cn_${h.toString('base64url').slice(0, 10)}`;
+}
+
+const NOTIFY_KINDS: ReadonlySet<string> = new Set<ConnectorNotifyKind>([
+  'session.waiting',
+  'session.approval_requested',
+  'orchestrator.ended',
+  'session.exit_anomaly',
+  'session.budget_exceeded',
+]);
+
+function isPlainObject(x: unknown): x is Record<string, unknown> {
+  return x != null && typeof x === 'object' && !Array.isArray(x);
+}
+
+/** Narrow a stored `notify` value; anything unrecognised is dropped (= default). */
+function normalizeNotify(x: unknown): Connector['notify'] | undefined {
+  if (x === 'all' || x === 'none') return x;
+  if (Array.isArray(x)) {
+    return x.filter((k): k is ConnectorNotifyKind => typeof k === 'string' && NOTIFY_KINDS.has(k));
+  }
+  return undefined;
+}
+
+/** Narrow a stored `access` value. */
+function normalizeAccess(x: unknown): ConnectorAccess | undefined {
+  if (!isPlainObject(x)) return undefined;
+  const out: ConnectorAccess = {};
+  if (typeof x.allowedUserIds === 'string') out.allowedUserIds = x.allowedUserIds;
+  if (typeof x.allowAll === 'boolean') out.allowAll = x.allowAll;
+  return out;
+}
+
+export interface NormalizeResult {
+  connectors: Connector[];
+  /** True when at least one entry was legacy (flat Discord / no id / bad shape). */
+  changed: boolean;
+}
+
+/**
+ * Normalise a persisted (or plugin-supplied) connectors array to the v2
+ * envelope. Pure + total: never throws, drops entries that are not objects or
+ * carry no type.
+ *
+ *  - flat Discord (`webhookUrl/channelId/botToken` at top level) → `config`;
+ *  - missing `id` → `legacyConnectorId(roleId, index, type)` (deterministic);
+ *  - a LEGACY connection (no id) keeps today's behaviour, which is "everyone in
+ *    the channel may talk to the lead": it is migrated with
+ *    `access.allowAll = true` (decision 2 — the UI shows a warning). A
+ *    Discord connection without a webhook gets `notify: 'none'` so its system
+ *    notifications keep flowing to the instance notifier exactly as before
+ *    (pre-v2 a bot-only Discord role never posted them in its channel);
+ *  - duplicate ids within the role → the later ones get a fresh deterministic
+ *    id (defence against a hand-edited row).
+ */
+/**
+ * `PRAGMA user_version` bit of the ONE-SHOT connectors v2 migration (bit 0 is
+ * the model-aliases migration). Once set, an id-less entry is no longer
+ * "legacy, open" but an anomaly, read and repaired fail-closed (review F3).
+ */
+export const CONNECTORS_V2_MIGRATION_BIT = 2;
+
+export function normalizeConnectors(
+  roleId: string,
+  raw: unknown,
+  opts: { legacyOpen?: boolean } = {},
+): NormalizeResult {
+  const legacyOpen = opts.legacyOpen ?? true;
+  if (!Array.isArray(raw)) return { connectors: [], changed: raw != null };
+  const out: Connector[] = [];
+  const seen = new Set<string>();
+  let changed = false;
+  raw.forEach((entry, index) => {
+    if (!isPlainObject(entry) || typeof entry.type !== 'string' || entry.type.length === 0) {
+      changed = true;
+      return;
+    }
+    const type = entry.type;
+    let config: Record<string, unknown>;
+    if (isPlainObject(entry.config)) {
+      config = { ...entry.config };
+    } else {
+      // Flat legacy shape (Discord pre-v2, or a config-less generic entry).
+      changed = true;
+      config = {};
+      for (const k of ['webhookUrl', 'channelId', 'botToken'] as const) {
+        if (typeof entry[k] === 'string' && entry[k] !== '') config[k] = entry[k];
+      }
+    }
+    const legacy = typeof entry.id !== 'string' || entry.id.length === 0;
+    let id = legacy ? legacyConnectorId(roleId, index, type) : (entry.id as string);
+    if (seen.has(id)) {
+      changed = true;
+      id = legacyConnectorId(roleId, index, `${type}#dup`);
+    }
+    if (legacy) changed = true;
+    seen.add(id);
+    const c: Connector = { id, type, config };
+    if (typeof entry.label === 'string' && entry.label.trim() !== '') c.label = entry.label.trim();
+    if (typeof entry.enabled === 'boolean') c.enabled = entry.enabled;
+    if (typeof entry.inbound === 'boolean') c.inbound = entry.inbound;
+    const notify = normalizeNotify(entry.notify);
+    if (notify !== undefined) c.notify = notify;
+    if (typeof entry.approvals === 'boolean') c.approvals = entry.approvals;
+    const access = normalizeAccess(entry.access);
+    if (access !== undefined) c.access = access;
+    if (legacy && !legacyOpen) {
+      // After the one-shot migration an id-less entry is NOT a pre-v2
+      // connection (e.g. written back by a downgraded server that dropped ids
+      // and allow-lists): fail-closed (F3).
+      if (c.access === undefined) c.access = {};
+    } else if (legacy) {
+      // Pre-v2 behaviour preserved (see the doc comment above).
+      if (c.access === undefined) c.access = { allowAll: true };
+      if (type === 'discord' && c.notify === undefined && typeof config.webhookUrl !== 'string') {
+        c.notify = 'none';
+      }
+    }
+    out.push(c);
+  });
+  return { connectors: out, changed };
+}
+
+/** Is this connection enabled? (default true) */
+export function isConnectorEnabled(c: Connector): boolean {
+  return c.enabled !== false;
+}
+
+/** Does this connection accept inbound messages? (default true) */
+export function isConnectorInbound(c: Connector): boolean {
+  return c.inbound !== false;
+}
+
+/** Does this connection receive approval cards? (default true) */
+export function connectorWantsApprovals(c: Connector): boolean {
+  return c.approvals !== false;
+}
+
+/** Does this connection receive the system notification `kind`? (default all) */
+export function connectorWantsNotification(c: Connector, kind: string): boolean {
+  const n = c.notify ?? 'all';
+  if (n === 'all') return true;
+  if (n === 'none') return false;
+  return (n as string[]).includes(kind);
+}
+
+/** Parse the comma-separated allow-list into a set of trimmed, non-empty ids. */
+export function parseAllowedUserIds(csv: string | undefined): Set<string> {
+  const out = new Set<string>();
+  if (!csv) return out;
+  for (const part of csv.split(',')) {
+    const t = part.trim();
+    if (t) out.add(t);
+  }
+  return out;
+}
+
+/**
+ * Host-side allow-list verdict (decision 2). Fail-closed: `allowAll` lets
+ * everyone in; otherwise the author id must be listed. An absent author id is
+ * refused unless `allowAll` — a v1 provider that does not report author ids
+ * therefore needs an explicit `allowAll`.
+ */
+export function isAuthorAllowed(c: Connector, authorId: string | null | undefined): boolean {
+  if (c.access?.allowAll === true) return true;
+  if (!authorId) return false;
+  return parseAllowedUserIds(c.access?.allowedUserIds).has(authorId);
+}
 
 /**
  * OPTIONAL per-role override of the approval gate (human-in-the-loop guard,
@@ -141,25 +348,24 @@ function serializeApprovalSettings(approval: RoleApprovalSettings | null | undef
   return Object.keys(out).length > 0 ? JSON.stringify(out) : null;
 }
 
-/** Narrow a connector to the flat built-in Discord shape. */
-export function isDiscordConnector(c: Connector): c is DiscordConnector {
+/** Is this the built-in Discord connector type? */
+export function isDiscordConnector(c: Pick<Connector, 'type'>): boolean {
   return c.type === 'discord';
 }
 
 /**
- * Flatten a connector to the `Record<string, unknown>` config a
- * `ChannelConnectorProvider.subscribeOrch` expects. Discord exposes its flat
- * fields; a generic connector exposes its `config` object.
+ * The provider-specific config of a connection — what a provider's
+ * `subscribe`/`subscribeOrch` receives. Kept as a helper (pre-v2 it flattened
+ * the Discord shape) so call sites stay shape-agnostic.
  */
 export function connectorConfig(c: Connector): Record<string, unknown> {
-  if (isDiscordConnector(c)) {
-    const out: Record<string, unknown> = {};
-    if (c.webhookUrl != null) out.webhookUrl = c.webhookUrl;
-    if (c.channelId != null) out.channelId = c.channelId;
-    if (c.botToken != null) out.botToken = c.botToken;
-    return out;
-  }
   return c.config ?? {};
+}
+
+/** Typed string read of a connection's config field (`undefined` when absent/non-string). */
+export function connectorString(c: Connector, key: string): string | undefined {
+  const v = c.config?.[key];
+  return typeof v === 'string' && v.length > 0 ? v : undefined;
 }
 
 /**
@@ -262,6 +468,12 @@ export interface Role {
    */
   defaultProvider: string | null;
   connectors: Connector[];
+  /**
+   * Set (true) when the stored connections could not be read (corrupt
+   * `connectors_json`): the role then runs WITHOUT connections and the UI warns.
+   * Read-only, never persisted; saving the role's connections replaces the data.
+   */
+  connectorsUnreadable?: true;
   /**
    * @deprecated Cadence moved to the `crons` entity (docs/crons-agents.md).
    * ALWAYS `null`: existing values were migrated into `crons` at the boot that
@@ -437,13 +649,18 @@ export interface RoleInit {
 
 export type RolePatch = Partial<RoleInit>;
 
-function rowToRole(row: RoleRow): Role {
+function rowToRole(row: RoleRow, legacyOpen = true): Role {
   let connectors: Connector[] = [];
+  let connectorsUnreadable = false;
   if (row.connectors_json) {
     try {
       const parsed = JSON.parse(row.connectors_json) as unknown;
-      if (Array.isArray(parsed)) connectors = parsed as Connector[];
+      // Read-side normalisation (connectors v2): a legacy row (flat Discord /
+      // no ids) reads as the v2 envelope with DETERMINISTIC ids, so every
+      // consumer sees one shape even before the boot migration rewrote it.
+      connectors = normalizeConnectors(row.id, parsed, { legacyOpen }).connectors;
     } catch (err) {
+      connectorsUnreadable = true;
       log.warn({
         event: 'roles.connectors_parse_failed',
         roleId: row.id,
@@ -452,6 +669,7 @@ function rowToRole(row: RoleRow): Role {
     }
   }
   return {
+    ...(connectorsUnreadable ? { connectorsUnreadable: true as const } : {}),
     id: row.id,
     label: row.label,
     leadPrompt: row.lead_prompt,
@@ -532,13 +750,189 @@ function roleToRow(r: Role): RoleRow {
   };
 }
 
+/**
+ * Give every connection of a role-write a v2 envelope and an id. Entries that
+ * already carry an id keep it; id-less entries (a plugin façade or a legacy API
+ * client writing the old shape) get a FRESH random id — unlike the read-side
+ * normalisation, a write is a new connection, and new connections are
+ * fail-closed (no implicit `allowAll`).
+ */
+function prepareConnectorsForWrite(roleId: string, input: Connector[]): Connector[] {
+  const withIds = input.map((c) => {
+    const raw = c as unknown as Record<string, unknown>;
+    if (typeof raw.id === 'string' && raw.id.length > 0) return raw;
+    return { ...raw, id: mintConnectorId(), access: raw.access ?? {} };
+  });
+  return normalizeConnectors(roleId, withIds).connectors;
+}
+
+/** Listener fired after a role's connectors changed (create excluded). */
+export type RoleConnectorsListener = (roleId: string) => void;
+
+/**
+ * Listeners are shared by every `RoleStore` over the SAME database handle: a
+ * second store instance (a test, a future module) writing a role must still
+ * reach the Spawner's re-wire hook registered on the first one.
+ */
+const listenersByDb = new WeakMap<SwarmDb, Set<RoleConnectorsListener>>();
+
 export class RoleStore {
-  constructor(private readonly db: SwarmDb) {}
+  private readonly connectorListeners: Set<RoleConnectorsListener>;
+
+  constructor(private readonly db: SwarmDb) {
+    let set = listenersByDb.get(db);
+    if (!set) {
+      set = new Set();
+      listenersByDb.set(db, set);
+    }
+    this.connectorListeners = set;
+  }
+
+  /**
+   * Subscribe to connector changes of ANY role (update only — a delete leaves
+   * live teams untouched). The Spawner
+   * uses it for the differential hot re-wire of live teams (decision 4). The
+   * listener runs synchronously after the write; a throw is logged and
+   * swallowed so a listener can never fail the write.
+   */
+  onConnectorsChanged(cb: RoleConnectorsListener): () => void {
+    this.connectorListeners.add(cb);
+    return () => this.connectorListeners.delete(cb);
+  }
+
+  private fireConnectorsChanged(roleId: string): void {
+    for (const cb of this.connectorListeners) {
+      try {
+        cb(roleId);
+      } catch (err) {
+        log.warn({
+          event: 'roles.connectors_listener_failed',
+          roleId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  /**
+   * Boot migration (connectors v2 §4.2), idempotent: rewrite every role whose
+   * stored `connectors_json` is legacy (flat Discord, missing ids) into the v2
+   * envelope, persisting the DETERMINISTIC ids the read path already exposes,
+   * and fold a role-level `approval.discordNotify === false` into
+   * `approvals: false` on each connection (the role-level flag is then
+   * dropped: per-connection is the control from now on). A second run finds
+   * nothing to do. Never throws — a failing role is logged and skipped (the
+   * read-side normalisation keeps serving it). Returns how many roles changed.
+   */
+  migrateConnectorsV2(): number {
+    let migrated = 0;
+    let rows: RoleRow[] = [];
+    try {
+      rows = this.db.listRoles();
+    } catch (err) {
+      log.warn({ event: 'roles.connectors_migrate_list_failed', error: String(err) });
+      return 0;
+    }
+    // ONE-SHOT (F3): the legacy rules (id-less = pre-v2 = `allowAll`, the
+    // `discordNotify` fold) apply exactly once, on the first boot of v2. Later
+    // boots only REPAIR an id-less entry fail-closed (id + `access: {}`).
+    const firstRun = this.legacyOpen();
+    let failures = 0;
+    let quarantined = 0;
+    for (const row of rows) {
+      // Third review N8: an UNREADABLE row (corrupt JSON — it would throw at
+      // every boot) is quarantined: left untouched, logged as an error, read
+      // as "no connections" (`connectorsUnreadable` for the UI), and counted as
+      // handled so it never holds the one-shot bit back.
+      let connectors: Connector[];
+      let changed: boolean;
+      let approval: ReturnType<typeof parseApprovalSettings>;
+      try {
+        let parsed: unknown = null;
+        if (row.connectors_json) parsed = JSON.parse(row.connectors_json) as unknown;
+        ({ connectors, changed } = normalizeConnectors(row.id, parsed ?? [], { legacyOpen: firstRun }));
+        approval = parseApprovalSettings(row.approval_json);
+      } catch (err) {
+        quarantined++;
+        log.error({
+          event: 'roles.connectors_migration_quarantined',
+          roleId: row.id,
+          error: err instanceof Error ? err.message : String(err),
+          note: 'stored connections unreadable — row left as is, the role runs without connections; re-save its connections to repair',
+        });
+        continue;
+      }
+      try {
+        // M2: fold only on the first run, only for a role that HAS connections
+        // (a connection-less role keeps its `discordNotify:false`, which still
+        // gates the instance-notifier fallback as pre-v2) — and only for a
+        // LEGACY row (N8): a role whose connections already have ids was saved
+        // by v2, so a `discordNotify:false` on it was never folded by design.
+        const foldDiscordNotify =
+          firstRun && changed && approval?.discordNotify === false && connectors.length > 0;
+        if (!changed && !foldDiscordNotify) continue;
+        if (!firstRun) {
+          log.warn({
+            event: 'roles.connectors_unidentified_repaired',
+            roleId: row.id,
+            note: 'connection(s) without id after the v2 migration — given an id and a CLOSED allow-list',
+          });
+        }
+        const nextConnectors = foldDiscordNotify
+          ? connectors.map((c) => ({ ...c, approvals: false }))
+          : connectors;
+        let nextApproval = approval;
+        if (foldDiscordNotify && approval) {
+          const { discordNotify: _dropped, ...rest } = approval;
+          nextApproval = Object.keys(rest).length > 0 ? rest : null;
+        }
+        const role = rowToRole(row, firstRun);
+        this.db.updateRole(
+          roleToRow({ ...role, connectors: nextConnectors, approval: nextApproval }),
+        );
+        migrated++;
+        log.info({
+          event: 'roles.connectors_migrated_v2',
+          roleId: row.id,
+          connectors: nextConnectors.length,
+          foldedDiscordNotify: foldDiscordNotify,
+          firstRun,
+        });
+      } catch (err) {
+        failures++;
+        log.warn({
+          event: 'roles.connectors_migrate_failed',
+          roleId: row.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    if (firstRun && typeof this.db.setMigrationBit === 'function') {
+      if (failures === 0) {
+        this.db.setMigrationBit(CONNECTORS_V2_MIGRATION_BIT);
+        if (quarantined > 0) {
+          log.error({ event: 'roles.connectors_migration_done_with_quarantine', quarantined });
+        }
+      } else {
+        // Second review: the one-shot bit is set ONLY when every readable row
+        // was WRITTEN (a failed write is transient — locked / full disk). The
+        // migration is idempotent, so it runs again next boot; the legacy
+        // fold no longer replays on rows already saved by v2 (N8).
+        log.error({
+          event: 'roles.connectors_migration_incomplete',
+          failed: failures,
+          note: 'connectors v2 migration bit NOT set — the migration retries at the next boot',
+        });
+      }
+    }
+    return migrated;
+  }
 
   create(init: RoleInit): Role {
     const now = new Date().toISOString();
+    const id = crypto.randomUUID();
     const role: Role = {
-      id: crypto.randomUUID(),
+      id,
       label: init.label,
       leadPrompt: init.leadPrompt ?? null,
       leadPreamble: init.leadPreamble ?? null,
@@ -548,7 +942,7 @@ export class RoleStore {
       defaultEffort: init.defaultEffort ?? null,
       defaultPermissionMode: init.defaultPermissionMode ?? null,
       defaultProvider: init.defaultProvider ?? null,
-      connectors: init.connectors ?? [],
+      connectors: prepareConnectorsForWrite(id, init.connectors ?? []),
       // NEUTRALISED (docs/crons-agents.md §2.1.1). The 400 on the roles route
       // is not enough: the plugin façade hands its `RoleInit` straight to this
       // store (`plugins/api.ts`), so a plugin writing a `schedule` would
@@ -579,13 +973,21 @@ export class RoleStore {
     return role;
   }
 
+  /** True until the one-shot connectors v2 migration has run on this database. */
+  private legacyOpen(): boolean {
+    return typeof this.db.hasMigrationBit === 'function'
+      ? !this.db.hasMigrationBit(CONNECTORS_V2_MIGRATION_BIT)
+      : true;
+  }
+
   get(id: string): Role | null {
     const row = this.db.getRole(id);
-    return row ? rowToRole(row) : null;
+    return row ? rowToRole(row, this.legacyOpen()) : null;
   }
 
   list(): Role[] {
-    return this.db.listRoles().map(rowToRole);
+    const open = this.legacyOpen();
+    return this.db.listRoles().map((r) => rowToRole(r, open));
   }
 
   update(id: string, patch: RolePatch): Role | null {
@@ -606,7 +1008,10 @@ export class RoleStore {
           : existing.defaultPermissionMode,
       defaultProvider:
         patch.defaultProvider !== undefined ? patch.defaultProvider : existing.defaultProvider,
-      connectors: patch.connectors !== undefined ? patch.connectors : existing.connectors,
+      connectors:
+        patch.connectors !== undefined
+          ? prepareConnectorsForWrite(id, patch.connectors)
+          : existing.connectors,
       // NEUTRALISED — see `create`. A patch can never set a cadence back on a
       // role, whichever door it came through (route, plugin façade, test).
       schedule: null,
@@ -647,11 +1052,42 @@ export class RoleStore {
         patch.workerMcpTools !== undefined ? patch.workerMcpTools : existing.workerMcpTools,
       updatedAt: new Date().toISOString(),
     };
-    this.db.updateRole(roleToRow(updated));
+    const nextRow = roleToRow(updated);
+    if (existing.connectorsUnreadable) {
+      if (patch.connectors === undefined) {
+        // Fourth review R1: a QUARANTINED `connectors_json` (unreadable — the
+        // only copy an operator could repair by hand) is written back verbatim
+        // by any edit that does not explicitly replace the connections.
+        nextRow.connectors_json = this.db.getRole(id)?.connectors_json ?? nextRow.connectors_json;
+      } else {
+        log.warn({
+          event: 'roles.connectors_unreadable_replaced',
+          roleId: id,
+          connectors: updated.connectors.length,
+          note: 'unreadable stored connections replaced by an explicit connections update',
+        });
+      }
+    }
+    this.db.updateRole(nextRow);
+    if (existing.connectorsUnreadable && patch.connectors === undefined) {
+      updated.connectorsUnreadable = true;
+    } else {
+      delete updated.connectorsUnreadable;
+    }
+    // Hot re-wire hook (decision 4): only when the connectors actually changed,
+    // so an unrelated edit (label, prompt…) never touches live subscriptions.
+    if (
+      patch.connectors !== undefined &&
+      JSON.stringify(existing.connectors) !== JSON.stringify(updated.connectors)
+    ) {
+      this.fireConnectorsChanged(id);
+    }
     return updated;
   }
 
   delete(id: string): boolean {
+    // No re-wire on delete: live teams keep their connections until they end
+    // (the UI promises "existing orchestrators are not affected" — M4).
     return this.db.deleteRole(id);
   }
 

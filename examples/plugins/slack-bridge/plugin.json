@@ -2,7 +2,7 @@
   "name": "slack-bridge",
   "version": "0.1.0",
   "displayName": "Slack Bridge",
-  "description": "Bidirectional Slack channel connector (Socket Mode — no public URL required). Inbound channel messages land in the lead's inbox; the lead replies via the slack.send MCP tool.",
+  "description": "Minimal teaching example of a Slack connector on the v1 contract (Socket Mode, one connection per team). Not for production: teams sharing a Slack app each miss part of the events. For production use the official plugin plugins/slack (contract v2). Both declare the 'slack' type: enable only one.",
   "main": "index.js",
   "apiVersion": 1,
   "capabilities": ["connectors", "messaging", "mcp-tools"],

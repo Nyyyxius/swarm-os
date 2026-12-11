@@ -1,5 +1,12 @@
 /**
- * slack-bridge — a swarm-os channel connector for Slack over Socket Mode.
+ * slack-bridge — a MINIMAL teaching example of a swarm-os channel connector for
+ * Slack over Socket Mode, on the legacy v1 contract.
+ *
+ * ⚠️ Not for production. Use the official plugin `plugins/slack/` (contract v2):
+ * one Socket Mode connection per app token shared by every team, allow-list,
+ * threads, approval cards with buttons, notifications, catch-up. Both plugins
+ * declare the `slack` connector type, so only one of them can be enabled; the
+ * official one reads this example's `channel` field as `channelId`.
  *
  * Socket Mode means swarm-os opens an OUTBOUND WebSocket to Slack, so no public
  * URL / inbound webhook is required — the connector works behind NAT, exactly
@@ -14,9 +21,9 @@
  *     posts to the orchestrator's bound channel via the Slack Web API.
  *
  * This example is INTENTIONALLY simple: it opens one Socket Mode connection per
- * subscribed orchestrator. A production bridge would pool connections by app
- * token (like the built-in Discord pool) — kept single-per-orch here for
- * readability.
+ * subscribed orchestrator. Slack hands each event to ONE socket of an app, so
+ * two teams on the same app each miss about half of the messages — the reason
+ * `plugins/slack/` pools connections by app token.
  *
  * Types come from `@swarm-os/plugin-sdk` (devDependency only — no runtime dep).
  * @typedef {import('@swarm-os/plugin-sdk').SwarmPlugin} SwarmPlugin

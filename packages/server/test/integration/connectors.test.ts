@@ -80,7 +80,7 @@ describe('connector wiring via the Spawner', () => {
     const provider = new RecordingProvider();
     stack.connectorRegistry.register('fake', provider, { label: 'Fake', schema: emptySchema });
 
-    const role = roleStore.create({ label: 'r', connectors: [{ type: 'fake', config: { room: 'x' } }] });
+    const role = roleStore.create({ label: 'r', connectors: [{ id: 'cn_fake000001', type: 'fake', config: { room: 'x' }, access: { allowAll: true } }] });
     const { orchId, leadId } = createTeam(role.id);
 
     await waitFor(() => provider.subs.length === 1);
@@ -111,7 +111,7 @@ describe('connector wiring via the Spawner', () => {
   });
 
   it('retro-wires an already-running team when a provider registers late', async () => {
-    const role = roleStore.create({ label: 'r2', connectors: [{ type: 'late', config: {} }] });
+    const role = roleStore.create({ label: 'r2', connectors: [{ id: 'cn_late000001', type: 'late', config: {}, access: { allowAll: true } }] });
     const { orchId } = createTeam(role.id);
 
     // No provider yet → not wired.
@@ -128,7 +128,7 @@ describe('connector wiring via the Spawner', () => {
     // provider in the test stack — it simply isn't wired (no real Gateway).
     const role = roleStore.create({
       label: 'r3',
-      connectors: [{ type: 'discord', webhookUrl: 'https://discord.com/api/webhooks/a/b' }],
+      connectors: [{ id: 'cn_disc000001', type: 'discord', config: { webhookUrl: 'https://discord.com/api/webhooks/a/b' } }],
     });
     expect(() => createTeam(role.id)).not.toThrow();
   });
@@ -171,7 +171,7 @@ describe('connector via the real plugin lifecycle', () => {
     );
 
     // Team exists BEFORE the plugin is enabled → the enable must retro-wire it.
-    const role = roleStore.create({ label: 'r4', connectors: [{ type: 'fakep', config: {} }] });
+    const role = roleStore.create({ label: 'r4', connectors: [{ id: 'cn_fakep00001', type: 'fakep', config: {}, access: { allowAll: true } }] });
     const { orchId, leadId } = createTeam(role.id);
 
     await stack.pluginHost.scan();
@@ -190,4 +190,69 @@ describe('connector via the real plugin lifecycle', () => {
     await stack.pluginHost.disable('conntest');
     expect(stack.connectorRegistry.has('fakep')).toBe(false);
   });
+});
+
+describe('two plugins declaring the same connector type', () => {
+  function writePlugin(name: string, label: string): void {
+    const dir = path.join(stack.pluginsDir, name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'plugin.json'),
+      JSON.stringify({
+        name,
+        version: '0.1.0',
+        main: 'index.js',
+        apiVersion: 1,
+        capabilities: ['connectors'],
+        connectors: [{ type: 'dup', label, schema: { type: 'object', properties: {} } }],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(dir, 'index.js'),
+      [
+        'export default {',
+        '  activate(api) {',
+        '    api.connectors.register("dup", {',
+        '      async subscribeOrch() {},',
+        '      async unsubscribeOrch() {},',
+        '      async stopAll() {},',
+        '    });',
+        '  },',
+        '};',
+        '',
+      ].join('\n'),
+    );
+  }
+
+  for (const [first, second] of [
+    ['dup-official', 'dup-example'],
+    ['dup-example', 'dup-official'],
+  ] as const) {
+    it(`${first} then ${second}: the second enable fails naming ${first}, which keeps the type`, async () => {
+      writePlugin('dup-official', 'Official');
+      writePlugin('dup-example', 'Example');
+      await stack.pluginHost.scan();
+      await stack.pluginHost.enable(first, ['connectors']);
+      expect(stack.connectorRegistry.info('dup')?.label).toBe(first === 'dup-official' ? 'Official' : 'Example');
+
+      await expect(stack.pluginHost.enable(second, ['connectors'])).rejects.toThrow(
+        new RegExp(`already provided by plugin '${first}'`),
+      );
+      const view = stack.pluginHost.list().find((p) => p.name === second);
+      expect(view?.status).toBe('error');
+      expect(view?.lastError).toMatch(new RegExp(`already provided by plugin '${first}'`));
+      // The owner is untouched.
+      expect(stack.connectorRegistry.info('dup')?.label).toBe(first === 'dup-official' ? 'Official' : 'Example');
+
+      // Disabling the refused plugin never removes the owner's type.
+      await stack.pluginHost.disable(second);
+      expect(stack.connectorRegistry.has('dup')).toBe(true);
+
+      // Once the owner is disabled, the other one can take the type.
+      await stack.pluginHost.disable(first);
+      expect(stack.connectorRegistry.has('dup')).toBe(false);
+      await stack.pluginHost.enable(second, ['connectors']);
+      expect(stack.connectorRegistry.info('dup')?.label).toBe(second === 'dup-official' ? 'Official' : 'Example');
+    });
+  }
 });

@@ -78,9 +78,9 @@ export default [
     },
   },
   {
-    // Example plugins — plain ESM loaded in the server process (Node globals:
-    // fetch, Buffer, setTimeout, console…).
-    files: ['examples/**/*.{js,mjs,cjs}'],
+    // Example and official plugins — plain ESM loaded in the server process
+    // (Node globals: fetch, Buffer, setTimeout, console…).
+    files: ['examples/**/*.{js,mjs,cjs}', 'plugins/**/*.{js,mjs,cjs}'],
     languageOptions: {
       globals: {
         ...globals.node,

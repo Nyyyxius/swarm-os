@@ -27,7 +27,9 @@ import { PluginStore, type PluginRow } from './store.js';
 import { loadManifest, HOST_API_VERSION, type PluginManifest, type UiPanel } from './manifest.js';
 import { loadPluginModule } from './loader.js';
 import { buildPluginApi, type PluginApiDeps, type PluginGuard } from './api.js';
-import { withTimeout, isThenable, swapPluginDir } from './util.js';
+import { withTimeout, isThenable, swapPluginDir, stagingRoot } from './util.js';
+import { installPluginDeps, needsDepsInstall, summarizeNpmErrors } from './deps.js';
+import { makeRunner, type Runner } from '../install-core/fetch.js';
 import type { PluginToolRegistry } from './mcp-registry.js';
 import type { PluginHttpRegistry } from './http-registry.js';
 import type { ConnectorRegistry } from './connector-registry.js';
@@ -193,6 +195,12 @@ export interface PluginHostDeps {
   timeouts?: { activateMs?: number; deactivateMs?: number };
   /** Override the ESM loader (tests inject fakes; defaults to loadPluginModule). */
   loadModule?: (pluginDir: string, main: string, version: string) => Promise<SwarmPlugin>;
+  /**
+   * Exec runner for installing a dropped-in plugin's dependencies at
+   * activation (dir / scan source). Tests inject a fake; defaults to the
+   * install-core runner (npm with a private cache, 180 s cap).
+   */
+  depsRunner?: Runner;
 }
 
 export class PluginHost {
@@ -225,9 +233,27 @@ export class PluginHost {
   /** Names in the live 'crashed' status (re-derives as 'quarantined' after reboot). */
   private readonly crashedNames = new Set<string>();
 
+  private readonly depsRunnerOverride?: Runner;
+  private depsRunnerCache?: Runner;
+
+  /** Runner used to install a dropped-in plugin's dependencies (lazy). */
+  private depsRunner(): Runner {
+    if (this.depsRunnerOverride) return this.depsRunnerOverride;
+    if (!this.depsRunnerCache) {
+      this.depsRunnerCache = makeRunner({
+        timeoutMs: 180_000,
+        npmCacheDir: path.join(stagingRoot(this.pluginsDir), '.npm-cache'),
+        sourceError: (m) => new Error(m),
+        summarize: (out) => summarizeNpmErrors(out),
+      });
+    }
+    return this.depsRunnerCache;
+  }
+
   constructor(deps: PluginHostDeps) {
     this.store = deps.store;
     this.eventBus = deps.eventBus;
+    this.depsRunnerOverride = deps.depsRunner;
     this.pluginsDir = deps.pluginsDir;
     this.zod = deps.zod;
     this.spawner = deps.spawner;
@@ -474,6 +500,7 @@ export class PluginHost {
     name: string,
     row: PluginRow,
     requestedCaps?: string[],
+    opts: { boot?: boolean } = {},
   ): Promise<PluginView> {
     let manifest: PluginManifest;
     try {
@@ -493,6 +520,15 @@ export class PluginHost {
     // Grant is always a subset of what the manifest declares.
     const grantedCaps = manifest.capabilities.filter((c) => requested.includes(c));
     this.store.patch(name, { granted_capabilities_json: JSON.stringify(grantedCaps) });
+
+    // A plugin dropped into the folder (dir / scan) ships without node_modules:
+    // its dependencies are installed in the BACKGROUND (never on the boot /
+    // team-resume path — second review N2) and the plugin activates when the
+    // install ends. Status `installing` meanwhile, `error` on failure.
+    const pluginDir = path.join(this.pluginsDir, name);
+    if (needsDepsInstall(pluginDir)) {
+      return this.startDepsInstall(name, pluginDir, opts.boot === true);
+    }
 
     try {
       await this.activateInstance(name, manifest, grantedCaps);
@@ -695,6 +731,7 @@ export class PluginHost {
    */
   async uninstall(name: string, purge = false): Promise<void> {
     return this.locks.run(name, async () => {
+      this.cancelDepsInstall(name);
       const inst = this.active.get(name);
       if (inst) await this.deactivateInstance(name, inst);
       if (this.config) removeAgentAssets(this.config, name);
@@ -747,6 +784,8 @@ export class PluginHost {
       }
 
       // 2. Swap the code into place (same-device rename, EXDEV → copy fallback).
+      //    A background dependency install of the OLD tree is abandoned.
+      this.cancelDepsInstall(name);
       swapPluginDir(this.pluginsDir, name, stagingDir);
 
       // 3. Persist the row.
@@ -883,6 +922,106 @@ export class PluginHost {
 
   // ---- boot / shutdown ---------------------------------------------------
 
+  /** Plugins whose dependencies are being installed in the background. */
+  private readonly depsInstalls = new Map<string, Promise<void>>();
+
+  /**
+   * Background installs whose result must be ignored: the plugin was
+   * uninstalled or replaced (commitInstall) while npm ran (third review N7).
+   */
+  private readonly depsInstallCtl = new Map<string, { cancelled: boolean }>();
+
+  /** Forget `name`'s running dependency install: its result will be ignored. */
+  private cancelDepsInstall(name: string): void {
+    const ctl = this.depsInstallCtl.get(name);
+    if (!ctl) return;
+    ctl.cancelled = true;
+    this.depsInstallCtl.delete(name);
+    this.depsInstalls.delete(name);
+    log.info({ event: 'plugins.deps_install_cancelled', name });
+  }
+
+  /** Marker left in a plugin folder after a failed background dependency install. */
+  private static readonly DEPS_FAILED_MARKER = '.swarm-deps-failed';
+
+  /**
+   * Start (or join) the background dependency install of `name`, mark the
+   * plugin enabled + `installing`, and return its view at once. On success the
+   * plugin is activated under its lock (if still enabled); on failure it is
+   * left `error` with the npm output and a marker file, and is NOT retried
+   * automatically — at boot it stays in error; an explicit enable retries.
+   * Must be called under the per-name lock.
+   */
+  private startDepsInstall(name: string, pluginDir: string, boot: boolean): PluginView {
+    const marker = path.join(pluginDir, PluginHost.DEPS_FAILED_MARKER);
+    if (boot && fs.existsSync(marker)) {
+      let reason = 'dependency install failed';
+      try {
+        reason = fs.readFileSync(marker, 'utf8').slice(0, 2000) || reason;
+      } catch {
+        /* keep the generic reason */
+      }
+      this.store.patch(name, {
+        enabled: 1,
+        last_error: `${reason} — enable the plugin again to retry the install`,
+      });
+      log.warn({ event: 'plugins.deps_install_not_retried_at_boot', name });
+      this.emitChanged(name);
+      return this.viewOf(name);
+    }
+    try {
+      fs.rmSync(marker, { force: true });
+    } catch {
+      /* best-effort */
+    }
+    this.store.patch(name, { enabled: 1, last_error: null });
+    if (!this.depsInstalls.has(name)) {
+      log.info({ event: 'plugins.deps_install_started', name });
+      const ctl = { cancelled: false };
+      const cancelled = (): boolean => ctl.cancelled;
+      const job = installPluginDeps(pluginDir, stagingRoot(this.pluginsDir), this.depsRunner())
+        .then(async () => {
+          if (cancelled()) return;
+          log.info({ event: 'plugins.deps_install_done', name });
+          await this.locks.run(name, async () => {
+            if (cancelled()) return;
+            const row = this.store.get(name);
+            if (!row || row.enabled !== 1 || this.active.has(name)) return;
+            await this.doEnable(name, row).catch(() => undefined); // failure persisted by doEnable
+          });
+        })
+        .catch((err: unknown) => {
+          if (cancelled()) return;
+          const msg = `dependency install failed: ${err instanceof Error ? err.message : String(err)}`;
+          try {
+            fs.writeFileSync(marker, msg.slice(0, 4000));
+          } catch {
+            /* folder gone (uninstalled meanwhile) */
+          }
+          if (this.store.get(name)) this.store.patch(name, { last_error: msg.slice(0, 4000) });
+          log.warn({ event: 'plugins.deps_install_failed', name, error: msg.slice(0, 500) });
+        })
+        .finally(() => {
+          if (cancelled()) return;
+          // The `installing` mark lives until the activation decided.
+          if (this.depsInstallCtl.get(name) === ctl) {
+            this.depsInstallCtl.delete(name);
+            this.depsInstalls.delete(name);
+          }
+          this.emitChanged(name);
+        });
+      this.depsInstalls.set(name, job);
+      this.depsInstallCtl.set(name, ctl);
+    }
+    this.emitChanged(name);
+    return this.viewOf(name);
+  }
+
+  /** Test/ops seam: resolves when `name`'s background dependency install ends. */
+  async waitForDepsInstall(name: string): Promise<void> {
+    await this.depsInstalls.get(name);
+  }
+
   /**
    * Boot: activate every enabled plugin, each in its OWN try/catch (including
    * the import) so one corrupt plugin never aborts the boot chain — this MUST
@@ -908,7 +1047,7 @@ export class PluginHost {
           }
           await this.locks.run(row.name, async () => {
             const fresh = this.store.get(row.name) ?? row;
-            await this.doEnable(row.name, fresh);
+            await this.doEnable(row.name, fresh, undefined, { boot: true });
           });
         } catch (err) {
           // doEnable throws PluginActivationError on failure — swallow so boot
@@ -1037,6 +1176,7 @@ export class PluginHost {
 
   private statusOf(row: PluginRow): PluginRuntimeStatus {
     if (this.active.has(row.name)) return 'enabled';
+    if (this.depsInstalls.has(row.name)) return 'installing';
     if (this.crashedNames.has(row.name)) return 'crashed';
     // Quarantine status only applies to a plugin the operator LEFT enabled
     // (crash auto-disable keeps enabled=1). A FAILED enable keeps enabled=0

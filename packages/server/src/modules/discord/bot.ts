@@ -34,6 +34,7 @@ import { withModule } from '../../logger.js';
 import type { Mailbox } from '../orchestrator/mailbox.js';
 import type { ApprovalReplyResolver } from '../approvals/reply.js';
 import type { ApprovalReactionResolver } from '../approvals/reaction.js';
+import type { ConnectorInboundMeta, ConnectorPushResult } from '../plugins/api-types.js';
 
 const log = withModule('discord-bot');
 
@@ -58,6 +59,12 @@ export const HOURGLASS_REACTION = '⏳'; // ⏳
  */
 type SendPayload = {
   content: string;
+  /**
+   * Review F5: only explicit USER mentions may ping — never @everyone, @here
+   * or a role, whatever an agent (or a name relayed from another platform)
+   * writes in the text.
+   */
+  allowedMentions?: { parse: Array<'users' | 'roles' | 'everyone'>; repliedUser?: boolean };
   reply?: {
     messageReference: string;
     failIfNotExists?: boolean;
@@ -88,9 +95,31 @@ type ThreadParentChannel = {
  */
 export interface OrchSubscription {
   orchestratorId: string;
+  /**
+   * Connectors v2 — the role connection this subscription serves. With the
+   * orch id it forms the subscription key, so one team can listen on two
+   * channels of the same bot. Absent for pre-v2 callers (one per orch).
+   */
+  connectorId?: string;
   channelId: string;
   getLeadSessionId: () => string | null;
-  mailbox: Mailbox;
+  /**
+   * Pre-v2 inbound sink. Superseded by `pushInbound` when set (the v2 provider
+   * routes through the host subscription, which applies the allow-list and
+   * stamps the origin).
+   */
+  mailbox?: Mailbox;
+  /**
+   * v2 inbound sink: the host's `sub.pushToLeadInbox`. Its `delivered` verdict
+   * decides the ⏳ acknowledgement (no ⏳ for a refused author).
+   */
+  pushInbound?: (content: string, meta: ConnectorInboundMeta) => ConnectorPushResult;
+  /**
+   * v2 host allow-list (fail-closed). When set, a message from an author it
+   * refuses is ignored entirely for this subscription — neither delivered nor
+   * allowed to decide an approval.
+   */
+  isAuthorAllowed?: (authorId: string) => boolean;
   /**
    * Wake the lead session after a successful mailbox push, so Claude calls
    * `team.read_inbox` instead of leaving the message stranded until the next
@@ -124,14 +153,27 @@ export interface DiscordBotServiceOptions {
   sendTimeoutMs?: number;
 }
 
+/** A clear message for a failed Discord login (invalid token, missing intents…). */
+export function describeLoginError(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code;
+  const msg = err instanceof Error ? err.message : String(err);
+  if (code === 'TokenInvalid' || /invalid token/i.test(msg)) {
+    return 'Discord login failed: the bot token is invalid (check it in the Discord developer portal)';
+  }
+  if (code === 'DisallowedIntents' || /disallowed intents/i.test(msg)) {
+    return 'Discord login failed: privileged intents not enabled (enable MESSAGE CONTENT INTENT for the bot)';
+  }
+  return `Discord login failed: ${msg}`;
+}
+
 export class DiscordBotService {
   private readonly client: Client;
   private readonly token: string;
   private readonly sendTimeoutMs: number;
   /** channelId → subs. A channelId may serve multiple orchs of the same role. */
   private readonly subscriptions = new Map<string, Set<OrchSubscription>>();
-  /** Inverse index for O(1) unsubscribe by orchestratorId. */
-  private readonly subsByOrch = new Map<string, OrchSubscription>();
+  /** Inverse index `orchId:connectorId` → sub, for O(1) unsubscribe. */
+  private readonly subsByKey = new Map<string, OrchSubscription>();
   private ready = false;
 
   constructor(opts: DiscordBotServiceOptions) {
@@ -172,16 +214,31 @@ export class DiscordBotService {
     this.client.on('shardError', (err) => {
       log.warn({ event: 'discord.bot.shard_error', error: err.message });
     });
+    let timer: NodeJS.Timeout | undefined;
+    const onReady = (): void => {
+      if (timer) clearTimeout(timer);
+      readyResolve();
+    };
+    let readyResolve!: () => void;
     const readyPromise = new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      readyResolve = resolve;
+      timer = setTimeout(() => {
         reject(new Error(`discord bot did not emit 'ready' within ${READY_TIMEOUT_MS}ms`));
       }, READY_TIMEOUT_MS);
-      this.client.once('clientReady', () => {
-        clearTimeout(timer);
-        resolve();
-      });
+      this.client.once('clientReady', onReady);
     });
-    await this.client.login(this.token);
+    // Never an unhandled rejection (pre-existing bug on master): with an
+    // invalid token `login` throws first and nothing awaited `readyPromise`,
+    // whose timer then rejected ~15 s later. Marked handled here; the real
+    // outcome is still observed through the `await` below.
+    readyPromise.catch(() => undefined);
+    try {
+      await this.client.login(this.token);
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      this.client.off('clientReady', onReady);
+      throw new Error(describeLoginError(err));
+    }
     await readyPromise;
     this.ready = true;
     log.info({
@@ -213,7 +270,8 @@ export class DiscordBotService {
    * on `orchestratorId` — re-subscribing replaces the previous entry.
    */
   subscribeOrchestrator(sub: OrchSubscription): void {
-    const previous = this.subsByOrch.get(sub.orchestratorId);
+    const key = subscriptionKey(sub.orchestratorId, sub.connectorId);
+    const previous = this.subsByKey.get(key);
     if (previous) {
       const prevSet = this.subscriptions.get(previous.channelId);
       prevSet?.delete(previous);
@@ -225,27 +283,39 @@ export class DiscordBotService {
       this.subscriptions.set(sub.channelId, set);
     }
     set.add(sub);
-    this.subsByOrch.set(sub.orchestratorId, sub);
+    this.subsByKey.set(key, sub);
     log.info({
       event: 'discord.bot.subscribed',
       orchId: sub.orchestratorId,
+      connectorId: sub.connectorId,
       channelId: sub.channelId,
       subsOnChannel: set.size,
     });
   }
 
-  unsubscribeOrchestrator(orchestratorId: string): void {
-    const sub = this.subsByOrch.get(orchestratorId);
-    if (!sub) return;
-    const set = this.subscriptions.get(sub.channelId);
-    set?.delete(sub);
-    if (set && set.size === 0) this.subscriptions.delete(sub.channelId);
-    this.subsByOrch.delete(orchestratorId);
-    log.info({
-      event: 'discord.bot.unsubscribed',
-      orchId: orchestratorId,
-      channelId: sub.channelId,
-    });
+  /**
+   * Detach one connection (`connectorId` given) or EVERY subscription of the
+   * orch (`connectorId` omitted — pre-v2 callers, destroy).
+   */
+  unsubscribeOrchestrator(orchestratorId: string, connectorId?: string): void {
+    const keys =
+      connectorId !== undefined
+        ? [subscriptionKey(orchestratorId, connectorId)]
+        : [...this.subsByKey.keys()].filter((k) => k.startsWith(`${orchestratorId}:`));
+    for (const key of keys) {
+      const sub = this.subsByKey.get(key);
+      if (!sub) continue;
+      const set = this.subscriptions.get(sub.channelId);
+      set?.delete(sub);
+      if (set && set.size === 0) this.subscriptions.delete(sub.channelId);
+      this.subsByKey.delete(key);
+      log.info({
+        event: 'discord.bot.unsubscribed',
+        orchId: orchestratorId,
+        connectorId: sub.connectorId,
+        channelId: sub.channelId,
+      });
+    }
   }
 
   /**
@@ -270,8 +340,9 @@ export class DiscordBotService {
       throw new Error('discord bot not ready');
     }
     const target = opts?.threadId ?? channelId;
+    if (opts?.threadId) await this.assertThreadOfChannel(channelId, opts.threadId);
     const channel = await this.fetchSendableChannel(target);
-    const payload: SendPayload = { content };
+    const payload: SendPayload = { content, allowedMentions: { parse: ['users'] } };
     if (opts?.replyToMessageId) {
       payload.reply = {
         messageReference: opts.replyToMessageId,
@@ -418,6 +489,7 @@ export class DiscordBotService {
       throw new Error('discord bot not ready');
     }
     const target = opts?.threadId ?? channelId;
+    if (opts?.threadId) await this.assertThreadOfChannel(channelId, opts.threadId);
     const reactPromise = (async () => {
       const channel = await this.fetchReactableChannel(target);
       const msg = await channel.messages.fetch(messageId);
@@ -458,6 +530,45 @@ export class DiscordBotService {
   }
 
   // -- internals ----------------------------------------------------------
+
+  /**
+   * Security M3 — a `threadId` must name a THREAD whose parent is the
+   * connection's channel. Without this check a worker (allowed to post only
+   * inside a thread) could pass the channel id itself and post at the root,
+   * and a hijacked agent could pass ANY channel the bot can see (another
+   * team's, an admin channel). Bounded by the send timeout. Throws
+   * `THREAD_NOT_IN_CHANNEL: …`.
+   */
+  private async assertThreadOfChannel(channelId: string, threadId: string): Promise<void> {
+    if (threadId === channelId) {
+      throw new Error('THREAD_NOT_IN_CHANNEL: thread_id is the channel itself, not a thread');
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const lookup = (async () => {
+      const cached = this.client.channels.cache.get(threadId);
+      return cached ?? (await this.client.channels.fetch(threadId));
+    })();
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`discord thread lookup timed out after ${this.sendTimeoutMs}ms`)),
+        this.sendTimeoutMs,
+      );
+    });
+    let thread: unknown;
+    try {
+      thread = await Promise.race([lookup, timeout]);
+    } catch (err) {
+      throw new Error(
+        `THREAD_NOT_IN_CHANNEL: thread ${threadId} not found (${err instanceof Error ? err.message : String(err)})`,
+      );
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    const t = thread as { isThread?: () => boolean; parentId?: string | null } | null;
+    if (!t || typeof t.isThread !== 'function' || !t.isThread() || t.parentId !== channelId) {
+      throw new Error(`THREAD_NOT_IN_CHANNEL: ${threadId} is not a thread of the connection's channel`);
+    }
+  }
 
   /**
    * Fetch a channel we only need to pull a message from (to react to it). The
@@ -540,6 +651,19 @@ export class DiscordBotService {
     // hourglass exactly when an agent has actually received their message.
     let deliveredToAnyInbox = false;
     for (const sub of subs) {
+      // ---- v2 host allow-list (decision 2) ----------------------------------
+      // Checked FIRST: an author the connection does not allow can neither
+      // reach the lead nor decide an approval. Fail-closed.
+      if (sub.isAuthorAllowed && !sub.isAuthorAllowed(msg.author.id)) {
+        log.info({
+          event: 'discord.bot.author_not_allowed',
+          orchId: sub.orchestratorId,
+          connectorId: sub.connectorId,
+          channelId: parentChannelId,
+          authorId: msg.author.id,
+        });
+        continue;
+      }
       // ---- P4: is this a reply that DECIDES a pending approval? -------------
       // Checked BEFORE the lead guard + inbox push: a decision needs no lead,
       // and a consumed reply must NOT also land in the inbox. Only native
@@ -552,6 +676,7 @@ export class DiscordBotService {
             referenceMessageId: msg.reference.messageId,
             content: msg.content ?? '',
             author: msg.author.username,
+            authorId: msg.author.id,
           });
           consumed = result.consumed;
           if (result.consumed && result.confirmation) {
@@ -581,6 +706,53 @@ export class DiscordBotService {
         }
       }
 
+      if (sub.pushInbound) {
+        // v2 path: the host subscription applies the allow-list again, stamps
+        // the origin (connector id, author) and wakes the lead itself.
+        let res: ConnectorPushResult;
+        try {
+          res = sub.pushInbound(content, {
+            from: `discord:${msg.author.username}`,
+            messageId: msg.id,
+            authorId: msg.author.id,
+            authorName: msg.author.username,
+            ...(threadId ? { threadId } : {}),
+            ...(threadName ? { threadName } : {}),
+            ...(msg.attachments && msg.attachments.size > 0
+              ? {
+                  attachments: [...msg.attachments.values()].map((a) => ({
+                    url: a.url,
+                    ...(a.name ? { name: a.name } : {}),
+                    ...(a.contentType ? { contentType: a.contentType } : {}),
+                    ...(typeof a.size === 'number' ? { size: a.size } : {}),
+                  })),
+                }
+              : {}),
+          });
+        } catch (err) {
+          log.warn({
+            event: 'discord.bot.push_failed',
+            orchId: sub.orchestratorId,
+            connectorId: sub.connectorId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          continue;
+        }
+        if (res.delivered) {
+          deliveredToAnyInbox = true;
+          log.info({
+            event: 'discord.bot.message_received',
+            orchId: sub.orchestratorId,
+            connectorId: sub.connectorId,
+            channelId: parentChannelId,
+            threadId,
+            authorId: msg.author.id,
+            length: content.length,
+          });
+        }
+        continue;
+      }
+
       const leadSessionId = sub.getLeadSessionId();
       if (!leadSessionId) {
         log.warn({
@@ -590,6 +762,7 @@ export class DiscordBotService {
         });
         continue;
       }
+      if (!sub.mailbox) continue;
       try {
         sub.mailbox.push(leadSessionId, {
           from: `discord:${msg.author.username}`,
@@ -713,4 +886,9 @@ function renderMessage(msg: Message): string {
 function truncate(s: string, max: number): string {
   if (s.length <= max) return s;
   return s.slice(0, max - 3) + '...';
+}
+
+/** Subscription key inside one bot: `orchId:connectorId` (connectorId may be empty). */
+function subscriptionKey(orchId: string, connectorId: string | undefined): string {
+  return `${orchId}:${connectorId ?? ''}`;
 }

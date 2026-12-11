@@ -289,17 +289,30 @@ async function fire(
   return { res, body, events, notifier, orchNotifier, session, approvals: opts.approvals };
 }
 
+/**
+ * Connectors v2 (decision 6): `session.waiting` now goes through the TEAM's
+ * notifier (fan-out to the role connections, instance notifier as fallback),
+ * like every other system notification — so both kinds land on the per-orch
+ * notifier and are told apart by kind.
+ */
+function waiting(n: RecordingNotifier) {
+  return n.events.filter((e) => e.kind === 'session.waiting');
+}
+function enriched(n: RecordingNotifier) {
+  return n.events.filter((e) => e.kind === 'session.approval_requested');
+}
+
 describe('POST /hooks/notification — needs-human (claude)', () => {
   it('flips the badge to waiting AND notifies', async () => {
-    const { res, body, events, notifier } = await fire('needs-human');
+    const { res, body, events, orchNotifier } = await fire('needs-human');
     expect(res.status).toBe(200);
     expect(body).toEqual({ ok: true });
     const status = events.filter((e) => e.kind === 'session.status_changed');
     expect(status).toHaveLength(1);
     expect(status[0]?.payload).toEqual({ status: 'waiting', reason: 'notification-hook' });
-    expect(notifier.events).toHaveLength(1);
-    expect(notifier.events[0]?.kind).toBe('session.waiting');
-    expect(notifier.events[0]?.session?.id).toBe('sess-1');
+    expect(waiting(orchNotifier)).toHaveLength(1);
+    expect(waiting(orchNotifier)[0]?.kind).toBe('session.waiting');
+    expect(waiting(orchNotifier)[0]?.session?.id).toBe('sess-1');
   });
 
   it('arms the /compact safety net when the option is on', async () => {
@@ -318,10 +331,10 @@ describe('POST /hooks/notification — turn-complete (codex, gemini)', () => {
     // THE regression this file exists for. A finished turn is not a request for
     // attention: announcing it means one Discord alert per turn, and `waiting` on
     // an agent that is simply between turns is a lie the operator acts on.
-    const { res, body, events, notifier } = await fire('turn-complete');
+    const { res, body, events, orchNotifier } = await fire('turn-complete');
     expect(res.status).toBe(200);
     expect(events.filter((e) => e.kind === 'session.status_changed')).toHaveLength(0);
-    expect(notifier.events).toHaveLength(0);
+    expect(waiting(orchNotifier)).toHaveLength(0);
     // …and the response says WHY, so an operator curling the endpoint can tell
     // "filtered" from "Discord is broken".
     expect(body).toEqual({ ok: true, notified: false, semantics: 'turn-complete' });
@@ -347,13 +360,13 @@ describe('POST /hooks/notification — no consumed callback (opencode)', () => {
     // declaration — trusting it over the declaration is how a provider that
     // cannot report `waiting` starts reporting it. 200 because per spike H6 a
     // non-2xx can crash the calling CLI.
-    const { res, body, events, notifier, session } = await fire(false, {
+    const { res, body, events, session, orchNotifier } = await fire(false, {
       compactOnWaiting: true,
     });
     expect(res.status).toBe(200);
     expect(body).toEqual({ ok: true, ignored: 'provider_sends_no_notification' });
     expect(events).toHaveLength(0);
-    expect(notifier.events).toHaveLength(0);
+    expect(waiting(orchNotifier)).toHaveLength(0);
     expect(session.resets).toEqual([]);
   });
 });
@@ -384,7 +397,7 @@ describe('POST /hooks/notification — approval gate (P1)', () => {
     // `needs-human` callback fired, the gate must not arm — bypass emits no
     // prompt, so an approval here would be a phantom.
     const approvals = new RecordingApprovals();
-    const { res, events, notifier } = await fire('needs-human', {
+    const { res, events, orchNotifier } = await fire('needs-human', {
       provider: 'claude',
       permissionMode: 'bypassPermissions',
       approvals,
@@ -393,7 +406,7 @@ describe('POST /hooks/notification — approval gate (P1)', () => {
     expect(approvals.created).toHaveLength(0);
     // …and the legacy waiting/Discord path is UNTOUCHED (behaviour unchanged).
     expect(events.filter((e) => e.kind === 'session.status_changed')).toHaveLength(1);
-    expect(notifier.events).toHaveLength(1);
+    expect(waiting(orchNotifier)).toHaveLength(1);
   });
 
   it('records nothing for a non-claude provider today (bypass-only providers)', async () => {
@@ -409,13 +422,13 @@ describe('POST /hooks/notification — approval gate (P1)', () => {
   it('still flips the badge + notifies even when no approval store is wired', async () => {
     // The store is optional (may have failed to open at boot); the legacy path
     // must keep working regardless.
-    const { res, events, notifier } = await fire('needs-human', {
+    const { res, events, orchNotifier } = await fire('needs-human', {
       provider: 'claude',
       permissionMode: 'default',
     });
     expect(res.status).toBe(200);
     expect(events.filter((e) => e.kind === 'session.status_changed')).toHaveLength(1);
-    expect(notifier.events).toHaveLength(1);
+    expect(waiting(orchNotifier)).toHaveLength(1);
   });
 });
 
@@ -428,7 +441,7 @@ describe('POST /hooks/notification — approvals feature OFF (D9 fallback)', () 
 
   it('records NO approval but STILL flips the badge + notifies', async () => {
     const approvals = new RecordingApprovals();
-    const { res, body, events, notifier, orchNotifier, approvals: seen } = await fire('needs-human', {
+    const { res, body, events, orchNotifier, approvals: seen } = await fire('needs-human', {
       provider: 'claude',
       permissionMode: 'default',
       approvals,
@@ -440,11 +453,11 @@ describe('POST /hooks/notification — approvals feature OFF (D9 fallback)', () 
     // The gate skipped createRequest entirely — no persisted approval.
     expect(seen!.created).toHaveLength(0);
     // …and the enriched approval embed is NOT posted (no approval to notify).
-    expect(orchNotifier.events).toHaveLength(0);
+    expect(enriched(orchNotifier)).toHaveLength(0);
     // …but the pre-approvals path is byte-identical: badge + legacy ping.
     expect(events.filter((e) => e.kind === 'session.status_changed')).toHaveLength(1);
-    expect(notifier.events).toHaveLength(1);
-    expect(notifier.events[0]?.kind).toBe('session.waiting');
+    expect(waiting(orchNotifier)).toHaveLength(1);
+    expect(waiting(orchNotifier)[0]?.kind).toBe('session.waiting');
   });
 
   it('still arms the /compact safety net (fallback is untouched by the gate)', async () => {
@@ -490,7 +503,7 @@ describe('POST /hooks/notification — per-role override (P5)', () => {
 
   it('enabled:false disables the guard even for a normally-arming mode', async () => {
     const approvals = new RecordingApprovals();
-    const { res, events, notifier, approvals: seen } = await fire('needs-human', {
+    const { res, events, approvals: seen, orchNotifier } = await fire('needs-human', {
       provider: 'claude',
       permissionMode: 'default',
       approvals,
@@ -500,7 +513,7 @@ describe('POST /hooks/notification — per-role override (P5)', () => {
     expect(seen!.created).toHaveLength(0); // guard OFF for this role
     // Legacy waiting path is still untouched.
     expect(events.filter((e) => e.kind === 'session.status_changed')).toHaveLength(1);
-    expect(notifier.events).toHaveLength(1);
+    expect(waiting(orchNotifier)).toHaveLength(1);
   });
 
   it('armingModes can arm a mode the default would NOT (bypassPermissions)', async () => {
@@ -527,7 +540,7 @@ describe('POST /hooks/notification — per-role override (P5)', () => {
 
   it('discordNotify:false suppresses the Discord embed but still records + flips the badge', async () => {
     const approvals = new RecordingApprovals();
-    const { res, events, notifier, orchNotifier, approvals: seen } = await fire('needs-human', {
+    const { res, events, orchNotifier, approvals: seen } = await fire('needs-human', {
       provider: 'claude',
       permissionMode: 'default',
       approvals,
@@ -537,10 +550,10 @@ describe('POST /hooks/notification — per-role override (P5)', () => {
     expect(res.status).toBe(200);
     expect(seen!.created).toHaveLength(1); // approval STILL created
     // The Discord approval embed is suppressed for this role...
-    expect(orchNotifier.events).toHaveLength(0);
+    expect(enriched(orchNotifier)).toHaveLength(0);
     // ...but the legacy waiting badge + global ping are untouched.
     expect(events.filter((e) => e.kind === 'session.status_changed')).toHaveLength(1);
-    expect(notifier.events).toHaveLength(1);
+    expect(waiting(orchNotifier)).toHaveLength(1);
   });
 
   it('discordNotify defaults ON when the role sets other fields only', async () => {
@@ -553,7 +566,7 @@ describe('POST /hooks/notification — per-role override (P5)', () => {
       message: 'Claude needs your permission to use Bash',
     });
     expect(seen!.created).toHaveLength(1);
-    expect(orchNotifier.events).toHaveLength(1); // embed still posted (default ON)
+    expect(enriched(orchNotifier)).toHaveLength(1); // embed still posted (default ON)
   });
 });
 
@@ -563,39 +576,39 @@ describe('POST /hooks/notification — enriched approval notification (P3)', () 
     // enriched embed naming what is requested + the approvalId; the GLOBAL
     // notifier still gets exactly the one legacy waiting ping.
     const approvals = new RecordingApprovals();
-    const { orchNotifier, notifier } = await fire('needs-human', {
+    const { orchNotifier } = await fire('needs-human', {
       provider: 'claude',
       permissionMode: 'default',
       approvals,
       message: 'Claude needs your permission to use Bash',
     });
 
-    expect(orchNotifier.events).toHaveLength(1);
-    const enriched = orchNotifier.events[0]!;
-    expect(enriched.kind).toBe('session.approval_requested');
-    expect(enriched.session?.id).toBe('sess-1');
-    expect(enriched.orchestrator.id).toBe('orch-1');
-    expect(enriched.message).toBe('Claude needs your permission to use Bash');
-    expect(enriched.extra?.approvalId).toBe('appr-under-test');
-    expect(enriched.extra?.category).toBe('permission');
+    expect(enriched(orchNotifier)).toHaveLength(1);
+    const card = enriched(orchNotifier)[0]!;
+    expect(card.kind).toBe('session.approval_requested');
+    expect(card.session?.id).toBe('sess-1');
+    expect(card.orchestrator.id).toBe('orch-1');
+    expect(card.message).toBe('Claude needs your permission to use Bash');
+    expect(card.extra?.approvalId).toBe('appr-under-test');
+    expect(card.extra?.category).toBe('permission');
 
-    // The legacy global waiting ping is untouched (additive, not a replacement).
-    expect(notifier.events).toHaveLength(1);
-    expect(notifier.events[0]?.kind).toBe('session.waiting');
+    // The waiting ping is still sent too (additive, not a replacement).
+    expect(waiting(orchNotifier)).toHaveLength(1);
+    expect(waiting(orchNotifier)[0]?.kind).toBe('session.waiting');
   });
 
   it('sends NO enriched notification for a bypass session (bypass guarantee)', async () => {
     const approvals = new RecordingApprovals();
-    const { orchNotifier, notifier } = await fire('needs-human', {
+    const { orchNotifier } = await fire('needs-human', {
       provider: 'claude',
       permissionMode: 'bypassPermissions',
       approvals,
     });
     // No approval recorded → no enriched embed. Legacy waiting still fires.
     expect(approvals.created).toHaveLength(0);
-    expect(orchNotifier.events).toHaveLength(0);
-    expect(notifier.events).toHaveLength(1);
-    expect(notifier.events[0]?.kind).toBe('session.waiting');
+    expect(enriched(orchNotifier)).toHaveLength(0);
+    expect(waiting(orchNotifier)).toHaveLength(1);
+    expect(waiting(orchNotifier)[0]?.kind).toBe('session.waiting');
   });
 });
 
@@ -749,14 +762,14 @@ describe('POST /hooks/notification — belt-and-braces transcript parse', () => 
   });
 
   it('leaves the waiting branch untouched when the message is a plain sentence', async () => {
-    const { res, body, notifier, session } = await fire('needs-human', {
+    const { res, body, session, orchNotifier } = await fire('needs-human', {
       message: 'Claude needs your permission to use Bash',
     });
     expect(res.status).toBe(200);
     expect(body).toEqual({ ok: true });
     expect(session.transcripts).toEqual([]);
     expect(session.threadIds).toEqual([]);
-    expect(notifier.events).toHaveLength(1);
+    expect(waiting(orchNotifier)).toHaveLength(1);
   });
 });
 

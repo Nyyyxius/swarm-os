@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import type { Message } from 'discord.js';
-import { DiscordBotService, type OrchSubscription } from './bot.js';
+import { DiscordBotService, describeLoginError, type OrchSubscription } from './bot.js';
 import { Mailbox } from '../orchestrator/mailbox.js';
 
 /**
@@ -334,11 +334,13 @@ describe('DiscordBotService.handleMessageCreate — P4 approval reply routing', 
       makeMessage({ id: 'reply-1', reference: { messageId: 'appr-msg' }, content: 'oui' }),
     );
 
-    expect(tryConsumeApprovalReply).toHaveBeenCalledWith({
-      referenceMessageId: 'appr-msg',
-      content: 'oui',
-      author: 'alice',
-    });
+    expect(tryConsumeApprovalReply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        referenceMessageId: 'appr-msg',
+        content: 'oui',
+        author: 'alice',
+      }),
+    );
     // NOT pushed to the inbox, lead NOT woken.
     expect(sub.mailbox.peek('lead-1')).toHaveLength(0);
     expect(sub.notifyLead).not.toHaveBeenCalled();
@@ -474,12 +476,12 @@ describe('DiscordBotService.sendMessage', () => {
     });
     const out = await bot.sendMessage('channel-1', 'hi');
     expect(out).toEqual({ messageId: 'snowflake-99', channelId: 'channel-1' });
-    expect(send).toHaveBeenCalledWith({ content: 'hi' });
+    expect(send).toHaveBeenCalledWith({ content: 'hi', allowedMentions: { parse: ['users'] } });
   });
 
   it('routes through `threadId` when provided', async () => {
     const send = vi.fn(async () => ({ id: 'snowflake-thread-msg' }));
-    const fetchSpy = vi.fn(async () => ({ isTextBased: () => true, send }));
+    const fetchSpy = vi.fn(async () => ({ isThread: () => true, parentId: 'channel-1', isTextBased: () => true, send }));
     const bot = makeBot();
     (bot as unknown as { ready: boolean }).ready = true;
     const client = (bot as unknown as { client: Record<string, unknown> }).client;
@@ -488,7 +490,7 @@ describe('DiscordBotService.sendMessage', () => {
     // Fetch must be called with the THREAD id, not the channel id.
     expect(fetchSpy).toHaveBeenCalledWith('thread-42');
     expect(out.channelId).toBe('thread-42');
-    expect(send).toHaveBeenCalledWith({ content: 'reply' });
+    expect(send).toHaveBeenCalledWith({ content: 'reply', allowedMentions: { parse: ['users'] } });
   });
 
   it('attaches a Discord native reply reference when `replyToMessageId` is set', async () => {
@@ -499,6 +501,7 @@ describe('DiscordBotService.sendMessage', () => {
     });
     expect(send).toHaveBeenCalledWith({
       content: 'replying',
+      allowedMentions: { parse: ['users'] },
       reply: {
         messageReference: 'parent-msg-id',
         failIfNotExists: false,
@@ -508,13 +511,14 @@ describe('DiscordBotService.sendMessage', () => {
 
   it('combines `threadId` and `replyToMessageId` correctly', async () => {
     const send = vi.fn(async () => ({ id: 'snowflake-combo' }));
-    const bot = makeReadyBotWithChannel({ isTextBased: () => true, send });
+    const bot = makeReadyBotWithChannel({ isThread: () => true, parentId: 'channel-1', isTextBased: () => true, send });
     await bot.sendMessage('channel-1', 'both', {
       threadId: 'thread-7',
       replyToMessageId: 'msg-3',
     });
     expect(send).toHaveBeenCalledWith({
       content: 'both',
+      allowedMentions: { parse: ['users'] },
       reply: { messageReference: 'msg-3', failIfNotExists: false },
     });
   });
@@ -619,7 +623,7 @@ describe('DiscordBotService.addReaction', () => {
   it('targets the thread channel when threadId is provided', async () => {
     const react = vi.fn(async () => undefined);
     const fetchMsg = vi.fn(async () => ({ react }));
-    const fetchChannel = vi.fn(async () => ({ messages: { fetch: fetchMsg } }));
+    const fetchChannel = vi.fn(async () => ({ isThread: () => true, parentId: 'channel-1', messages: { fetch: fetchMsg } }));
     const bot = makeBot();
     (bot as unknown as { ready: boolean }).ready = true;
     const client = (bot as unknown as { client: Record<string, unknown> }).client;
@@ -652,3 +656,132 @@ describe('DiscordBotService.addReaction', () => {
 // require wiring a real `Spawner` + `RoleStore` + `Orchestrator`, which the
 // integration test suite already does. The unit tests above isolate the
 // pieces unique to the Discord bot service.
+
+// ---------------------------------------------------------------------------
+// Connectors v2 — host allow-list + host inbound sink (`pushInbound`)
+// ---------------------------------------------------------------------------
+
+describe('DiscordBotService — v2 subscription (allow-list + pushInbound)', () => {
+  function v2Sub(allowed: string[], delivered = true) {
+    const pushInbound = vi.fn(() => ({ delivered }));
+    const tryConsumeApprovalReply = vi.fn(() => ({ consumed: true, confirmation: 'ok' }));
+    const sub: OrchSubscription = {
+      orchestratorId: 'orch-1',
+      connectorId: 'cn_a',
+      channelId: 'channel-1',
+      getLeadSessionId: () => 'lead-1',
+      notifyLead: vi.fn(),
+      pushInbound,
+      isAuthorAllowed: (id) => allowed.includes(id),
+      tryConsumeApprovalReply,
+    };
+    return { sub, pushInbound, tryConsumeApprovalReply };
+  }
+
+  it('delivers an allowed author through pushInbound with the author id and acks ⏳', () => {
+    const bot = makeBot();
+    const { sub, pushInbound } = v2Sub(['user-1']);
+    bot.subscribeOrchestrator(sub);
+    const msg = makeMessage();
+    bot.handleMessageCreate(msg);
+    expect(pushInbound).toHaveBeenCalledWith(
+      'hello',
+      expect.objectContaining({ messageId: 'discord-msg-1', authorId: 'user-1', authorName: 'alice' }),
+    );
+    expect(reactMock(msg)).toHaveBeenCalledWith('⏳');
+  });
+
+  it('ignores an author outside the allow-list: no push, no approval decision, no ⏳', () => {
+    const bot = makeBot();
+    const { sub, pushInbound, tryConsumeApprovalReply } = v2Sub(['someone-else']);
+    bot.subscribeOrchestrator(sub);
+    const msg = makeMessage({ reference: { messageId: 'appr-msg' } });
+    bot.handleMessageCreate(msg);
+    expect(pushInbound).not.toHaveBeenCalled();
+    expect(tryConsumeApprovalReply).not.toHaveBeenCalled();
+    expect(reactMock(msg)).not.toHaveBeenCalled();
+  });
+
+  it('no ⏳ when the host refused the delivery', () => {
+    const bot = makeBot();
+    const { sub } = v2Sub(['user-1'], false);
+    bot.subscribeOrchestrator(sub);
+    const msg = makeMessage();
+    bot.handleMessageCreate(msg);
+    expect(reactMock(msg)).not.toHaveBeenCalled();
+  });
+});
+
+describe('DiscordBotService — allowedMentions (review F5)', () => {
+  it('every send restricts pings to explicit users (no @everyone/@here/roles)', async () => {
+    const bot = makeBot();
+    const send = vi.fn(async () => ({ id: 'm1' }));
+    (bot as unknown as { ready: boolean }).ready = true;
+    (bot as unknown as { fetchSendableChannel: () => Promise<unknown> }).fetchSendableChannel = async () => ({ send });
+    await bot.sendMessage('c1', '@everyone hello');
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ allowedMentions: { parse: ['users'] } }));
+  });
+});
+
+describe('DiscordBotService — thread_id must be a thread of the bound channel (security M3)', () => {
+  it('refuses the channel id itself, another channel, and a thread of another channel', async () => {
+    const send = vi.fn(async () => ({ id: 'm' }));
+    const channels = new Map<string, unknown>([
+      ['channel-1', { isThread: () => false, isTextBased: () => true, send }],
+      ['other-channel', { isThread: () => false, isTextBased: () => true, send }],
+      ['foreign-thread', { isThread: () => true, parentId: 'other-channel', isTextBased: () => true, send }],
+      ['good-thread', { isThread: () => true, parentId: 'channel-1', isTextBased: () => true, send }],
+    ]);
+    const bot = makeBot();
+    (bot as unknown as { ready: boolean }).ready = true;
+    (bot as unknown as { client: Record<string, unknown> }).client.channels = {
+      cache: channels,
+      fetch: vi.fn(async (id: string) => channels.get(id) ?? null),
+    };
+    for (const bad of ['channel-1', 'other-channel', 'foreign-thread', 'missing']) {
+      await expect(bot.sendMessage('channel-1', 'x', { threadId: bad })).rejects.toThrow(/THREAD_NOT_IN_CHANNEL/);
+      await expect(bot.addReaction('channel-1', 'm1', '⏳', { threadId: bad })).rejects.toThrow(/THREAD_NOT_IN_CHANNEL/);
+    }
+    expect(send).not.toHaveBeenCalled();
+    await expect(bot.sendMessage('channel-1', 'ok', { threadId: 'good-thread' })).resolves.toMatchObject({
+      channelId: 'good-thread',
+    });
+  });
+});
+
+
+describe('DiscordBotService.start — invalid token (bug present on master)', () => {
+  it('rejects at once with a clear message and leaves no unhandled rejection behind', async () => {
+    vi.useFakeTimers();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (r: unknown): void => {
+      unhandled.push(r);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const bot = new DiscordBotService({ token: 'bad-token' });
+      const client = (bot as unknown as { client: Record<string, unknown> }).client;
+      client.login = async () => {
+        throw Object.assign(new Error('An invalid token was provided.'), { code: 'TokenInvalid' });
+      };
+      await expect(bot.start()).rejects.toThrow(/bot token is invalid/);
+      await vi.advanceTimersByTimeAsync(20_000); // past READY_TIMEOUT_MS
+      vi.useRealTimers();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+      await bot.stop();
+    } finally {
+      vi.useRealTimers();
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+});
+
+describe('describeLoginError', () => {
+  it('maps the common Discord login failures to clear messages', () => {
+    expect(describeLoginError(Object.assign(new Error('x'), { code: 'DisallowedIntents' }))).toMatch(
+      /MESSAGE CONTENT INTENT/,
+    );
+    expect(describeLoginError(new Error('socket hang up'))).toBe('Discord login failed: socket hang up');
+  });
+});

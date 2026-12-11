@@ -8,7 +8,7 @@ import type {
   RoleApprovalSettings,
   RoleSkillRef,
 } from '../../modules/roles/index.js';
-import { isDiscordConnector, BUDGET_ACTIONS } from '../../modules/roles/index.js';
+import { BUDGET_ACTIONS, mintConnectorId } from '../../modules/roles/index.js';
 import type { BudgetAction } from '../../modules/roles/index.js';
 import type { Config, EffortLevel, PermissionMode } from '../../config.js';
 import { DEFAULT_AUTO_COMPACT_PCT, DEFAULT_WORKER_AUTO_COMPACT_PCT } from '../../config.js';
@@ -20,6 +20,8 @@ import {
   type PluginConfigSchema,
 } from '../../modules/plugins/config-schema.js';
 import type { ConnectorTypeInfo } from '../../modules/plugins/connector-registry.js';
+import type { ConnectorValidateResult } from '../../modules/plugins/api-types.js';
+import { DISCORD_CONNECTOR_SCHEMA } from '../../modules/plugins/connector-registry.js';
 
 /**
  * Narrow view of the `ConnectorRegistry` the roles layer needs (J4): which
@@ -31,7 +33,17 @@ export interface ConnectorTypeLookup {
   has(type: string): boolean;
   schemaFor(type: string): PluginConfigSchema | null;
   types(): ConnectorTypeInfo[];
+  /** Connectors v2 — the type's provider, for the « Tester » button (optional). */
+  get?(type: string): { validate?(config: Record<string, unknown>): Promise<ConnectorValidateResult> } | null;
 }
+
+/**
+ * Connectors v2 — live status of a role's connections across its running
+ * teams (`GET /roles/:id/connectors/status`). Supplied by the Spawner.
+ */
+export type ConnectorStatusLookup = (
+  roleId: string,
+) => Record<string, { teams: number; statuses: Record<string, number>; errors?: string[] }>;
 
 /**
  * Narrow view of the `ProviderRegistry` this route needs: "is this a provider id
@@ -57,13 +69,6 @@ const VALID_PERMS: ReadonlySet<string> = new Set([
   'plan',
 ]);
 
-interface ConnectorBody {
-  type?: unknown;
-  webhookUrl?: unknown;
-  channelId?: unknown;
-  botToken?: unknown;
-}
-
 const DISCORD_SNOWFLAKE_RE = /^\d{17,20}$/;
 // Discord bot tokens encode the application id in base64 + a timestamp +
 // HMAC, separated by dots; the canonical length is ~60–80 chars. We
@@ -85,6 +90,8 @@ interface RoleBody {
   schedule?: unknown;
   scheduleMessage?: unknown;
   approval?: unknown;
+  /** Duplication: copy the connections (secrets included) of this role, with new ids. */
+  copyConnectorsFrom?: unknown;
   skills?: unknown;
   autoRemoveDeadWorkers?: unknown;
   autoRemoveDeadWorkersDelayMs?: unknown;
@@ -385,53 +392,179 @@ type ParseConnectorsResult =
 interface ParseConnectorsOpts {
   /** Registry of provider-backed connector types (J4). Absent → discord-only. */
   registry?: ConnectorTypeLookup;
-  /** Prior connectors — used to preserve password fields left as the sentinel. */
+  /**
+   * Prior connectors of the role (PATCH). Secrets left as the masking sentinel
+   * are restored from the connection with the SAME `id` — never from "the first
+   * connection of the same type" (bug fixed in connectors v2: a second Slack
+   * connection used to inherit the first one's token).
+   */
   previous?: Connector[];
+  /**
+   * Duplication (review I2): `previous` is the SOURCE role's connections. An
+   * entry naming a source id reuses that connection's stored secrets, but the
+   * copy always gets a FRESH id.
+   */
+  copy?: boolean;
 }
 
-/** Validate + preserve the flat built-in Discord connector at index `i`. */
-function parseDiscordConnector(
-  c: ConnectorBody,
+type ParseOne = { ok: true; value: Connector } | { ok: false; error: string; status?: number; code?: string };
+
+/** Max length of a connection label. */
+const CONNECTOR_LABEL_MAX = 80;
+/** Max length of the comma-separated allow-list. */
+const CONNECTOR_ALLOWLIST_MAX = 4000;
+const NOTIFY_KIND_SET: ReadonlySet<string> = new Set([
+  'session.waiting',
+  'session.approval_requested',
+  'orchestrator.ended',
+  'session.exit_anomaly',
+  'session.budget_exceeded',
+]);
+
+/**
+ * Validate the COMMON fields of one connection (label, enabled, inbound,
+ * notify, approvals, access) onto `out`. Absent fields fall back to `prev`
+ * (the stored connection with the same id) so an API client that only sends
+ * `{id, type, config}` does not silently reset an allow-list.
+ */
+function parseCommonFields(
+  c: Record<string, unknown>,
   i: number,
-  previous?: Connector[],
-): { ok: true; value: Connector } | { ok: false; error: string } {
+  prev: Connector | undefined,
+  out: Connector,
+): { ok: true } | { ok: false; error: string } {
+  const label = c.label !== undefined ? c.label : prev?.label;
+  if (label != null && label !== '') {
+    if (typeof label !== 'string') return { ok: false, error: `connectors[${i}].label must be a string` };
+    const t = label.trim();
+    if (t.length > CONNECTOR_LABEL_MAX) {
+      return { ok: false, error: `connectors[${i}].label is too long (max ${CONNECTOR_LABEL_MAX})` };
+    }
+    if (t) out.label = t;
+  }
+  for (const k of ['enabled', 'inbound', 'approvals'] as const) {
+    const v = c[k] !== undefined ? c[k] : prev?.[k];
+    if (v === undefined || v === null) continue;
+    if (typeof v !== 'boolean') return { ok: false, error: `connectors[${i}].${k} must be a boolean` };
+    out[k] = v;
+  }
+  const notify = c.notify !== undefined ? c.notify : prev?.notify;
+  if (notify !== undefined && notify !== null) {
+    if (notify === 'all' || notify === 'none') {
+      out.notify = notify;
+    } else if (Array.isArray(notify)) {
+      const kinds: Array<Exclude<Connector['notify'], 'all' | 'none' | undefined>[number]> = [];
+      for (const k of notify) {
+        if (typeof k !== 'string' || !NOTIFY_KIND_SET.has(k)) {
+          return { ok: false, error: `connectors[${i}].notify has an unknown notification kind` };
+        }
+        if (!kinds.includes(k as never)) kinds.push(k as never);
+      }
+      out.notify = kinds;
+    } else {
+      return { ok: false, error: `connectors[${i}].notify must be 'all', 'none' or an array of kinds` };
+    }
+  }
+  const access = c.access !== undefined ? c.access : prev?.access;
+  if (access !== undefined && access !== null) {
+    if (typeof access !== 'object' || Array.isArray(access)) {
+      return { ok: false, error: `connectors[${i}].access must be an object` };
+    }
+    const a = access as Record<string, unknown>;
+    const acc: NonNullable<Connector['access']> = {};
+    if (a.allowedUserIds !== undefined && a.allowedUserIds !== null) {
+      if (typeof a.allowedUserIds !== 'string') {
+        return { ok: false, error: `connectors[${i}].access.allowedUserIds must be a comma-separated string` };
+      }
+      if (a.allowedUserIds.length > CONNECTOR_ALLOWLIST_MAX) {
+        return { ok: false, error: `connectors[${i}].access.allowedUserIds is too long` };
+      }
+      // Normalise: trimmed, de-duplicated, comma-joined.
+      const ids = [...new Set(a.allowedUserIds.split(',').map((x) => x.trim()).filter(Boolean))];
+      if (ids.length > 0) acc.allowedUserIds = ids.join(',');
+    }
+    if (a.allowAll !== undefined && a.allowAll !== null) {
+      if (typeof a.allowAll !== 'boolean') {
+        return { ok: false, error: `connectors[${i}].access.allowAll must be a boolean` };
+      }
+      acc.allowAll = a.allowAll;
+    }
+    out.access = acc;
+  } else {
+    // A NEW connection with no access block is fail-closed (decision 2).
+    out.access = {};
+  }
+  return { ok: true };
+}
+
+/**
+ * Validate + preserve the built-in Discord config. Accepts the v2 shape
+ * (`config: {webhookUrl, channelId, botToken}`) and, for legacy API clients,
+ * the pre-v2 flat shape (same three fields at top level).
+ */
+function parseDiscordConfig(
+  c: Record<string, unknown>,
+  i: number,
+  prev: Connector | undefined,
+): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
+  const src =
+    c.config != null && typeof c.config === 'object' && !Array.isArray(c.config)
+      ? (c.config as Record<string, unknown>)
+      : c;
   let webhookUrl: string | undefined;
-  if (c.webhookUrl != null && c.webhookUrl !== '') {
-    if (!isNonEmptyString(c.webhookUrl)) {
+  if (src.webhookUrl === PASSWORD_SENTINEL) {
+    // The webhook URL is a credential (anyone holding it can post): masked on
+    // read like the token, restored from THIS connection on write (F7).
+    const prevUrl = prev?.config.webhookUrl;
+    if (typeof prevUrl !== 'string' || prevUrl.length === 0) {
+      return {
+        ok: false,
+        error: `connectors[${i}].webhookUrl is the masking sentinel but no stored webhook exists for this connection`,
+      };
+    }
+    webhookUrl = prevUrl;
+  } else if (src.webhookUrl != null && src.webhookUrl !== '') {
+    if (!isNonEmptyString(src.webhookUrl)) {
       return { ok: false, error: `connectors[${i}].webhookUrl must be a non-empty string` };
     }
-    if (!/^https?:\/\//i.test(c.webhookUrl)) {
+    if (!/^https?:\/\//i.test(src.webhookUrl)) {
       return { ok: false, error: `connectors[${i}].webhookUrl must be a http(s) URL` };
     }
-    webhookUrl = c.webhookUrl;
+    webhookUrl = src.webhookUrl;
   }
   let channelId: string | undefined;
-  if (c.channelId != null && c.channelId !== '') {
-    if (typeof c.channelId !== 'string') {
+  if (src.channelId != null && src.channelId !== '') {
+    if (typeof src.channelId !== 'string') {
       return { ok: false, error: `connectors[${i}].channelId must be a string` };
     }
-    if (!DISCORD_SNOWFLAKE_RE.test(c.channelId)) {
+    if (!DISCORD_SNOWFLAKE_RE.test(src.channelId)) {
       return {
         ok: false,
         error: `connectors[${i}].channelId must be a Discord snowflake (17–20 digits)`,
       };
     }
-    channelId = c.channelId;
+    channelId = src.channelId;
   }
-  // Password preservation: a botToken echoed back as the masking sentinel means
-  // the operator didn't retype it — keep the previously stored token (red-team I-4).
+  // Password preservation BY ID: a botToken echoed back as the masking sentinel
+  // means the operator didn't retype it — keep THIS connection's stored token.
   let botToken: string | undefined;
-  const prevDiscord = previous?.find(isDiscordConnector);
-  if (c.botToken === PASSWORD_SENTINEL) {
-    botToken = prevDiscord?.botToken;
-  } else if (c.botToken != null && c.botToken !== '') {
-    if (typeof c.botToken !== 'string') {
+  if (src.botToken === PASSWORD_SENTINEL) {
+    const prevTok = prev?.config.botToken;
+    if (typeof prevTok !== 'string' || prevTok.length === 0) {
+      return {
+        ok: false,
+        error: `connectors[${i}].botToken is the masking sentinel but no stored token exists for this connection`,
+      };
+    }
+    botToken = prevTok;
+  } else if (src.botToken != null && src.botToken !== '') {
+    if (typeof src.botToken !== 'string') {
       return { ok: false, error: `connectors[${i}].botToken must be a string` };
     }
-    if (c.botToken.length > DISCORD_BOT_TOKEN_MAX) {
+    if (src.botToken.length > DISCORD_BOT_TOKEN_MAX) {
       return { ok: false, error: `connectors[${i}].botToken is too long` };
     }
-    botToken = c.botToken;
+    botToken = src.botToken;
   }
   // The bot needs a channel to listen on — without one the token is useless.
   if (botToken && !channelId) {
@@ -451,7 +584,6 @@ function parseDiscordConnector(
   return {
     ok: true,
     value: {
-      type: 'discord',
       ...(webhookUrl ? { webhookUrl } : {}),
       ...(channelId ? { channelId } : {}),
       ...(botToken ? { botToken } : {}),
@@ -459,54 +591,176 @@ function parseDiscordConnector(
   };
 }
 
+/**
+ * Is `key` a field that decides WHERE a stored secret is sent — a URL / host
+ * (schema `format: 'url'`, or a name ending in Url / Host / Endpoint)?
+ */
+function isDestinationField(schema: PluginConfigSchema, key: string): boolean {
+  const prop = schema.properties[key];
+  if (prop?.format === 'password') return false;
+  return prop?.format === 'url' || /(url|host|endpoint)$/i.test(key);
+}
+
+/**
+ * Review F4: the destination fields (URL / host) of `incoming` that differ from
+ * the stored config. A stored secret echoed as the sentinel may only be reused
+ * when none changed — otherwise TEST, a PATCH or a duplication could send the
+ * stored token to a server the caller just typed. Other fields stay free.
+ */
+function changedDestinationFields(
+  schema: PluginConfigSchema,
+  incoming: Record<string, unknown>,
+  stored: Record<string, unknown>,
+): string[] {
+  const norm = (v: unknown): string => (v === undefined || v === null || v === '' ? '' : JSON.stringify(v));
+  const keys = new Set([...Object.keys(incoming), ...Object.keys(stored), ...Object.keys(schema.properties)]);
+  return [...keys].filter((k) => isDestinationField(schema, k) && norm(incoming[k]) !== norm(stored[k]));
+}
+
+/** True when any password field of `schema` is still the sentinel in `config`. */
+function hasSentinel(schema: PluginConfigSchema, config: Record<string, unknown>): string | null {
+  for (const [k, p] of Object.entries(schema.properties)) {
+    if (p.format === 'password' && config[k] === PASSWORD_SENTINEL) return k;
+  }
+  return null;
+}
+
+function parseOneConnector(
+  c: Record<string, unknown>,
+  i: number,
+  opts: ParseConnectorsOpts,
+  prev: Connector | undefined,
+  id: string,
+): ParseOne {
+  const type = c.type as string;
+  const out: Connector = { id, type, config: {} };
+  const common = parseCommonFields(c, i, prev, out);
+  if (!common.ok) return common;
+
+  if (type === 'discord') {
+    const r = parseDiscordConfig(c, i, prev);
+    if (!r.ok) return r;
+    out.config = r.value;
+    return { ok: true, value: out };
+  }
+
+  // Generic (plugin-provided) connector type.
+  if (!opts.registry || !opts.registry.has(type)) {
+    // Provider absent (plugin disabled / uninstalled): an EXISTING connection
+    // is kept verbatim — its stored config, which the UI only ever saw masked —
+    // so saving the section never silently deletes it (bug fixed in v2). Only
+    // the common fields may change. A NEW connection of an unknown type is
+    // still refused.
+    if (prev) {
+      out.config = { ...prev.config };
+      return { ok: true, value: out };
+    }
+    return {
+      ok: false,
+      status: 422,
+      code: 'UNKNOWN_CONNECTOR_TYPE',
+      error: `connectors[${i}].type '${type}' has no registered provider`,
+    };
+  }
+  const rawConfig = c.config;
+  if (rawConfig != null && (typeof rawConfig !== 'object' || Array.isArray(rawConfig))) {
+    return { ok: false, error: `connectors[${i}].config must be an object` };
+  }
+  const incoming = (rawConfig ?? {}) as Record<string, unknown>;
+  const schema = opts.registry.schemaFor(type);
+  if (!schema) {
+    // No schema declared — store the config verbatim (no fields to validate).
+    out.config = incoming;
+    return { ok: true, value: out };
+  }
+  const sentinelKey = hasSentinel(schema, incoming);
+  if (sentinelKey && !(prev && Object.prototype.hasOwnProperty.call(prev.config, sentinelKey))) {
+    return {
+      ok: false,
+      error: `connectors[${i}].config.${sentinelKey} is the masking sentinel but no stored value exists for this connection`,
+    };
+  }
+  if (sentinelKey && prev) {
+    const moved = changedDestinationFields(schema, incoming, prev.config);
+    if (moved.length > 0) {
+      return {
+        ok: false,
+        code: 'SECRET_REENTRY_REQUIRED',
+        error: `connectors[${i}]: changing ${moved.join(', ')} requires re-entering the connection's secrets (stored secrets are only kept for the same destination)`,
+      };
+    }
+  }
+  const merged = mergeConfigForWrite(schema, incoming, prev?.config ?? {});
+  const validated = validateConfig(schema, merged);
+  if (!validated.ok) {
+    return { ok: false, error: `connectors[${i}].config: ${validated.error}` };
+  }
+  out.config = validated.value;
+  return { ok: true, value: out };
+}
+
+/**
+ * Validate a role's connectors array (connectors v2 §4.1). Each entry is a
+ * connection `{id?, type, label?, enabled?, config, inbound?, notify?,
+ * approvals?, access?}`:
+ *  - `id` absent → a NEW connection: the server mints its id;
+ *  - `id` present → must name an EXISTING connection of this role (no id
+ *    injection: 400 `UNKNOWN_CONNECTOR_ID`), of the same type
+ *    (400 `CONNECTOR_TYPE_CHANGED`), and appear once (400 `DUPLICATE_CONNECTOR_ID`);
+ *  - password fields left as the sentinel are restored from THAT connection;
+ *    a sentinel on a new connection (nothing to restore) → 400.
+ */
 function parseConnectors(x: unknown, opts: ParseConnectorsOpts = {}): ParseConnectorsResult {
   if (x == null) return { ok: true, value: [] };
   if (!Array.isArray(x)) return { ok: false, error: 'connectors must be an array' };
   const out: Connector[] = [];
+  const seen = new Set<string>();
   for (let i = 0; i < x.length; i++) {
-    const c = x[i] as ConnectorBody;
-    if (!c || typeof c !== 'object') {
+    const c = x[i] as unknown;
+    if (!c || typeof c !== 'object' || Array.isArray(c)) {
       return { ok: false, error: `connectors[${i}] must be an object` };
     }
-    if (typeof c.type !== 'string' || c.type.length === 0) {
+    const obj = c as Record<string, unknown>;
+    if (typeof obj.type !== 'string' || obj.type.length === 0) {
       return { ok: false, error: `connectors[${i}].type must be a non-empty string` };
     }
-    if (c.type === 'discord') {
-      const r = parseDiscordConnector(c, i, opts.previous);
-      if (!r.ok) return r;
-      out.push(r.value);
-      continue;
+    let prev: Connector | undefined;
+    let id: string;
+    if (obj.id !== undefined && obj.id !== null && obj.id !== '') {
+      if (typeof obj.id !== 'string') {
+        return { ok: false, error: `connectors[${i}].id must be a string` };
+      }
+      prev = opts.previous?.find((p) => p.id === obj.id);
+      if (!prev) {
+        return {
+          ok: false,
+          code: 'UNKNOWN_CONNECTOR_ID',
+          error: `connectors[${i}].id '${obj.id}' does not name an existing connection of this role`,
+        };
+      }
+      if (prev.type !== obj.type) {
+        return {
+          ok: false,
+          code: 'CONNECTOR_TYPE_CHANGED',
+          error: `connectors[${i}].type cannot change for an existing connection (was '${prev.type}')`,
+        };
+      }
+      if (seen.has(obj.id) || (opts.copy && seen.has(`src:${obj.id}`))) {
+        return {
+          ok: false,
+          code: 'DUPLICATE_CONNECTOR_ID',
+          error: `connectors[${i}].id '${obj.id}' appears more than once`,
+        };
+      }
+      id = opts.copy ? mintConnectorId() : obj.id;
+    } else {
+      id = mintConnectorId();
     }
-    // Generic (plugin-provided) connector type — needs a registered provider.
-    if (!opts.registry || !opts.registry.has(c.type)) {
-      return {
-        ok: false,
-        status: 422,
-        code: 'UNKNOWN_CONNECTOR_TYPE',
-        error: `connectors[${i}].type '${c.type}' has no registered provider`,
-      };
-    }
-    const rawConfig = (c as { config?: unknown }).config;
-    if (rawConfig != null && (typeof rawConfig !== 'object' || Array.isArray(rawConfig))) {
-      return { ok: false, error: `connectors[${i}].config must be an object` };
-    }
-    const incoming = (rawConfig ?? {}) as Record<string, unknown>;
-    const schema = opts.registry.schemaFor(c.type);
-    if (!schema) {
-      // No schema declared — store the config verbatim (no fields to validate).
-      out.push({ type: c.type, config: incoming });
-      continue;
-    }
-    const prevGeneric = opts.previous?.find(
-      (p): p is Extract<Connector, { config: Record<string, unknown> }> =>
-        !isDiscordConnector(p) && p.type === c.type,
-    );
-    const merged = mergeConfigForWrite(schema, incoming, prevGeneric?.config ?? {});
-    const validated = validateConfig(schema, merged);
-    if (!validated.ok) {
-      return { ok: false, error: `connectors[${i}].config: ${validated.error}` };
-    }
-    out.push({ type: c.type, config: validated.value });
+    seen.add(id);
+    if (opts.copy && prev) seen.add(`src:${prev.id}`);
+    const r = parseOneConnector(obj, i, opts, prev, id);
+    if (!r.ok) return r;
+    out.push(r.value);
   }
   return { ok: true, value: out };
 }
@@ -515,14 +769,30 @@ function parseConnectors(x: unknown, opts: ParseConnectorsOpts = {}): ParseConne
 // Password masking on read (red-team I-4)
 // ---------------------------------------------------------------------------
 
+/**
+ * Mask every string value of a config — used for a connection whose provider is
+ * NOT registered: without its schema we cannot tell secrets from plain fields,
+ * so nothing string-valued leaves the server. The UI shows such a connection
+ * read-only and the route keeps its stored config verbatim on write.
+ */
+function maskAllStrings(config: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(config)) {
+    out[k] = typeof v === 'string' && v.length > 0 ? PASSWORD_SENTINEL : v;
+  }
+  return out;
+}
+
 /** Replace connector password fields with the masking sentinel for a read. */
 function maskConnector(c: Connector, registry?: ConnectorTypeLookup): Connector {
-  if (isDiscordConnector(c)) {
-    // botToken is the only password field on the built-in discord connector.
-    return c.botToken ? { ...c, botToken: PASSWORD_SENTINEL } : { ...c };
+  if (c.type === 'discord') {
+    // The built-in schema is known even without a registry (tests, degraded boot).
+    const schema = registry?.schemaFor('discord') ?? DISCORD_CONNECTOR_SCHEMA;
+    return { ...c, config: redactConfigForRead(schema, c.config) };
   }
-  const schema = registry?.schemaFor(c.type) ?? null;
-  return { type: c.type, config: redactConfigForRead(schema, c.config) };
+  if (!registry?.has(c.type)) return { ...c, config: maskAllStrings(c.config) };
+  const schema = registry.schemaFor(c.type);
+  return { ...c, config: redactConfigForRead(schema, c.config) };
 }
 
 /** Serialise a role for a response, masking every connector's password fields. */
@@ -553,6 +823,8 @@ export function createRolesRouter(
    * failed, or a test that does not wire it) reads as 0 everywhere.
    */
   cronCounts?: () => Map<string, number>,
+  /** Connectors v2 — live connection status per role (optional). */
+  connectorStatus?: ConnectorStatusLookup,
 ): Router {
   const router = Router();
 
@@ -630,6 +902,78 @@ export function createRolesRouter(
     res.json({ connectorTypes: connectorRegistry?.types() ?? [] });
   });
 
+  // Connectors v2 — « Tester » button: check a connection's credentials
+  // through the type's `validate` (Discord: the bot token against the API),
+  // binding nothing. Body `{ config, roleId?, connectorId? }`: when the form
+  // still shows masked secrets, `roleId`+`connectorId` name the stored
+  // connection whose secrets fill in the sentinels (same rule as the PATCH).
+  router.post(
+    '/connector-types/:type/validate',
+    async (req: Request<{ type: string }>, res: Response) => {
+      const type = req.params.type;
+      const provider = connectorRegistry?.get?.(type) ?? null;
+      if (!connectorRegistry?.has(type) || !provider) {
+        res.status(404).json({ error: `connector type '${type}' has no registered provider`, code: 'UNKNOWN_CONNECTOR_TYPE' });
+        return;
+      }
+      if (typeof provider.validate !== 'function') {
+        res.status(501).json({ error: `connector type '${type}' cannot be tested`, code: 'UNSUPPORTED_CAPABILITY' });
+        return;
+      }
+      const body = (req.body ?? {}) as { config?: unknown; roleId?: unknown; connectorId?: unknown };
+      if (body.config == null || typeof body.config !== 'object' || Array.isArray(body.config)) {
+        res.status(400).json({ error: 'config must be an object' });
+        return;
+      }
+      let config = { ...(body.config as Record<string, unknown>) };
+      const schema =
+        type === 'discord'
+          ? (connectorRegistry.schemaFor(type) ?? DISCORD_CONNECTOR_SCHEMA)
+          : connectorRegistry.schemaFor(type);
+      const sentinelKey = schema ? hasSentinel(schema, config) : null;
+      if (sentinelKey) {
+        const prev =
+          typeof body.roleId === 'string' && typeof body.connectorId === 'string'
+            ? store.get(body.roleId)?.connectors.find((c) => c.id === body.connectorId && c.type === type)
+            : undefined;
+        // Review F4: a stored secret is replayed ONLY against the stored
+        // non-secret fields. Otherwise "TEST" would send the stored token to a
+        // server URL the caller just typed — the secret must be re-entered.
+        if (!prev || changedDestinationFields(schema!, config, prev.config).length > 0) {
+          res.status(400).json({
+            error: `re-enter '${sentinelKey}' to test this configuration (stored secrets are only reused with the stored settings)`,
+            code: 'SECRET_REENTRY_REQUIRED',
+          });
+          return;
+        }
+        config = mergeConfigForWrite(schema, config, prev.config);
+      }
+      try {
+        const result = await provider.validate(config);
+        res.json({ result: { ok: result?.ok === true, ...(result?.identity ? { identity: result.identity } : {}), ...(result?.error ? { error: result.error } : {}) } });
+      } catch (err) {
+        res.json({ result: { ok: false, error: err instanceof Error ? err.message : String(err) } });
+      }
+    },
+  );
+
+  // Connectors v2 — live status of each connection of a role, aggregated over
+  // its running teams (`{ [connectorId]: { teams, statuses: {ready: n…} } }`).
+  router.get('/roles/:id/connectors/status', (req: Request<{ id: string }>, res: Response) => {
+    const role = store.get(req.params.id);
+    if (!role) {
+      res.status(404).json({ error: 'not found' });
+      return;
+    }
+    let status: ReturnType<ConnectorStatusLookup> = {};
+    try {
+      status = connectorStatus?.(role.id) ?? {};
+    } catch {
+      status = {};
+    }
+    res.json({ status });
+  });
+
   router.post('/roles', (req: Request, res: Response) => {
     const body = (req.body ?? {}) as RoleBody;
     if (!isNonEmptyString(body.label)) {
@@ -675,7 +1019,27 @@ export function createRolesRouter(
 
     const wc = parseWorkerCount(body.workerCount, config.maxWorkersPerOrch);
     if (!wc.ok) return res.status(400).json({ error: wc.error });
-    const cn = parseConnectors(body.connectors, { registry: connectorRegistry });
+    // Duplication (review I2): the body's connections may name the SOURCE
+    // role's connection ids (and echo masked secrets) — they are restored from
+    // the source and re-minted, so the copy works without the operator
+    // retyping any token.
+    let copySource: Connector[] | undefined;
+    if (body.copyConnectorsFrom !== undefined && body.copyConnectorsFrom !== null) {
+      if (typeof body.copyConnectorsFrom !== 'string') {
+        return res.status(400).json({ error: 'copyConnectorsFrom must be a role id' });
+      }
+      const src = store.get(body.copyConnectorsFrom);
+      if (!src) {
+        return res
+          .status(400)
+          .json({ error: `copyConnectorsFrom: role ${body.copyConnectorsFrom} not found`, code: 'UNKNOWN_ROLE' });
+      }
+      copySource = src.connectors;
+    }
+    const cn = parseConnectors(body.connectors, {
+      registry: connectorRegistry,
+      ...(copySource ? { previous: copySource, copy: true } : {}),
+    });
     if (!cn.ok) {
       return res
         .status(cn.status ?? 400)

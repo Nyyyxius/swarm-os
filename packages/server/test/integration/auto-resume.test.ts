@@ -194,6 +194,33 @@ describe('mailbox_messages persistence', () => {
     expect(row?.thread_name).toBe('support-fr');
   });
 
+  it('round-trips the connectors-v2 origin columns (connection, author) for any kind', () => {
+    db.upsertOrchestrator(orchRow({ id: 'S' }));
+    db.upsertSession(sessRow({ id: 'sS', orchestrator_id: 'S' }));
+    db.insertMailboxMessage(
+      msgRow({
+        id: 's1',
+        orchestrator_id: 'S',
+        to_session_id: 'sS',
+        source_kind: 'slack',
+        source_message_id: '1712.0001',
+        thread_id: '1712.0000',
+        source_connector_id: 'cn_slackops1',
+        source_author_id: 'U123',
+        source_author_name: 'alice',
+      }),
+    );
+    const [row] = db.selectPendingMailboxMessagesForOrch('S');
+    expect(row?.source_kind).toBe('slack');
+    expect(row?.source_connector_id).toBe('cn_slackops1');
+    expect(row?.source_author_id).toBe('U123');
+    expect(row?.source_author_name).toBe('alice');
+    // A row built without the v2 keys still inserts (defaults to NULL).
+    db.insertMailboxMessage(msgRow({ id: 's2', orchestrator_id: 'S', to_session_id: 'sS' }));
+    const rows = db.selectPendingMailboxMessagesForOrch('S');
+    expect(rows.find((r) => r.id === 's2')?.source_connector_id).toBeNull();
+  });
+
   it('insertMailboxMessagesBatch wraps in a single transaction', () => {
     db.upsertOrchestrator(orchRow({ id: 'Y' }));
     const rows = Array.from({ length: 25 }, (_, i) =>

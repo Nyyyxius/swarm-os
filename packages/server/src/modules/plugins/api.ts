@@ -74,7 +74,9 @@ import {
   type TeamView,
   type CronView,
   type PluginToolDef,
-  type ChannelConnectorProvider,
+  type AnyChannelConnectorProvider,
+  isConnectorProviderV2,
+  isConnectorRefusal,
   PluginDisabledError,
   PluginCapabilityError,
 } from './api-types.js';
@@ -131,6 +133,138 @@ export interface PluginApiDeps {
   agentAssetsBasePath?: string | null;
 }
 
+/**
+ * Methods of a connector provider, declared ONCE. The guarded reconstruction
+ * below forwards every method of these lists that the plugin implements — a
+ * method added to the contract but missing here would be silently dropped
+ * (the cause of the repeated "silently dropped" warnings pre-v2), so the lists
+ * live next to the contract's shape and nowhere else.
+ */
+const V1_CONNECTOR_METHODS = ['subscribeOrch', 'unsubscribeOrch', 'stopAll', 'sendToOrchChannel'] as const;
+const V2_CONNECTOR_ASYNC_METHODS = [
+  'subscribe',
+  'unsubscribe',
+  'stopAll',
+  'send',
+  'react',
+  'createThread',
+  'notify',
+  'postApproval',
+  'settleApproval',
+  'validate',
+] as const;
+const V2_CONNECTOR_SYNC_METHODS = ['status', 'failure'] as const;
+
+/** A guarded plugin connector call that threw (or ran on a stale epoch). */
+export class ConnectorCallFailedError extends Error {
+  constructor(method: string) {
+    super(`plugin connector ${method} failed (see the plugin's crash log)`);
+    this.name = 'ConnectorCallFailedError';
+  }
+}
+
+/**
+ * The only calls a plugin may REFUSE without a crash being charged: the ones
+ * that carry ids an agent handed over (docs/plugins.md §6.5). A throw from any
+ * other method (subscribe, notify, postApproval…) stays a crash.
+ */
+const REFUSABLE_CONNECTOR_METHODS: ReadonlySet<string> = new Set(['send', 'react', 'createThread']);
+/** A refusal message reaches an agent: bounded. */
+const MAX_REFUSAL_MESSAGE = 500;
+
+function boundRefusalMessage(msg: unknown): string {
+  const s = typeof msg === 'string' && msg.length > 0 ? msg : 'refused by the connector';
+  return s.length > MAX_REFUSAL_MESSAGE ? `${s.slice(0, MAX_REFUSAL_MESSAGE - 1)}…` : s;
+}
+
+/** A plugin connector refused the call on purpose (`connectorRefusal: true`); carries its message. */
+export class ConnectorRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConnectorRefusedError';
+  }
+}
+
+/**
+ * Rebuild a plugin's connector provider with every method wrapped in the
+ * host's `guard()` (crash → quarantine counter, never an escape). A guarded
+ * call that threw resolves to `undefined` — callers treat that as "failed".
+ * Optional methods are forwarded ONLY when implemented, so their absence stays
+ * detectable (`provider.react === undefined` → `UNSUPPORTED_CAPABILITY`).
+ */
+export function guardConnectorProvider(
+  provider: AnyChannelConnectorProvider,
+  guard: PluginGuard,
+): AnyChannelConnectorProvider {
+  const src = provider as unknown as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  const v2 = isConnectorProviderV2(provider);
+  const asyncMethods: readonly string[] = v2 ? V2_CONNECTOR_ASYNC_METHODS : V1_CONNECTOR_METHODS;
+  for (const m of asyncMethods) {
+    const fn = src[m];
+    if (typeof fn !== 'function') continue;
+    // The host's guard swallows a throw (charging the crash counter) and
+    // resolves `undefined` — indistinguishable from a legit `undefined`
+    // result. Record completion INSIDE the guard and turn "did not complete"
+    // into a host-side rejection, so callers count it as NOT delivered
+    // (review M1: fan-out fallback, connector.react). Not re-charged.
+    out[m] = async (...args: unknown[]) => {
+      let completed = false;
+      let refusal: Error | null = null;
+      const value = await Promise.resolve(
+        guard(`connector.${m}`, async () => {
+          try {
+            const v = await (fn as (...a: unknown[]) => unknown).apply(provider, args);
+            completed = true;
+            return v;
+          } catch (err) {
+            // A deliberate refusal (e.g. THREAD_NOT_IN_CHANNEL for a forged
+            // id) is an answer, not a crash: never charged to the quarantine
+            // counter, and its message reaches the caller (the agent).
+            if (REFUSABLE_CONNECTOR_METHODS.has(m) && isConnectorRefusal(err)) {
+              refusal = err;
+              return undefined;
+            }
+            throw err;
+          }
+        })(),
+      );
+      if (refusal) throw new ConnectorRefusedError(boundRefusalMessage((refusal as Error).message));
+      if (!completed) throw new ConnectorCallFailedError(m);
+      return value;
+    };
+  }
+  if (v2) {
+    for (const m of V2_CONNECTOR_SYNC_METHODS) {
+      const fn = src[m];
+      if (typeof fn !== 'function') continue;
+      out[m] = (...args: unknown[]) => {
+        let completed = false;
+        const value = guard(`connector.${m}`, () => {
+          const v = (fn as (...a: unknown[]) => unknown).apply(provider, args);
+          completed = true;
+          return v;
+        })();
+        if (completed) return value;
+        // `status` that threw reads as an error state, never as "ready";
+        // `failure` that threw has no reason to give.
+        return m === 'status' ? 'error' : null;
+      };
+    }
+    out.apiVersion = 2;
+    // Capabilities are data: copied (shallow) so a plugin mutating its object
+    // later cannot change what the host already advertised.
+    const caps = src.capabilities;
+    out.capabilities = caps && typeof caps === 'object' ? { ...(caps as object) } : {};
+  }
+  // Void-returning lifecycle calls: normalise the resolved value away.
+  for (const m of ['subscribeOrch', 'unsubscribeOrch', 'subscribe', 'unsubscribe', 'stopAll']) {
+    const f = out[m] as ((...a: unknown[]) => Promise<unknown>) | undefined;
+    if (f) out[m] = (...args: unknown[]) => f(...args).then(() => undefined);
+  }
+  return out as unknown as AnyChannelConnectorProvider;
+}
+
 /** Snapshot projection of an orchestrator — never exposes session_secret. */
 function orchToTeamView(orch: Orchestrator): TeamView {
   return {
@@ -153,6 +287,24 @@ export function buildPluginApi(
   epoch: number,
 ): SwarmPluginApi {
   const { store, eventBus, log, zod, granted, guard } = deps;
+
+  /**
+   * Review I1 — a connection a PLUGIN writes without an id (e.g.
+   * `discord-agent`'s provisioning: `{ type, config: {} }`) and without an
+   * explicit `access` is opened (`allowAll`) unless its type is a registered
+   * v2 provider. Plugins are trusted code, and a v1 provider never reports
+   * author ids: a closed list would silently mute it. A v2 type stays
+   * fail-closed — its plugin can pass `access` explicitly.
+   */
+  const trustPluginConnectors = <T extends { type: string; id?: string; access?: unknown }>(
+    connectors: T[],
+  ): T[] =>
+    connectors.map((c) => {
+      if (c.id || c.access !== undefined) return c;
+      if (deps.connectorRegistry?.info(c.type)?.apiVersion === 2) return c;
+      log.info({ event: 'plugins.connector_trusted_allow_all', type: c.type });
+      return { ...c, access: { allowAll: true } };
+    });
 
   const messagingDefaults: MessagingDefaults = {
     maxMessageSizeBytes: deps.config?.maxMessageSizeBytes ?? 16 * 1024,
@@ -524,12 +676,18 @@ export function buildPluginApi(
       create(init) {
         requireCap('roles');
         ensureLive();
-        return need(deps.roleStore, 'roles').create(init);
+        return need(deps.roleStore, 'roles').create({
+          ...init,
+          ...(init.connectors ? { connectors: trustPluginConnectors(init.connectors) } : {}),
+        });
       },
       update(id, patch) {
         requireCap('roles');
         ensureLive();
-        const role = need(deps.roleStore, 'roles').update(id, patch);
+        const role = need(deps.roleStore, 'roles').update(id, {
+          ...patch,
+          ...(patch.connectors ? { connectors: trustPluginConnectors(patch.connectors) } : {}),
+        });
         if (!role) throw new Error(`role ${id} not found`);
         return role;
       },
@@ -768,7 +926,7 @@ export function buildPluginApi(
     },
 
     connectors: {
-      register(type: string, provider: ChannelConnectorProvider) {
+      register(type: string, provider: AnyChannelConnectorProvider) {
         requireCap('connectors');
         ensureLive();
         if (!type || typeof type !== 'string') {
@@ -783,35 +941,8 @@ export function buildPluginApi(
         const label = decl?.label ?? type;
         // Crash-isolate every provider callback: a throw/rejection in the plugin's
         // connector is charged to the quarantine counter, never a fatal escape.
-        const guarded: ChannelConnectorProvider = {
-          subscribeOrch: (cfg, s) =>
-            Promise.resolve(
-              guard('connector.subscribeOrch', () => provider.subscribeOrch(cfg, s))(),
-            ).then(() => undefined),
-          unsubscribeOrch: (orchId) =>
-            Promise.resolve(
-              guard('connector.unsubscribeOrch', () => provider.unsubscribeOrch(orchId))(),
-            ).then(() => undefined),
-          stopAll: () =>
-            Promise.resolve(guard('connector.stopAll', () => provider.stopAll())()).then(
-              () => undefined,
-            ),
-          // Forward the OPTIONAL P5 outbound seam ONLY when the plugin actually
-          // implements it — otherwise leaving it undefined lets the approval
-          // hook detect its absence and fall back. (If this forward is dropped,
-          // the method compiles + runs but never reaches the plugin.)
-          ...(provider.sendToOrchChannel
-            ? {
-                sendToOrchChannel: (orchId: string, text: string) =>
-                  Promise.resolve(
-                    guard('connector.sendToOrchChannel', () =>
-                      provider.sendToOrchChannel!(orchId, text),
-                    )(),
-                  ) as Promise<{ messageId: string } | null>,
-              }
-            : {}),
-        };
-        return disposables.add(registry.register(type, guarded, { label, schema }));
+        const guarded = guardConnectorProvider(provider, guard);
+        return disposables.add(registry.register(type, guarded, { label, schema, owner: name }));
       },
     },
   };

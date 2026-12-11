@@ -15,7 +15,8 @@ import {
   type MessagingDefaults,
 } from '../orchestrator/messaging.js';
 import { validateCwdUnderWorkspace } from '../../http/validation.js';
-import { isDiscordConnector } from '../roles/index.js';
+import { isDiscordConnector, connectorString, isConnectorEnabled } from '../roles/index.js';
+import { registerConnectorTools } from './connector-tools.js';
 import type { Config, EffortLevel, PermissionMode } from '../../config.js';
 import type { MemoryStore } from '../memory/store.js';
 import type { TaskboardStore } from '../taskboard/store.js';
@@ -215,9 +216,10 @@ export const DEFAULT_REACTION_EMOJI = '⏳';
 /** Throw a clean `InvalidParams` when `emoji` is outside the safe allowlist. */
 export function assertAllowedReactionEmoji(emoji: string, toolName: string): void {
   if (!(ALLOWED_REACTION_EMOJIS as readonly string[]).includes(emoji)) {
+    const code = toolName.startsWith('connector.') ? 'CONNECTOR_EMOJI_NOT_ALLOWED' : 'DISCORD_EMOJI_NOT_ALLOWED';
     throw new McpError(
       ErrorCode.InvalidParams,
-      `DISCORD_EMOJI_NOT_ALLOWED: tool ${toolName} accepts only ${ALLOWED_REACTION_EMOJIS.join(
+      `${code}: tool ${toolName} accepts only ${ALLOWED_REACTION_EMOJIS.join(
         ' ',
       )} (the approval emojis ✅ ♾️ ❌ are reserved); got '${emoji}'`,
     );
@@ -253,36 +255,66 @@ function throwAsMcp(err: MessageError): never {
 
 /**
  * Resolve the Discord channel + ready bot for the calling orch's role. Shared
- * by `discord.send_message` and `discord.create_thread` — both need the same
- * triplet of validations (channel configured, token configured, bot ready)
- * and throw the same error codes so the LLM can pattern-match uniformly.
+ * by the deprecated `discord.*` aliases — all three need the same triplet of
+ * validations (channel configured, token configured, bot ready) and throw the
+ * same error codes so the LLM can pattern-match uniformly.
+ *
+ * Connectors v2: a role may carry several Discord connections. Without
+ * `connector_id` the alias targets the single ENABLED Discord connection
+ * (several → `AMBIGUOUS_CONNECTOR`, never a silent « first found »), and the
+ * bot is the one bound to THAT connection (`pool.botFor(orch, connection)`).
  */
 function resolveDiscordContext(
   ctx: ToolContext,
   toolName: string,
+  connectorId?: string,
 ): {
   bot: NonNullable<ReturnType<NonNullable<Spawner['discordBotPool']>['botForOrch']>>;
   channelId: string;
+  connectorId: string;
 } {
   const roleId = ctx.orchestrator.roleId;
   const role = roleId && ctx.spawner.roleStore ? ctx.spawner.roleStore.get(roleId) : null;
-  const discord = role?.connectors.find(isDiscordConnector);
-  const channelId = discord?.channelId;
-  if (!channelId) {
+  const discords = (role?.connectors ?? []).filter(
+    (c) => isDiscordConnector(c) && isConnectorEnabled(c) && (!connectorId || c.id === connectorId),
+  );
+  if (connectorId && discords.length === 0) {
+    logCall(toolName, ctx, false, 'UNKNOWN_CONNECTOR');
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `UNKNOWN_CONNECTOR: '${connectorId}' is not an enabled Discord connection of this role`,
+    );
+  }
+  // Prefer connections that can actually post when several exist (a
+  // webhook-only Discord connection never could).
+  const withBot = discords.filter((c) => connectorString(c, 'channelId') && connectorString(c, 'botToken'));
+  const pool = withBot.length > 0 ? withBot : discords;
+  if (pool.length > 1) {
+    logCall(toolName, ctx, false, 'AMBIGUOUS_CONNECTOR');
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `AMBIGUOUS_CONNECTOR: this role has ${pool.length} Discord connections — pass connector_id (one of: ${pool
+        .map((c) => c.id)
+        .join(', ')}), or use connector.send`,
+    );
+  }
+  const discord = pool[0];
+  const channelId = discord ? connectorString(discord, 'channelId') : undefined;
+  if (!discord || !channelId) {
     logCall(toolName, ctx, false, 'NO_DISCORD_CHANNEL');
     throw new McpError(
       ErrorCode.InvalidRequest,
       "NO_DISCORD_CHANNEL: this orchestrator's role has no Discord channelId configured",
     );
   }
-  if (!discord?.botToken) {
+  if (!connectorString(discord, 'botToken')) {
     logCall(toolName, ctx, false, 'DISCORD_BOT_NOT_CONFIGURED');
     throw new McpError(
       ErrorCode.InvalidRequest,
       "DISCORD_BOT_NOT_CONFIGURED: this orchestrator's role has no Discord botToken configured",
     );
   }
-  const bot = ctx.spawner.discordBotPool?.botForOrch(ctx.orchestrator.id);
+  const bot = ctx.spawner.discordBotPool?.botFor(ctx.orchestrator.id, discord.id);
   if (!bot || !bot.isReady()) {
     logCall(toolName, ctx, false, 'DISCORD_BOT_DISABLED');
     throw new McpError(
@@ -290,7 +322,73 @@ function resolveDiscordContext(
       'DISCORD_BOT_DISABLED: the Discord bot for this role failed to start or is not yet connected',
     );
   }
-  return { bot, channelId };
+  return { bot, channelId, connectorId: discord.id };
+}
+
+/** The `source` block of `team.read_inbox` (connectors v2 §4.4). */
+export interface InboxSource {
+  kind: string;
+  connector_id?: string;
+  connector_label?: string;
+  message_id?: string;
+  thread_id?: string;
+  thread_name?: string;
+  author_id?: string;
+  author?: string;
+  /** Pre-v2 alias, kept for prompts written against the Discord-only shape. */
+  discord_message_id?: string;
+}
+
+/**
+ * Project a mailbox message's external origin into the generic `source` block.
+ * Pure: exported for unit tests.
+ */
+export function projectInboxSource(
+  m: {
+    sourceKind?: string;
+    sourceMessageId?: string;
+    threadId?: string;
+    threadName?: string;
+    connectorId?: string;
+    authorId?: string;
+    authorName?: string;
+  },
+  labelOf: (connectorId: string) => string | undefined = () => undefined,
+): InboxSource {
+  const label = m.connectorId ? labelOf(m.connectorId) : undefined;
+  return {
+    kind: m.sourceKind ?? 'unknown',
+    ...(m.connectorId ? { connector_id: m.connectorId } : {}),
+    ...(label ? { connector_label: label } : {}),
+    ...(m.sourceMessageId ? { message_id: m.sourceMessageId } : {}),
+    ...(m.threadId ? { thread_id: m.threadId } : {}),
+    ...(m.threadName ? { thread_name: m.threadName } : {}),
+    ...(m.authorId ? { author_id: m.authorId } : {}),
+    ...(m.authorName ? { author: m.authorName } : {}),
+    ...(m.sourceKind === 'discord' && m.sourceMessageId
+      ? { discord_message_id: m.sourceMessageId }
+      : {}),
+  };
+}
+
+/** Label lookup for the calling team's connections (wired first, then the role). */
+function connectorLabelResolver(ctx: ToolContext): (connectorId: string) => string | undefined {
+  let roleLabels: Map<string, string> | null = null;
+  return (connectorId) => {
+    const wired = ctx.spawner.wiredConnection?.(ctx.orchestrator.id, connectorId);
+    if (wired) return wired.label;
+    if (!roleLabels) {
+      roleLabels = new Map();
+      try {
+        const roleId = ctx.orchestrator.roleId;
+        const role = roleId && ctx.spawner.roleStore ? ctx.spawner.roleStore.get(roleId) : null;
+        for (const c of role?.connectors ?? []) if (c.label) roleLabels.set(c.id, c.label);
+      } catch {
+        /* best-effort — a label is cosmetic */
+      }
+    }
+    return roleLabels.get(connectorId);
+  };
 }
 
 /**
@@ -409,7 +507,7 @@ export function registerTeamCommsTools(
     {
       title: 'Read and clear the calling session\'s inbox',
       description:
-        'Returns and atomically clears every message queued for the calling session. Returns an empty array if the inbox is empty. Cross-team messages (from another team\'s lead) carry an extra `from_orchestrator` field.',
+        'Returns and atomically clears every message queued for the calling session. Returns an empty array if the inbox is empty. Cross-team messages (from another team\'s lead) carry an extra `from_orchestrator` field. Messages from an external channel (Discord, Slack, any connector) carry `source` = { kind, connector_id, connector_label?, message_id, thread_id?, thread_name?, author_id?, author? } — answer in the same place with `connector.send({ connector_id, thread_id, reply_to: message_id })`.',
       inputSchema: {},
       outputSchema: {
         messages: z.array(
@@ -425,16 +523,23 @@ export function registerTeamCommsTools(
                 lead_name: z.string(),
               })
               .optional(),
-            // Present only for messages originating from an external bridge
-            // (currently: Discord). Carries the native message id + thread
-            // context so the lead can address `discord.send_message` /
-            // `discord.create_thread` with the right snowflakes.
+            // Present only for messages originating from an external channel
+            // connector (Discord, Slack, any plugin type — connectors v2).
+            // Carries WHERE the message came from so the lead answers « au
+            // bon endroit »: copy `connector_id` into `connector.send`, and
+            // `message_id` / `thread_id` into `reply_to` / `thread_id`.
+            // `discord_message_id` is kept as an alias when kind is 'discord'.
             source: z
               .object({
-                kind: z.literal('discord'),
-                discord_message_id: z.string(),
+                kind: z.string(),
+                connector_id: z.string().optional(),
+                connector_label: z.string().optional(),
+                message_id: z.string().optional(),
                 thread_id: z.string().optional(),
                 thread_name: z.string().optional(),
+                author_id: z.string().optional(),
+                author: z.string().optional(),
+                discord_message_id: z.string().optional(),
               })
               .optional(),
           }),
@@ -467,6 +572,9 @@ export function registerTeamCommsTools(
           /* best-effort — db.write_failed already logged inside */
         }
       }
+      // Connection labels, resolved once per read from the LIVE wiring (then
+      // the role, for a connection unwired since the message arrived).
+      const labelOf = connectorLabelResolver(ctx);
       const messages = raw.map((m) => ({
         id: m.id,
         from: m.from,
@@ -481,15 +589,8 @@ export function registerTeamCommsTools(
               },
             }
           : {}),
-        ...(m.sourceKind === 'discord' && m.sourceMessageId
-          ? {
-              source: {
-                kind: 'discord' as const,
-                discord_message_id: m.sourceMessageId,
-                ...(m.threadId ? { thread_id: m.threadId } : {}),
-                ...(m.threadName ? { thread_name: m.threadName } : {}),
-              },
-            }
+        ...(m.sourceKind && (m.sourceMessageId || m.connectorId)
+          ? { source: projectInboxSource(m, labelOf) }
           : {}),
       }));
       logCall('team.read_inbox', ctx, true);
@@ -1039,11 +1140,12 @@ export function registerTeamCommsTools(
     {
       title: "Post a message to the role's Discord channel (lead, or worker in a thread)",
       description:
-        "Posts `content` to the Discord channel bound to this orchestrator's role (role.connectors[type=discord].channelId). The lead may post anywhere; a WORKER may post ONLY inside a thread (pass `thread_id`) — channel-root posting is lead-only. When `thread_id` is provided, posts into that thread instead of the channel root — use the `source.thread_id` returned by `team.read_inbox` to stay in the same fil. When `reply_to_message_id` is provided, attaches a Discord native reply reference (use the `source.discord_message_id` from the inbound message). Returns the freshly-posted `message_id` (Discord snowflake) so you can chain follow-ups. Errors PERMISSION_DENIED when a worker posts to the channel root, NO_DISCORD_CHANNEL when the role has no channel, DISCORD_BOT_NOT_CONFIGURED when the role has no bot token, DISCORD_BOT_DISABLED when the bot failed to start, DISCORD_SEND_FAILED on Discord-side errors. Discord's hard limit is 2000 chars — chunk longer messages yourself.",
+        "DEPRECATED alias — prefer connector.send (any platform, automatic chunking). Posts `content` to the Discord channel bound to this orchestrator's role (role.connectors[type=discord].channelId). The lead may post anywhere; a WORKER may post ONLY inside a thread (pass `thread_id`) — channel-root posting is lead-only. When `thread_id` is provided, posts into that thread instead of the channel root — use the `source.thread_id` returned by `team.read_inbox` to stay in the same fil. When `reply_to_message_id` is provided, attaches a Discord native reply reference (use the `source.discord_message_id` from the inbound message). Returns the freshly-posted `message_id` (Discord snowflake) so you can chain follow-ups. Errors PERMISSION_DENIED when a worker posts to the channel root, NO_DISCORD_CHANNEL when the role has no channel, DISCORD_BOT_NOT_CONFIGURED when the role has no bot token, DISCORD_BOT_DISABLED when the bot failed to start, DISCORD_SEND_FAILED on Discord-side errors. Discord's hard limit is 2000 chars — chunk longer messages yourself.",
       inputSchema: {
         content: z.string().min(1).max(2000),
         thread_id: z.string().optional(),
         reply_to_message_id: z.string().optional(),
+        connector_id: z.string().optional(),
       },
       outputSchema: {
         delivered: z.boolean(),
@@ -1058,11 +1160,12 @@ export function registerTeamCommsTools(
         content: string;
         thread_id?: string;
         reply_to_message_id?: string;
+        connector_id?: string;
       };
       // Lead posts anywhere; a worker may only reply inside a thread.
       requireLeadOrThread(ctx, a.thread_id, 'discord.send_message');
 
-      const { bot, channelId } = resolveDiscordContext(ctx, 'discord.send_message');
+      const { bot, channelId } = resolveDiscordContext(ctx, 'discord.send_message', a.connector_id);
 
       try {
         const sent = await bot.sendMessage(channelId, a.content, {
@@ -1097,11 +1200,12 @@ export function registerTeamCommsTools(
     {
       title: "Open a new thread on the role's Discord channel (lead-only)",
       description:
-        "Lead-only. Creates a new Discord thread. If `from_message_id` is provided, the thread is anchored to that message (use `source.discord_message_id` from inbox). Otherwise a free-standing thread is opened on the channel root. `auto_archive_minutes` controls when Discord hides the thread (default 1440 = 24h; Discord supports 60, 1440, 4320, 10080). Returns the new `thread_id`, which you pass back into `discord.send_message({ thread_id })` to keep the conversation in the fil. Errors DISCORD_THREAD_PARENT_MESSAGE_NOT_FOUND (anchor message gone), DISCORD_THREAD_CHANNEL_NOT_THREADABLE (channel doesn't support threads), DISCORD_THREAD_CREATE_FAILED (Discord-side failure).",
+        "DEPRECATED alias — prefer connector.create_thread. Lead-only. Creates a new Discord thread. If `from_message_id` is provided, the thread is anchored to that message (use `source.discord_message_id` from inbox). Otherwise a free-standing thread is opened on the channel root. `auto_archive_minutes` controls when Discord hides the thread (default 1440 = 24h; Discord supports 60, 1440, 4320, 10080). Returns the new `thread_id`, which you pass back into `discord.send_message({ thread_id })` to keep the conversation in the fil. Errors DISCORD_THREAD_PARENT_MESSAGE_NOT_FOUND (anchor message gone), DISCORD_THREAD_CHANNEL_NOT_THREADABLE (channel doesn't support threads), DISCORD_THREAD_CREATE_FAILED (Discord-side failure).",
       inputSchema: {
         name: z.string().min(1).max(100),
         from_message_id: z.string().optional(),
         auto_archive_minutes: z.number().int().positive().optional(),
+        connector_id: z.string().optional(),
       },
       outputSchema: {
         thread_id: z.string(),
@@ -1116,9 +1220,10 @@ export function registerTeamCommsTools(
         name: string;
         from_message_id?: string;
         auto_archive_minutes?: number;
+        connector_id?: string;
       };
 
-      const { bot, channelId } = resolveDiscordContext(ctx, 'discord.create_thread');
+      const { bot, channelId } = resolveDiscordContext(ctx, 'discord.create_thread', a.connector_id);
 
       try {
         const { threadId, threadName } = await bot.createThread(channelId, {
@@ -1161,11 +1266,12 @@ export function registerTeamCommsTools(
     {
       title: "React to a Discord message with a status emoji (lead or worker)",
       description:
-        "Adds a status reaction (default ⏳ 'seen / working on it') to a message on this orchestrator's role Discord channel. Pass `message_id` (the `source.discord_message_id` from `team.read_inbox`); if the message lives in a thread, also pass `thread_id` (the `source.thread_id`). `emoji` is optional and restricted to a safe status set: ⏳ 👀 🔄 🙏 🎉 — the approval emojis (✅ ♾️ ❌) are intentionally NOT postable here. NOTE: the bot AUTO-adds ⏳ the moment an inbound message reaches the inbox, so you rarely need to call this; it exists mainly for workers (who receive no inbound Discord events directly) and for re-acking in a thread. Errors DISCORD_EMOJI_NOT_ALLOWED (emoji outside the allowlist), NO_DISCORD_CHANNEL, DISCORD_BOT_NOT_CONFIGURED, DISCORD_BOT_DISABLED, DISCORD_REACTION_FAILED (Discord-side error, e.g. the bot lacks the Add Reactions permission or the message is gone).",
+        "DEPRECATED alias — prefer connector.react. Adds a status reaction (default ⏳ 'seen / working on it') to a message on this orchestrator's role Discord channel. Pass `message_id` (the `source.discord_message_id` from `team.read_inbox`); if the message lives in a thread, also pass `thread_id` (the `source.thread_id`). `emoji` is optional and restricted to a safe status set: ⏳ 👀 🔄 🙏 🎉 — the approval emojis (✅ ♾️ ❌) are intentionally NOT postable here. NOTE: the bot AUTO-adds ⏳ the moment an inbound message reaches the inbox, so you rarely need to call this; it exists mainly for workers (who receive no inbound Discord events directly) and for re-acking in a thread. Errors DISCORD_EMOJI_NOT_ALLOWED (emoji outside the allowlist), NO_DISCORD_CHANNEL, DISCORD_BOT_NOT_CONFIGURED, DISCORD_BOT_DISABLED, DISCORD_REACTION_FAILED (Discord-side error, e.g. the bot lacks the Add Reactions permission or the message is gone).",
       inputSchema: {
         message_id: z.string().min(1),
         emoji: z.string().optional(),
         thread_id: z.string().optional(),
+        connector_id: z.string().optional(),
       },
       outputSchema: {
         reacted: z.boolean(),
@@ -1176,13 +1282,13 @@ export function registerTeamCommsTools(
     },
     async (args) => {
       const ctx = ctxResolver();
-      const a = args as { message_id: string; emoji?: string; thread_id?: string };
+      const a = args as { message_id: string; emoji?: string; thread_id?: string; connector_id?: string };
       const emoji = a.emoji ?? DEFAULT_REACTION_EMOJI;
       // Validate the emoji BEFORE resolving the bot so a bad emoji fails fast
       // and identically whether or not the channel/bot is configured.
       assertAllowedReactionEmoji(emoji, 'discord.add_reaction');
 
-      const { bot, channelId } = resolveDiscordContext(ctx, 'discord.add_reaction');
+      const { bot, channelId } = resolveDiscordContext(ctx, 'discord.add_reaction', a.connector_id);
 
       try {
         await bot.addReaction(
@@ -1205,4 +1311,8 @@ export function registerTeamCommsTools(
       }
     },
   );
+
+  // ---- connector.* (connectors v2) ---------------------------------------
+  // Generic channel tools — `discord.*` above are their deprecated aliases.
+  registerConnectorTools(server, ctxResolver);
 }

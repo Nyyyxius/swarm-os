@@ -33,6 +33,11 @@ export type Runner = (bin: string, args: string[], cwd: string) => Promise<strin
 export interface RunnerConfig {
   /** Wall-clock cap per exec (ms). */
   timeoutMs: number;
+  /**
+   * Optional: build the failure detail from the FULL output (default: its
+   * last 600 chars). Used to keep npm's first useful error lines.
+   */
+  summarize?: (output: string) => string;
   /** `npm_config_cache` dir (keeps npm off the global cache). */
   npmCacheDir: string;
   /** Wrap a failure into the consumer's own error type. */
@@ -68,7 +73,8 @@ export function makeRunner(cfg: RunnerConfig): Runner {
             return;
           }
           const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
-          const detail = (String(stderr) || String(stdout) || e.message).trim().slice(-STDERR_MAX);
+          const output = (String(stderr) || String(stdout) || e.message).trim();
+          const detail = cfg.summarize ? cfg.summarize(output) : output.slice(-STDERR_MAX);
           const timedOut = e.killed === true || e.signal === 'SIGTERM';
           log.warn({ event: 'install_core.exec_failed', bin, cwd, timedOut, error: detail });
           reject(

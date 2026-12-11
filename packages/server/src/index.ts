@@ -81,6 +81,7 @@ import {
   DISCORD_CONNECTOR_SCHEMA,
 } from './modules/plugins/connector-registry.js';
 import { eventBus } from './events.js';
+import { startApprovalSettlement } from './modules/approvals/settle.js';
 import {
   rehydrateMailbox,
   mailboxJanitor,
@@ -354,14 +355,26 @@ const discordBotPool = new DiscordBotPool();
 // `discord.send_message` still routes via the pool directly). Plugin-provided
 // connector types register here at enable, and the Spawner consults it to wire
 // each role's connectors at create/resume.
-const connectorRegistry = new ConnectorRegistry();
-connectorRegistry.register('discord', new DiscordConnectorProvider(discordBotPool), {
-  label: 'Discord',
-  schema: DISCORD_CONNECTOR_SCHEMA,
-  builtin: true,
-});
+const connectorRegistry = new ConnectorRegistry({ opTimeoutMs: config.connectorOpTimeoutMs });
+connectorRegistry.register(
+  'discord',
+  new DiscordConnectorProvider(discordBotPool, {
+    projectName: config.projectName,
+    publicUrl: config.publicUrl,
+  }),
+  { label: 'Discord', schema: DISCORD_CONNECTOR_SCHEMA, builtin: true },
+);
 
 const roleStore = new RoleStore(db);
+// Connectors v2 boot migration (idempotent): ids on every connection, Discord
+// in the generic `config` envelope, `approval.discordNotify:false` folded into
+// per-connection `approvals:false`. The SQLite backup scheduler already keeps a
+// pre-upgrade copy; this never throws (a failing role keeps being normalised on
+// read).
+{
+  const migrated = roleStore.migrateConnectorsV2();
+  if (migrated > 0) log.info({ event: 'boot.connectors_v2_migrated', roles: migrated });
+}
 const settingsStore = new SettingsStore(db);
 
 // ---- Lot 6b: the opencode adapter's OpenRouter key ------------------------
@@ -476,6 +489,16 @@ const spawner = new Spawner(config, {
 // Give the skills subsystem a live-orchestrator lookup so the REST + MCP scope
 // activation paths can fire the HOT channel (docs/internal/skills/plan-skills-importables.md §2.2).
 skillsSubsystem?.setOrchestratorLookup((id) => spawner.get(id) ?? null);
+
+// Connectors v2 — once an approval is decided (anywhere), settle the cards
+// still open on the OTHER connections of the team (§4.7). Never throws.
+if (approvalStore) {
+  startApprovalSettlement({
+    spawner,
+    store: approvalStore,
+    onEvent: (cb) => eventBus.onEvent(cb),
+  });
+}
 
 // Lot 16 — give the board a way to price a card's assignee. Late-wired for the
 // same reason as the lookup above: the store is opened at boot, ~160 lines
