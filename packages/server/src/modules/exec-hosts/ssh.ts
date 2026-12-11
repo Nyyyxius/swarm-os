@@ -1,0 +1,268 @@
+/**
+ * Pure builders for everything swarm-os runs over ssh against a USER-DEFINED
+ * exec host (docs/internal/plans/plan_exec_hosts.md §4.4, §4.7, §11).
+ *
+ * Every function here returns a string or an argv and touches nothing: these
+ * strings are executed by ssh or by bash on another machine, so a quoting slip
+ * is not a type error — it is an agent that silently fails over there. Each one
+ * is frozen by a unit test (`ssh.test.ts`), like `buildRemoteCommand`.
+ *
+ * The BUILT-IN host never goes through this file: its argv is frozen by
+ * `builtin-freeze.test.ts` and keeps the historical `ControlMaster=auto` shape.
+ */
+
+import { createHash } from 'node:crypto';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { shellQuote } from '../orchestrator/agent-process.js';
+
+/**
+ * The mux socket path for a host. Keyed by HOST ID, not by target: two hosts
+ * with the same target but different keys must not share a master (§4.4).
+ *
+ * A Unix socket path is limited to ~104–108 bytes (Lot 0). `<dataDir>/s/<id>.sock`
+ * is used when it fits in 100; otherwise a per-instance dir under the OS tmp
+ * dir, named after a hash of `dataDir` so two instances never share it.
+ */
+export function controlPathFor(dataDir: string, hostId: string): string {
+  const preferred = path.join(dataDir, 's', `${hostId}.sock`);
+  if (Buffer.byteLength(preferred) <= 100) return preferred;
+  const tag = createHash('sha256').update(dataDir).digest('hex').slice(0, 10);
+  return path.join(os.tmpdir(), `swarm-os-${tag}`, `${hostId}.sock`);
+}
+
+/**
+ * Per-host `known_hosts` under `<dataDir>/ssh/` (§4.1): persisted across
+ * container recreates (it is under the data volume), and one file per host so
+ * a host's key change never touches the others.
+ */
+export function knownHostsPathFor(dataDir: string, hostId: string): string {
+  return path.join(dataDir, 'ssh', `known_hosts.${hostId}`);
+}
+
+/**
+ * Default remote ports of the two reverse forwards: a stable pair derived from
+ * the instance name and the host id, in [20000, 39999]. Two instances using the
+ * same host account get different ports by default — without it the second
+ * master would fail with "remote port forwarding failed" forever. Even, odd:
+ * `mcp`, `hook`.
+ */
+export function deriveRemotePorts(instanceName: string, hostId: string): { mcp: number; hook: number } {
+  const h = createHash('sha256').update(`${instanceName}\0${hostId}`).digest();
+  const slot = h.readUInt32BE(0) % 10_000;
+  const mcp = 20_000 + slot * 2;
+  return { mcp, hook: mcp + 1 };
+}
+
+/** What the ssh builders need to know about a user-defined host. */
+export interface SshEndpoint {
+  target: string;
+  keyPath: string;
+  port: number;
+  controlPath: string;
+  knownHostsPath: string;
+}
+
+/** Options common to the master and its clients. */
+function commonOpts(ep: SshEndpoint): string[] {
+  return [
+    '-o', 'StrictHostKeyChecking=accept-new',
+    '-o', `UserKnownHostsFile=${ep.knownHostsPath}`,
+    // Never prompt: a password / passphrase prompt inside a server process
+    // waits forever on a stdin nobody writes to.
+    '-o', 'BatchMode=yes',
+    '-i', ep.keyPath,
+    '-p', String(ep.port),
+  ];
+}
+
+/**
+ * The explicit, supervised mux master (§4.4, Lot 0 item 2):
+ *
+ *  - `-M -N -f`: master, no remote command, background once connected. With
+ *    `ExitOnForwardFailure=yes`, `-f` waits for EVERY remote forward to be
+ *    confirmed before forking — so "the command exited 0" means "both tunnels
+ *    are bound by us". Without it (today's built-in `ExitOnForwardFailure=no`)
+ *    a collision leaves a master with no forward and exit 0: the silent bug.
+ *  - two `-R` bound to the host's LOOPBACK only: MCP and the hook-only listener.
+ *    The main API port is never forwarded.
+ *  - `ServerAliveInterval=15` × 3: the server notices a dead link in ~45 s.
+ */
+export function buildMasterArgs(
+  ep: SshEndpoint,
+  forwards: { remoteMcp: number; localMcp: number; remoteHook: number; localHook: number },
+): string[] {
+  return [
+    '-M', '-N', '-f',
+    '-o', 'ControlMaster=yes',
+    '-o', `ControlPath=${ep.controlPath}`,
+    '-o', 'ExitOnForwardFailure=yes',
+    '-o', 'ServerAliveInterval=15',
+    '-o', 'ServerAliveCountMax=3',
+    '-o', 'ConnectTimeout=10',
+    ...commonOpts(ep),
+    '-R', `127.0.0.1:${forwards.remoteMcp}:127.0.0.1:${forwards.localMcp}`,
+    '-R', `127.0.0.1:${forwards.remoteHook}:127.0.0.1:${forwards.localHook}`,
+    ep.target,
+  ];
+}
+
+/** `ssh -O <op>` against the master socket (`check` | `exit`). */
+export function buildMasterControlArgs(ep: SshEndpoint, op: 'check' | 'exit'): string[] {
+  return ['-o', `ControlPath=${ep.controlPath}`, '-O', op, ep.target];
+}
+
+/**
+ * Prefix of every CLIENT of the master — agent PTYs, transcript readers, the
+ * host prepare / kill scripts. Ends with `<target> --`; the caller appends the
+ * remote command.
+ *
+ *  - `ControlMaster=no`: a client never becomes a master by accident (with
+ *    `auto`, whichever ssh connected first owned the tunnel — and took it down
+ *    when it exited).
+ *  - NO `-R`, ever: a client's forward lands on the master and outlives the
+ *    client (Lot 0).
+ *  - `ProxyCommand=false`: when the master is gone, ssh would otherwise fall
+ *    back to a DIRECT connection — an agent that runs, but with no tunnel, so
+ *    no MCP and no hooks, and nothing says so. With a proxy that fails, the
+ *    mux socket is the only way in: no master ⇒ exit 255 ⇒ `transport-lost`.
+ *    The mux client is tried before any proxy is spawned, so a live master is
+ *    unaffected.
+ */
+export function buildMuxClientArgs(ep: SshEndpoint, opts: { tty?: boolean } = {}): string[] {
+  return [
+    ...(opts.tty ? ['-tt'] : []),
+    '-o', 'ControlMaster=no',
+    '-o', `ControlPath=${ep.controlPath}`,
+    '-o', 'ProxyCommand=false',
+    ...commonOpts(ep),
+    ep.target,
+    '--',
+  ];
+}
+
+/**
+ * Host-side path of a session's pid file (§4.7). Under `runtime/pids/` of the
+ * export, NOT in the per-session config dir: codex and gemini homes are deleted
+ * on exit, and the kill script must still find the pid of a session whose
+ * server-side state is already gone.
+ */
+export function remotePidFile(hostRoot: string, sessionId: string): string {
+  return path.posix.join(hostRoot, 'runtime', 'pids', sessionId);
+}
+
+/** Env var every agent on a remote host carries; its value is the session id (§4.7). */
+export const SESSION_MARKER_ENV = 'SWARM_OS_SESSION_ID';
+
+/**
+ * Shared `~/.claude` entries that are DIRECTORIES — the ones a fresh account
+ * lacks. The per-session config dir symlinks to them; a dangling `projects`
+ * link makes the `SessionStart` hook fail and claude writes NO transcript,
+ * silently (Lot 0 item 3).
+ */
+export function claudeSharedDirs(entries: readonly string[]): string[] {
+  return entries.filter((e) => !e.includes('.'));
+}
+
+/** Markers framing the seed in the prepare script's stdout. */
+export const SEED_BEGIN = '__SWARM_OS_SEED_BEGIN__';
+export const SEED_END = '__SWARM_OS_SEED_END__';
+export const PREPARE_OK = '__SWARM_OS_PREPARE_OK__';
+
+/**
+ * The ONE round trip run on a host before spawning on it (§4.3), as the agent
+ * account, through the master:
+ *
+ *  1. `mkdir -p` the shared `~/.claude` subdirs and `runtime/pids` — on the
+ *     HOST, never through the mount (Lot 0: a write through a vanished soft
+ *     mount blocks the event loop 15 s);
+ *  2. print the host's `~/.claude.json` between markers — the trust seed must
+ *     carry THAT account's userID / onboarding, not the server's;
+ *  3. print `PREPARE_OK` last, so a truncated output is never mistaken for a
+ *     good one.
+ *
+ * Returns the script body; it runs as `hostExec(host, ['bash', '-c', script])`.
+ */
+export function buildHostPrepareScript(opts: {
+  claudeDir: string;
+  sharedDirs: readonly string[];
+  hostRoot: string;
+}): string {
+  const dirs = [
+    ...opts.sharedDirs.map((d) => path.posix.join(opts.claudeDir, d)),
+    path.posix.join(opts.hostRoot, 'runtime', 'pids'),
+  ];
+  const seed = `${opts.claudeDir}.json`;
+  return (
+    `mkdir -p ${dirs.map(shellQuote).join(' ')} && ` +
+    `echo ${SEED_BEGIN} && { cat ${shellQuote(seed)} 2>/dev/null || true; } && echo && ` +
+    `echo ${SEED_END} && echo ${PREPARE_OK}`
+  );
+}
+
+/** The seed JSON out of the prepare script's stdout, or `null` when absent/invalid. */
+export function parsePrepareOutput(stdout: string): { ok: boolean; seed: Record<string, unknown> | null } {
+  const ok = stdout.includes(PREPARE_OK);
+  const b = stdout.indexOf(SEED_BEGIN);
+  const e = stdout.indexOf(SEED_END);
+  if (b < 0 || e < 0 || e < b) return { ok, seed: null };
+  const body = stdout.slice(b + SEED_BEGIN.length, e).trim();
+  if (body.length === 0) return { ok, seed: null };
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { ok, seed: parsed as Record<string, unknown> };
+    }
+  } catch {
+    /* fall through */
+  }
+  return { ok, seed: null };
+}
+
+/**
+ * The orphan kill run on the host before a session is resumed there (§4.7).
+ *
+ * After a network blip the remote CLI and its tool subprocesses keep running;
+ * resuming without this would put a SECOND agent on the same cwd and
+ * transcript. A session kill is not enough (Lot 0): claude's Bash tool runs each
+ * command in its own session and detached children are reparented to pid 1.
+ * What every descendant does share is the per-session env marker
+ * (`SWARM_OS_SESSION_ID=<id>`), so:
+ *
+ *  1. SIGTERM the recorded pid — only if its start time (field 22 of
+ *     `/proc/<pid>/stat`) still matches the pid file: a reused pid is someone
+ *     else's process;
+ *  2. after a grace, SIGKILL every process of this user whose environ holds
+ *     the EXACT marker entry (`grep -qxF` on the NUL-split environ);
+ *  3. print how many remain, and drop the pid file.
+ *
+ * The script's own processes do not carry the marker (it arrives on a fresh ssh
+ * channel), so it never kills itself. Returns the script body, run as
+ * `hostExec(host, ['bash', '-c', script])`.
+ */
+export function buildOrphanKillScript(opts: {
+  pidFile: string;
+  sessionId: string;
+  graceS?: number;
+}): string {
+  const grace = opts.graceS ?? 3;
+  const marker = `${SESSION_MARKER_ENV}=${opts.sessionId}`;
+  return [
+    `F=${shellQuote(opts.pidFile)}`,
+    `M=${shellQuote(marker)}`,
+    `if [ -r "$F" ]; then read P S < "$F"; ` +
+      `C=$(cut -d" " -f22 /proc/$P/stat 2>/dev/null); ` +
+      `if [ -n "$P" ] && [ -n "$C" ] && [ "$C" = "$S" ]; then kill -TERM "$P" 2>/dev/null; fi; fi`,
+    `mark() { for p in $(pgrep -u "$(id -u)"); do ` +
+      `tr "\\0" "\\n" < /proc/$p/environ 2>/dev/null | grep -qxF "$M" && echo "$p"; done; }`,
+    `L=$(mark); if [ -n "$L" ]; then sleep ${grace}; L=$(mark); [ -n "$L" ] && kill -KILL $L 2>/dev/null; sleep 0.5; fi`,
+    `echo "remaining=$(mark | wc -l)"`,
+    `rm -f "$F"`,
+  ].join('; ');
+}
+
+/** `remaining=<n>` out of the kill script's stdout, or `null`. */
+export function parseOrphanKillOutput(stdout: string): number | null {
+  const m = /remaining=(\d+)/.exec(stdout);
+  return m ? Number(m[1]) : null;
+}

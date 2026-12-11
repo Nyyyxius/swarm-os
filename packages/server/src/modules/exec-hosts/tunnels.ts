@@ -1,0 +1,457 @@
+/**
+ * Per-host runtime services for USER-DEFINED exec hosts
+ * (docs/internal/plans/plan_exec_hosts.md §4.3, §4.4, §4.7):
+ *
+ *  - the explicit, supervised mux master (one per host, keyed by host id);
+ *  - the host "prepare" round trip before a spawn (shared `~/.claude` dirs,
+ *    trust seed) — Lot 2's light health check;
+ *  - the orphan kill before a resume.
+ *
+ * Everything here is ASYNC and runs BEFORE the (synchronous) `Session`
+ * construction: callers `await ensureReady(host)` and only then build the
+ * session, which itself only checks the cached health (`assertUsable`). That
+ * split is what keeps the spawn path free of blocking I/O on a host that may be
+ * gone.
+ *
+ * The built-in host never reaches this file.
+ */
+
+import { spawn, type ChildProcess } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import type { Config } from '../../config.js';
+import { withModule } from '../../logger.js';
+import { hostExec, type HostExecResult } from '../orchestrator/ssh-exec.js';
+import { CLAUDE_SHARED_ENTRIES } from '../providers/claude.js';
+import { writeSessionFile } from '../providers/session-config.js';
+import {
+  ExecHostUnavailableError,
+  isRemoteExecHost,
+  sshEndpointOf,
+  type ExecHost,
+  type ExecHostRegistry,
+  type RemoteExecHost,
+} from './index.js';
+import {
+  buildHostPrepareScript,
+  buildMasterArgs,
+  buildMasterControlArgs,
+  buildOrphanKillScript,
+  claudeSharedDirs,
+  parseOrphanKillOutput,
+  parsePrepareOutput,
+  remotePidFile,
+} from './ssh.js';
+
+const log = withModule('exec-hosts.tunnels');
+
+/** How long a successful prepare round trip is trusted before the next spawn redoes it. */
+export const PREPARE_TTL_MS = 60_000;
+/** Supervision poll of each started master (`ssh -O check`, a local socket call). */
+export const MASTER_POLL_MS = 15_000;
+/**
+ * Backoff between master attempts while the host still holds the OLD forwards
+ * (after a blip sshd keeps them until it notices the dead connection — ~80 s
+ * with `ClientAliveInterval 15`, Lot 0). "Port in use" is the normal state
+ * there, not an error to surface at once.
+ */
+const PORT_IN_USE_BACKOFF_MS = [2_000, 4_000, 8_000, 15_000, 20_000, 30_000];
+
+/** Something that serves the hook-only loopback listener and knows its port. */
+export interface HookListenerPort {
+  ensureStarted(): Promise<number>;
+}
+
+export type MasterSpawn = (args: string[], stderrFd: number) => ChildProcess;
+export type TunnelHostExec = (
+  host: ExecHost,
+  input: { argv: string[]; timeoutMs?: number; maxOutputBytes?: number },
+) => Promise<HostExecResult>;
+
+export interface HostTunnelsDeps {
+  /** Lazily-bound hook listener (`http/hook-listener.ts`). */
+  hookListener?: HookListenerPort;
+  /** Test seams. */
+  spawnMaster?: MasterSpawn;
+  runSsh?: (args: string[], timeoutMs: number) => Promise<{ code: number | null; stderr: string }>;
+  hostExec?: TunnelHostExec;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+interface HostState {
+  /** A master THIS process started and has not seen die. */
+  masterUp: boolean;
+  /** At least one master attempt made by this process (stale-socket policy). */
+  touched: boolean;
+  preparedAt: number;
+  inflight: Promise<void> | null;
+}
+
+/** Classify a failed master start from its stderr. */
+export function classifyMasterFailure(stderr: string): 'port-in-use' | 'auth' | 'unreachable' {
+  if (/remote port forwarding failed|port forwarding failed/i.test(stderr)) return 'port-in-use';
+  if (/permission denied|host key verification failed/i.test(stderr)) return 'auth';
+  return 'unreachable';
+}
+
+function defaultRunSsh(args: string[], timeoutMs: number): Promise<{ code: number | null; stderr: string }> {
+  return new Promise((resolve) => {
+    let stderr = '';
+    let done = false;
+    const p = spawn('ssh', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    const t = setTimeout(() => {
+      try {
+        p.kill('SIGKILL');
+      } catch {
+        /* gone */
+      }
+    }, timeoutMs);
+    t.unref?.();
+    p.stderr?.on('data', (d: Buffer) => {
+      if (stderr.length < 4096) stderr += d.toString('utf8');
+    });
+    const finish = (code: number | null): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      resolve({ code, stderr });
+    };
+    p.on('error', (err) => {
+      stderr += err.message;
+      finish(null);
+    });
+    p.on('close', (code) => finish(code));
+  });
+}
+
+export class HostTunnels {
+  private readonly _state = new Map<string, HostState>();
+  private _poll: NodeJS.Timeout | null = null;
+  private readonly _spawnMaster: MasterSpawn;
+  private readonly _runSsh: NonNullable<HostTunnelsDeps['runSsh']>;
+  private readonly _hostExec: TunnelHostExec;
+  private readonly _sleep: (ms: number) => Promise<void>;
+  private _hookListener: HookListenerPort | null;
+
+  constructor(
+    private readonly registry: ExecHostRegistry,
+    private readonly config: Config,
+    deps: HostTunnelsDeps = {},
+  ) {
+    this._hookListener = deps.hookListener ?? null;
+    // `-f` forks once both forwards are confirmed; the PARENT exits, the daemon
+    // keeps the inherited stderr fd. A file (not a pipe) as stderr is what
+    // makes `exit` meaningful and keeps the daemon from blocking on a pipe
+    // nobody reads.
+    this._spawnMaster =
+      deps.spawnMaster ??
+      ((args, fd) => spawn('ssh', args, { stdio: ['ignore', 'ignore', fd], detached: false }));
+    this._runSsh = deps.runSsh ?? defaultRunSsh;
+    this._hostExec = deps.hostExec ?? ((h, i) => hostExec(h, i));
+    this._sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms).unref?.()));
+  }
+
+  /** Wire the hook listener once the HTTP layer has built its handler. */
+  setHookListener(l: HookListenerPort): void {
+    this._hookListener = l;
+  }
+
+  private _st(id: string): HostState {
+    let s = this._state.get(id);
+    if (!s) {
+      s = { masterUp: false, touched: false, preparedAt: 0, inflight: null };
+      this._state.set(id, s);
+    }
+    return s;
+  }
+
+  /**
+   * Make `host` usable for a spawn: master up (re-created if it died), and the
+   * prepare round trip done within the last `PREPARE_TTL_MS`. Sets the host's
+   * health to `ok`, or to `down` with a reason and throws
+   * `ExecHostUnavailableError`. No-op for the built-in host.
+   *
+   * Concurrent callers for one host share one attempt.
+   */
+  async ensureReady(host: ExecHost, opts: { budgetMs?: number; force?: boolean } = {}): Promise<void> {
+    if (!isRemoteExecHost(host)) return;
+    if (!host.enabled) throw new ExecHostUnavailableError(host.id, 'exec host is disabled');
+    const st = this._st(host.id);
+    if (st.inflight) return st.inflight;
+    const run = this._ensureReady(host, st, opts).finally(() => {
+      st.inflight = null;
+    });
+    st.inflight = run;
+    return run;
+  }
+
+  private async _ensureReady(
+    host: RemoteExecHost,
+    st: HostState,
+    opts: { budgetMs?: number; force?: boolean },
+  ): Promise<void> {
+    try {
+      await this._ensureMaster(host, st, opts.budgetMs ?? 20_000);
+      const fresh = Date.now() - st.preparedAt < PREPARE_TTL_MS;
+      if (!fresh || opts.force) {
+        await this._prepare(host);
+        st.preparedAt = Date.now();
+      }
+      this.registry.setHealth(host.id, 'ok');
+      this._armPoll();
+    } catch (err) {
+      const reason =
+        err instanceof ExecHostUnavailableError
+          ? err.reason
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      this.registry.setHealth(host.id, 'down', reason);
+      st.preparedAt = 0;
+      throw err instanceof ExecHostUnavailableError ? err : new ExecHostUnavailableError(host.id, reason);
+    }
+  }
+
+  /** `ssh -O check` — true iff a master answers on the host's socket. */
+  async checkMaster(host: RemoteExecHost): Promise<boolean> {
+    const r = await this._runSsh(buildMasterControlArgs(sshEndpointOf(host), 'check'), 5_000);
+    return r.code === 0;
+  }
+
+  private async _ensureMaster(host: RemoteExecHost, st: HostState, budgetMs: number): Promise<void> {
+    const ep = sshEndpointOf(host);
+    if (st.masterUp && (await this.checkMaster(host))) return;
+    st.masterUp = false;
+    // A master this process did not start (a previous server run, a hand-made
+    // one) may carry forwards to ports we no longer listen on: replace it. A
+    // socket nobody answers on is stale (master killed) and would make the new
+    // master print "already exists, disabling multiplexing" and run as a plain
+    // connection — unlink it (Lot 0).
+    if (!st.touched) {
+      await this._runSsh(buildMasterControlArgs(ep, 'exit'), 5_000);
+    }
+    st.touched = true;
+    try {
+      fs.rmSync(ep.controlPath, { force: true });
+    } catch {
+      /* not there */
+    }
+    fs.mkdirSync(path.dirname(ep.controlPath), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.dirname(ep.knownHostsPath), { recursive: true, mode: 0o700 });
+
+    const listener = this._hookListener;
+    if (!listener) {
+      throw new ExecHostUnavailableError(host.id, 'tunnel-down: hook listener not wired');
+    }
+    const localHook = await listener.ensureStarted();
+    const args = buildMasterArgs(ep, {
+      remoteMcp: host.remote.remotePorts.mcp,
+      localMcp: this.config.mcpPort,
+      remoteHook: host.remote.remotePorts.hook,
+      localHook,
+    });
+
+    const deadline = Date.now() + budgetMs;
+    for (let attempt = 0; ; attempt++) {
+      const started = Date.now();
+      const res = await this._startMasterOnce(host, args);
+      if (res.code === 0) {
+        st.masterUp = true;
+        log.info({
+          event: 'exec_host.master_up',
+          hostId: host.id,
+          attempt,
+          ms: Date.now() - started,
+          remotePorts: host.remote.remotePorts,
+        });
+        return;
+      }
+      const kind = classifyMasterFailure(res.stderr);
+      log.warn({
+        event: 'exec_host.master_failed',
+        hostId: host.id,
+        attempt,
+        kind,
+        code: res.code,
+        stderr: res.stderr.trim().slice(0, 300),
+      });
+      if (kind !== 'port-in-use') {
+        throw new ExecHostUnavailableError(
+          host.id,
+          `${kind === 'auth' ? 'auth' : 'unreachable'}: ${res.stderr.trim().split('\n').pop() ?? `ssh exit ${res.code}`}`,
+        );
+      }
+      const wait = PORT_IN_USE_BACKOFF_MS[Math.min(attempt, PORT_IN_USE_BACKOFF_MS.length - 1)] as number;
+      if (Date.now() + wait > deadline) {
+        throw new ExecHostUnavailableError(host.id, 'tunnel-down: port in use');
+      }
+      await this._sleep(wait);
+    }
+  }
+
+  private _startMasterOnce(host: RemoteExecHost, args: string[]): Promise<{ code: number | null; stderr: string }> {
+    const logFile = `${host.remote.controlPath}.log`;
+    let fd: number;
+    try {
+      fd = fs.openSync(logFile, 'w', 0o600);
+    } catch (err) {
+      return Promise.resolve({ code: null, stderr: `cannot open ${logFile}: ${(err as Error).message}` });
+    }
+    return new Promise((resolve) => {
+      let child: ChildProcess;
+      const finish = (code: number | null, extra = ''): void => {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          /* closed */
+        }
+        let stderr = extra;
+        try {
+          stderr += fs.readFileSync(logFile, 'utf8').slice(0, 4096);
+        } catch {
+          /* best-effort */
+        }
+        resolve({ code, stderr });
+      };
+      try {
+        child = this._spawnMaster(args, fd);
+      } catch (err) {
+        finish(null, err instanceof Error ? err.message : String(err));
+        return;
+      }
+      // Bounded: ConnectTimeout=10 covers the TCP connect, not a stalled auth.
+      const t = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* gone */
+        }
+      }, 30_000);
+      t.unref?.();
+      child.on('error', (err) => {
+        clearTimeout(t);
+        finish(null, err.message);
+      });
+      // `exit`, not `close`: the forked daemon still holds the fd.
+      child.on('exit', (code) => {
+        clearTimeout(t);
+        finish(code);
+      });
+    });
+  }
+
+  /**
+   * The prepare round trip (§4.3): mkdir the shared `~/.claude` dirs and the
+   * pid dir on the host, fetch its `~/.claude.json`, and write the trust seed
+   * under the mount with `hasCompletedOnboarding` FORCED (a fresh account's
+   * file lacks it and the session stops on the onboarding dialog — Lot 0).
+   */
+  private async _prepare(host: RemoteExecHost): Promise<void> {
+    const claudeDir = host.dirs.claude ?? path.posix.join(host.remote.home, '.claude');
+    const script = buildHostPrepareScript({
+      claudeDir,
+      sharedDirs: claudeSharedDirs(CLAUDE_SHARED_ENTRIES),
+      hostRoot: host.remote.hostRoot,
+    });
+    const res = await this._hostExec(host, {
+      argv: ['bash', '-c', script],
+      timeoutMs: 15_000,
+      maxOutputBytes: 2 * 1024 * 1024,
+    });
+    const parsed = parsePrepareOutput(res.stdout);
+    if (res.timedOut || res.code !== 0 || !parsed.ok) {
+      const why = res.timedOut ? 'timed out' : `exit ${res.code}: ${res.stderr.trim().slice(0, 200)}`;
+      throw new ExecHostUnavailableError(host.id, `unreachable: prepare ${why}`);
+    }
+    const seed = { ...(parsed.seed ?? {}), hasCompletedOnboarding: true };
+    const seedPath = host.runtime.claudeJsonSource;
+    if (seedPath) {
+      // Through the mount: the health is not `ok` yet at this point, but the
+      // master just answered, so the host is up. A mount that is down while
+      // ssh is up is Lot 3's marker check; here it costs one bounded EIO.
+      fs.mkdirSync(path.dirname(seedPath), { recursive: true, mode: 0o700 });
+      writeSessionFile(seedPath, JSON.stringify(seed, null, 2));
+    }
+    log.info({ event: 'exec_host.prepared', hostId: host.id, seed: parsed.seed !== null });
+  }
+
+  /**
+   * Kill whatever survives of session `sessionId` on `host` (§4.7) — run before
+   * resuming it there. Resolves with the number of marked processes left
+   * (`0` = clean), or `null` when the script could not report.
+   */
+  async killOrphans(host: ExecHost, sessionId: string): Promise<number | null> {
+    if (!isRemoteExecHost(host)) return 0;
+    const script = buildOrphanKillScript({
+      pidFile: remotePidFile(host.remote.hostRoot, sessionId),
+      sessionId,
+    });
+    const res = await this._hostExec(host, { argv: ['bash', '-c', script], timeoutMs: 20_000 });
+    const remaining = parseOrphanKillOutput(res.stdout);
+    log.info({
+      event: 'exec_host.orphan_kill',
+      hostId: host.id,
+      sessionId,
+      code: res.code,
+      remaining,
+    });
+    return remaining;
+  }
+
+  /**
+   * The host-health signal of a session that lost its transport (ssh exit 255):
+   * mark the host `down` at once, BEFORE the session's exit path touches the
+   * mount (cleanup of its env file / mcp.json), and drop the master flag so
+   * the next `ensureReady` re-checks it.
+   */
+  noteTransportLost(hostId: string): void {
+    const st = this._st(hostId);
+    st.masterUp = false;
+    st.preparedAt = 0;
+    this.registry.setHealth(hostId, 'down', 'transport-lost');
+  }
+
+  private _armPoll(): void {
+    if (this._poll) return;
+    this._poll = setInterval(() => {
+      void this._pollOnce();
+    }, MASTER_POLL_MS);
+    this._poll.unref?.();
+  }
+
+  /** Supervision: a started master that stopped answering marks its host `down`. */
+  async _pollOnce(): Promise<void> {
+    for (const host of this.registry.listRemote()) {
+      const st = this._state.get(host.id);
+      if (!st?.masterUp || st.inflight) continue;
+      let alive = false;
+      try {
+        alive = await this.checkMaster(host);
+      } catch {
+        alive = false;
+      }
+      if (!alive) {
+        st.masterUp = false;
+        st.preparedAt = 0;
+        this.registry.setHealth(host.id, 'down', 'tunnel-down: master exited');
+        log.warn({ event: 'exec_host.master_lost', hostId: host.id });
+      }
+    }
+  }
+
+  /** Shutdown: close every master this process started. Best-effort. */
+  async stopAll(): Promise<void> {
+    if (this._poll) {
+      clearInterval(this._poll);
+      this._poll = null;
+    }
+    await Promise.all(
+      this.registry.listRemote().map(async (host) => {
+        const st = this._state.get(host.id);
+        if (!st?.touched) return;
+        st.masterUp = false;
+        await this._runSsh(buildMasterControlArgs(sshEndpointOf(host), 'exit'), 5_000);
+      }),
+    );
+  }
+}

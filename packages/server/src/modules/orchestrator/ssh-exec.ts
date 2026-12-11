@@ -45,9 +45,12 @@ import type { Config } from '../../config.js';
 import { shellQuote } from './agent-process.js';
 import {
   builtinExecHost,
+  isRemoteExecHost,
+  sshEndpointOf,
   translatePathForHost,
   type ExecHost,
 } from '../exec-hosts/index.js';
+import { buildMuxClientArgs } from '../exec-hosts/ssh.js';
 
 /** Default per-call wall-clock timeout when the caller omits `timeoutMs`. */
 export const HOST_EXEC_DEFAULT_TIMEOUT_MS = 30_000;
@@ -99,11 +102,14 @@ export interface HostExecDeps {
  */
 export function buildSshBaseArgs(host: ExecHost): string[] {
   if (!host.ssh) throw new Error(`exec host '${host.id}' has no ssh endpoint (sshTarget is null)`);
+  // A user-defined host: a plain CLIENT of its explicit, supervised master
+  // (`exec-hosts/tunnels.ts`) — `ControlMaster=no`, socket keyed by host id, no
+  // forward, no fallback to a direct connection.
+  if (isRemoteExecHost(host)) return buildMuxClientArgs(sshEndpointOf(host));
   const ssh = host.ssh;
-  // Keyed by TARGET, exactly as `SshAgentProcess` keys it, so a host exec and
-  // an agent PTY share one master. Keying by host id (two hosts, same target,
-  // different key must not share a master — plan §4.4) changes the socket path,
-  // hence the argv; it lands with the explicit master in Lot 2.
+  // Built-in host: keyed by TARGET, exactly as `SshAgentProcess` keys it, so a
+  // host exec and an agent PTY share one master. Kept as is — frozen by
+  // `builtin-freeze.test.ts`; user-defined hosts take the branch above.
   const muxKey = ssh.target.replace(/[^a-zA-Z0-9]/g, '_');
   return [
     '-o', 'StrictHostKeyChecking=accept-new',

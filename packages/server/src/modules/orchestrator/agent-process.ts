@@ -103,6 +103,21 @@ export interface SshAgentOptions {
    * only (plan §14). Set to 0 / omit to skip the reverse forward.
    */
   reverseTunnelPort?: number;
+  /**
+   * Full ssh option prefix, ending with `<target> --`, REPLACING the built-in
+   * block below (`-tt`, `ControlMaster=auto`, `-R` …). Set for a user-defined
+   * exec host, whose sessions are plain clients of an explicit master
+   * (`exec-hosts/ssh.ts#buildMuxClientArgs`); `sshTarget` / `sshKey` /
+   * `sshPort` / `reverseTunnelPort` are then ignored. Absent ⇒ the historical
+   * argv, byte for byte (built-in host, frozen by `builtin-freeze.test.ts`).
+   */
+  sshPrefixArgs?: readonly string[];
+  /**
+   * HOST path where the remote shell records `$$` and its start time before
+   * exec'ing the agent (plan §4.7) — what the orphan kill reads after a blip.
+   * Absent ⇒ no such clause (built-in host).
+   */
+  pidFile?: string;
 }
 
 /**
@@ -129,6 +144,17 @@ export function buildRemoteCommand(opts: {
   remoteEnvFile?: string | undefined;
   remoteCommand: string;
   args: readonly string[];
+  /**
+   * Host path of the pid file (plan §4.7). The login shell writes
+   * `<$$> <start time>` there right before `exec`: `exec` keeps the pid and the
+   * start time (field 22 of `/proc/$$/stat`), so the line names the AGENT, and
+   * the start time lets the orphan kill tell it from a later process that
+   * reused the pid. Best-effort (`2>/dev/null;`, not `&&`): a missing pid file
+   * costs the targeted SIGTERM, never the spawn — the environ-marker sweep
+   * still finds the agent. Absent ⇒ the clause disappears and the string is
+   * byte for byte the historical one.
+   */
+  pidFile?: string | undefined;
 }): string {
   const envParts: string[] = [];
   for (const [k, v] of Object.entries(opts.remoteEnv ?? {})) {
@@ -139,7 +165,10 @@ export function buildRemoteCommand(opts: {
   const sourcePrefix = opts.remoteEnvFile
     ? `set -a && . ${shellQuote(opts.remoteEnvFile)} && set +a && `
     : '';
-  const inner = `cd ${shellQuote(opts.remoteCwd)} && ${sourcePrefix}exec ${envPrefix}${remoteArgv}`;
+  const pidPrefix = opts.pidFile
+    ? `{ echo "$$ $(cut -d' ' -f22 /proc/$$/stat)" > ${shellQuote(opts.pidFile)}; } 2>/dev/null; `
+    : '';
+  const inner = `cd ${shellQuote(opts.remoteCwd)} && ${pidPrefix}${sourcePrefix}exec ${envPrefix}${remoteArgv}`;
   return `bash -lc ${shellQuote(inner)}`;
 }
 
@@ -165,7 +194,7 @@ export class SshAgentProcess implements AgentProcess {
   private exited = false;
 
   constructor(opts: SshAgentOptions) {
-    const sshArgs: string[] = [
+    const sshArgs: string[] = opts.sshPrefixArgs ? [...opts.sshPrefixArgs] : [
       '-tt',
       '-o', 'StrictHostKeyChecking=accept-new',
       '-o', 'UserKnownHostsFile=/tmp/swarm-os-known-hosts',
@@ -187,10 +216,12 @@ export class SshAgentProcess implements AgentProcess {
       '-i', opts.sshKey,
       '-p', String(opts.sshPort ?? 22),
     ];
-    if (opts.reverseTunnelPort && opts.reverseTunnelPort > 0) {
-      sshArgs.push('-R', `${opts.reverseTunnelPort}:127.0.0.1:${opts.reverseTunnelPort}`);
+    if (!opts.sshPrefixArgs) {
+      if (opts.reverseTunnelPort && opts.reverseTunnelPort > 0) {
+        sshArgs.push('-R', `${opts.reverseTunnelPort}:127.0.0.1:${opts.reverseTunnelPort}`);
+      }
+      sshArgs.push(opts.sshTarget, '--');
     }
-    sshArgs.push(opts.sshTarget, '--');
 
     // The remote command — see `buildRemoteCommand` for the shape and why each
     // piece is there.
@@ -201,6 +232,7 @@ export class SshAgentProcess implements AgentProcess {
         remoteEnvFile: opts.remoteEnvFile,
         remoteCommand: opts.remoteCommand,
         args: opts.args,
+        pidFile: opts.pidFile,
       }),
     );
 

@@ -14,20 +14,30 @@
  * (`runtime`), and the URLs the agent calls back on (hook, MCP). A `Session`
  * carries ITS host; nothing per-session reads the global transport any more.
  *
- * Lot 1 (this file): the registry holds exactly ONE host, `builtin`, synthesised
- * from the env config — kind `local` or `ssh` exactly as `SWARM_OS_AGENT_TRANSPORT`
- * says. Every value below is the value the old code read from `Config` at the
- * same place, so an existing deployment sees no change (frozen byte for byte by
- * `builtin-freeze.test.ts`). Extra hosts (a file, `<dataDir>/exec-hosts.json`)
- * arrive in Lot 2.
+ * The built-in host, `builtin`, is synthesised from the env config — kind
+ * `local` or `ssh` exactly as `SWARM_OS_AGENT_TRANSPORT` says. Every value is
+ * the value the old code read from `Config` at the same place, so an existing
+ * deployment sees no change (frozen byte for byte by `builtin-freeze.test.ts`).
+ *
+ * Lot 2: USER-DEFINED hosts come from `<dataDir>/exec-hosts.json` (`file.ts`),
+ * always kind `ssh`, each with its own export mounted on the server (`remote`),
+ * an explicit mux master (`tunnels.ts`) and its own hook token.
  *
  * Instance-level work that is NOT about an agent (the update runner, boot
  * `initRuntime`, `improve-via-ssh`, plugin `host-exec` jobs) stays on the
  * built-in host and says so explicitly with `builtinExecHost(config)`.
  */
 
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import * as path from 'node:path';
 import type { AgentTransport, Config } from '../../config.js';
+import { ExecHostsFile, EXEC_HOSTS_FILENAME, type ExecHostDefinition } from './file.js';
+import {
+  controlPathFor,
+  deriveRemotePorts,
+  knownHostsPathFor,
+  type SshEndpoint,
+} from './ssh.js';
 import { toHostPath } from '../orchestrator/path-translate.js';
 import { IDENTITY_PATH_MAPPER, type AgentPathMapper } from '../providers/types.js';
 
@@ -131,6 +141,132 @@ export interface ExecHost {
   readonly enabled: boolean;
   /** Cap on live sessions on this host; `null` = no cap (Lot 3). */
   readonly maxAgents: number | null;
+  /**
+   * Present iff this is a USER-DEFINED host (`exec-hosts.json`, Lot 2): the
+   * export it shares with the server, its explicit mux master and its own hook
+   * token. Absent on the built-in host, whose argv and files stay frozen.
+   */
+  readonly remote?: ExecHostRemote;
+}
+
+/**
+ * What a user-defined host has and the built-in one does not (plan §4.2–§4.5).
+ */
+export interface ExecHostRemote {
+  /** Server-side mount point of the host's export. */
+  readonly mount: string;
+  /** The same directory on the host. */
+  readonly hostRoot: string;
+  /** Home of the agent account on the host. */
+  readonly home: string;
+  /** Explicit mux master socket, keyed by host id (§4.4). */
+  readonly controlPath: string;
+  /** Per-host `known_hosts` under `<dataDir>/ssh/` (§4.1). */
+  readonly knownHostsPath: string;
+  /** Host-side ports of the MCP and hook reverse forwards. */
+  readonly remotePorts: { readonly mcp: number; readonly hook: number };
+  /**
+   * Bearer the agents of THIS host put in their hook commands (§4.5). The hook
+   * handler accepts an event only for a session that runs on the token's host,
+   * so a compromised host account cannot act on sessions elsewhere.
+   */
+  readonly hookToken: string;
+}
+
+/** A user-defined (remote) host — `remote` and the ssh endpoint guaranteed. */
+export type RemoteExecHost = SshExecHost & { readonly remote: ExecHostRemote };
+
+export function isRemoteExecHost(host: ExecHost | null | undefined): host is RemoteExecHost {
+  return isSshExecHost(host) && host.remote !== undefined;
+}
+
+/** The ssh endpoint of a remote host, in the shape the pure builders take. */
+export function sshEndpointOf(host: RemoteExecHost): SshEndpoint {
+  return {
+    target: host.ssh.target,
+    keyPath: host.ssh.keyPath,
+    port: host.ssh.port,
+    controlPath: host.remote.controlPath,
+    knownHostsPath: host.remote.knownHostsPath,
+  };
+}
+
+/**
+ * The hook token of a user-defined host: an HMAC of the instance hook token
+ * over the host id. Derived rather than stored so it needs no file of its own,
+ * is stable across restarts (a resumed session's settings are rewritten anyway)
+ * and is different per host — a host that leaks its token cannot impersonate
+ * another host, and cannot compute the instance token back from it.
+ */
+export function deriveHostHookToken(instanceHookToken: string, hostId: string): string {
+  return createHmac('sha256', instanceHookToken).update(`exec-host:${hostId}`).digest('hex');
+}
+
+/** The hook bearer the agents of `host` authenticate with. */
+export function hookTokenFor(host: ExecHost, config: Pick<Config, 'hookToken'>): string {
+  return host.remote?.hookToken ?? config.hookToken;
+}
+
+/**
+ * Build a user-defined host from its file definition. Pure.
+ *
+ * The export is laid out as `<root>/workspace` (the teams' trees) and
+ * `<root>/runtime` (per-session files, §4.2); both path roots map
+ * `mount/X → hostRoot/X`, so the existing ssh code path (write locally, the
+ * agent reads through the mount) serves it unchanged. The callback endpoints
+ * are the HOST-side ends of the two reverse forwards.
+ */
+export function userExecHost(def: ExecHostDefinition, config: Config): RemoteExecHost {
+  const mount = def.mount;
+  const hostRoot = def.hostRoot;
+  const ports = def.remotePorts ?? deriveRemotePorts(config.projectName ?? 'swarm-os', def.id);
+  const runtime = path.join(mount, 'runtime');
+  const host: RemoteExecHost = {
+    id: def.id,
+    kind: 'ssh',
+    ssh: { target: def.ssh.target, keyPath: def.ssh.keyPath, port: def.ssh.port ?? 22 },
+    paths: {
+      dataDir: runtime,
+      hostDataDir: path.posix.join(hostRoot, 'runtime'),
+      workspaceRoot: path.join(mount, 'workspace'),
+      hostWorkspaceRoot: path.posix.join(hostRoot, 'workspace'),
+    },
+    dirs: {
+      claude: def.dirs?.claude ?? path.posix.join(def.home, '.claude'),
+      codex: def.dirs?.codex ?? path.posix.join(def.home, '.codex'),
+      gemini: def.dirs?.gemini ?? path.posix.join(def.home, '.gemini'),
+      // opencode is not supported on a remote host (plan §1 non-goals): no dir.
+      opencode: null,
+    },
+    geminiAuthType: def.geminiAuthType ?? null,
+    runtime: {
+      // codex derives its homes from `dirname(claudeRuntimeDir)/.codex-runtime`,
+      // gemini from `<claudeRuntimeDir>/gemini-sessions`: with this root both
+      // land under `runtime/` of the export too.
+      claudeRuntimeDir: path.join(runtime, 'claude'),
+      mcpRuntimeDir: path.join(runtime, 'mcp'),
+      // The source dir is only read under the `local` transport; a remote
+      // session never copies host credentials (its symlinks point at the host's
+      // own `~/.claude`). Named for completeness, never read.
+      claudeSourceDir: path.join(runtime, 'seed', 'claude'),
+      // The trust seed fetched from the host over ssh (§4.3).
+      claudeJsonSource: path.join(runtime, 'seed', 'claude.json'),
+    },
+    hookUrl: `http://127.0.0.1:${ports.hook}`,
+    mcp: { host: '127.0.0.1', port: ports.mcp },
+    enabled: def.enabled !== false,
+    maxAgents: def.maxAgents ?? null,
+    remote: {
+      mount,
+      hostRoot,
+      home: def.home,
+      controlPath: controlPathFor(config.dataDir, def.id),
+      knownHostsPath: knownHostsPathFor(config.dataDir, def.id),
+      remotePorts: { mcp: ports.mcp, hook: ports.hook },
+      hookToken: deriveHostHookToken(config.hookToken, def.id),
+    },
+  };
+  return host;
 }
 
 /** An `ssh` host with its endpoint guaranteed present. */
@@ -260,17 +396,77 @@ export function tryBuiltinExecHost(config: Config): ExecHost | null {
 }
 
 /**
- * Every exec host this instance knows. Lot 1: only `builtin`.
+ * Which exec host a NEW session runs on: `session > team > role > builtin`
+ * (plan §3), the same precedence as the provider. Pure; validation (unknown,
+ * disabled) is `ExecHostRegistry.require`'s job. A resumed session does NOT go
+ * through this: it reuses the id persisted on its row.
+ */
+export function resolveExecHostId(layers: {
+  session?: string | null | undefined;
+  team?: string | null | undefined;
+  role?: string | null | undefined;
+}): string {
+  const pick = (v: string | null | undefined): string | null =>
+    typeof v === 'string' && v.length > 0 ? v : null;
+  return pick(layers.session) ?? pick(layers.team) ?? pick(layers.role) ?? BUILTIN_EXEC_HOST_ID;
+}
+
+/** Health of a host as far as THIS process knows (in memory, no I/O to read). */
+export type ExecHostHealthState = 'unknown' | 'ok' | 'down';
+
+export interface ExecHostHealth {
+  state: ExecHostHealthState;
+  /** Why it is not `ok` (`tunnel-down: port in use`, `unreachable: …`). */
+  reason: string | null;
+  /** Epoch ms of the last transition / check. */
+  at: number;
+}
+
+/** A host is not usable right now: fail fast instead of touching its mount (§4.2). */
+export class ExecHostUnavailableError extends Error {
+  readonly code = 'HOST_UNAVAILABLE';
+  constructor(
+    readonly hostId: string,
+    readonly reason: string,
+  ) {
+    super(`exec host '${hostId}' is unavailable: ${reason}`);
+    this.name = 'ExecHostUnavailableError';
+  }
+}
+
+/**
+ * Every exec host this instance knows: the built-in one plus the user-defined
+ * ones of `<dataDir>/exec-hosts.json` (re-read lazily on mtime change).
  *
  * The built-in host is synthesised LAZILY, on first use, not in the
  * constructor: an incomplete ssh config must fail the spawn that needs it (with
  * `ExecHostConfigError`), not the construction of every object that merely
  * holds a registry.
+ *
+ * Also the keeper of each host's in-memory HEALTH, which the fail-fast guard
+ * (`assertUsable`, `guardPath`) reads without any I/O: on a vanished soft NFS
+ * export every sync `fs` call blocks the event loop ~15 s before EIO (Lot 0),
+ * so the decision "may I touch this mount" must never itself touch it.
  */
 export class ExecHostRegistry {
   private _builtin: ExecHost | null = null;
+  private readonly _file: ExecHostsFile | null;
+  /** Built hosts, keyed by id, rebuilt when the definition object changes. */
+  private readonly _built = new Map<string, { def: ExecHostDefinition; host: RemoteExecHost }>();
+  private readonly _health = new Map<string, ExecHostHealth>();
 
-  constructor(private readonly config: Config) {}
+  constructor(
+    private readonly config: Config,
+    opts: { file?: ExecHostsFile | null } = {},
+  ) {
+    // A partial test `Config` may have no dataDir: no file then, builtin only.
+    this._file =
+      opts.file !== undefined
+        ? opts.file
+        : config.dataDir
+          ? new ExecHostsFile(path.join(config.dataDir, EXEC_HOSTS_FILENAME))
+          : null;
+  }
 
   /** The built-in host. Throws `ExecHostConfigError` when its ssh target is missing. */
   get builtin(): ExecHost {
@@ -278,9 +474,36 @@ export class ExecHostRegistry {
     return this._builtin;
   }
 
+  /** The user-defined hosts, freshly read (lazy mtime check). */
+  private _userHosts(): RemoteExecHost[] {
+    if (!this._file) return [];
+    const { hosts } = this._file.read();
+    const out: RemoteExecHost[] = [];
+    const live = new Set<string>();
+    for (const def of hosts) {
+      live.add(def.id);
+      const cached = this._built.get(def.id);
+      if (cached && cached.def === def) {
+        out.push(cached.host);
+        continue;
+      }
+      const host = userExecHost(def, this.config);
+      this._built.set(def.id, { def, host });
+      out.push(host);
+    }
+    for (const id of [...this._built.keys()]) if (!live.has(id)) this._built.delete(id);
+    return out;
+  }
+
+  /** The last error of the hosts file, or `null` (absent or valid). */
+  fileError(): string | null {
+    return this._file?.read().error ?? null;
+  }
+
   /** `undefined` for an unknown id. */
   get(id: string): ExecHost | undefined {
-    return id === BUILTIN_EXEC_HOST_ID ? this.builtin : undefined;
+    if (id === BUILTIN_EXEC_HOST_ID) return this.builtin;
+    return this._userHosts().find((h) => h.id === id);
   }
 
   /**
@@ -297,8 +520,83 @@ export class ExecHostRegistry {
   }
 
   list(): ExecHost[] {
-    return [this.builtin];
+    return [this.builtin, ...this._userHosts()];
   }
+
+  /** Only the user-defined hosts (no throw from an incomplete built-in config). */
+  listRemote(): RemoteExecHost[] {
+    return this._userHosts();
+  }
+
+  /** The id of the host whose hook token is `bearer`, or `null`. Constant-time compares. */
+  hostIdForHookToken(bearer: string): string | null {
+    if (safeEqual(bearer, this.config.hookToken)) return BUILTIN_EXEC_HOST_ID;
+    for (const h of this._userHosts()) {
+      if (safeEqual(bearer, h.remote.hookToken)) return h.id;
+    }
+    return null;
+  }
+
+  // ---- health (in memory) ------------------------------------------------
+
+  health(id: string): ExecHostHealth {
+    if (id === BUILTIN_EXEC_HOST_ID) return { state: 'ok', reason: null, at: 0 };
+    return this._health.get(id) ?? { state: 'unknown', reason: null, at: 0 };
+  }
+
+  setHealth(id: string, state: ExecHostHealthState, reason: string | null = null): void {
+    const prev = this._health.get(id);
+    if (prev && prev.state === state && prev.reason === reason) {
+      prev.at = Date.now();
+      return;
+    }
+    this._health.set(id, { state, reason, at: Date.now() });
+  }
+
+  /**
+   * The fail-fast gate before anything that touches a remote host's mount or
+   * spawns on it. Throws `ExecHostUnavailableError` unless its cached health is
+   * `ok`. The built-in host is always usable here (its health is Lot 3).
+   */
+  assertUsable(host: ExecHost): void {
+    if (!isRemoteExecHost(host)) return;
+    const h = this.health(host.id);
+    if (h.state !== 'ok') {
+      throw new ExecHostUnavailableError(host.id, h.reason ?? `health is ${h.state}`);
+    }
+  }
+
+  /** The remote host whose mount contains `p`, if any. */
+  hostOwningPath(p: string): RemoteExecHost | null {
+    for (const h of this._userHosts()) {
+      const m = h.remote.mount;
+      if (p === m || p.startsWith(m + path.sep)) return h;
+    }
+    return null;
+  }
+
+  /**
+   * The ONE helper consulted before a server-side `fs` access to a path that may
+   * sit under a host mount (§4.2). A path under no mount passes; a path under
+   * the mount of a host that is not `ok` throws at once instead of blocking the
+   * event loop on a dead export.
+   */
+  guardPath(p: string): void {
+    const owner = this.hostOwningPath(path.resolve(p));
+    if (owner) this.assertUsable(owner);
+  }
+
+  /** Every remote host's mount point (codegraph skips them, §4.2). */
+  mountRoots(): string[] {
+    return this._userHosts().map((h) => h.remote.mount);
+  }
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const ba = Buffer.from(a);
+  const bb = Buffer.from(b);
+  if (ba.length !== bb.length) return false;
+  return timingSafeEqual(ba, bb);
 }
 
 // ---------------------------------------------------------------------------
