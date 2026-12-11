@@ -1,6 +1,6 @@
 # Plan — Execution hosts (run agents on other machines over SSH)
 
-Status: **draft v2, not implemented**. Written against `chore/open-source-readiness`
+Status: **v3, Lot 0 done (§11), implementation in progress**. Written against `chore/open-source-readiness`
 (2026-12) and revised after a fact-check and a design review (§10). Paths and
 line numbers are hints; the code is the source of truth.
 
@@ -163,16 +163,39 @@ workspace (`codegraph/scan.ts`, `skills/assets.ts`, `plugins/agent-assets.ts`).
 A **hard** NFS mount on a vanished host would freeze the Node event loop — the
 whole instance, local teams included. The deploy guide mandates `soft,timeo=,
 retrans=` (or sshfs with `ServerAliveInterval` + `reconnect`), and lot 1 audits
-sync `fs` calls on host mounts. Codegraph full-tree scans over the mount are
-measured in lot 0; if too slow, codegraph is disabled for teams on remote hosts.
+sync `fs` calls on host mounts. Lot 0 measured it (§11): a vanished soft mount makes **every** sync call
+block the event loop `timeo × (retrans+1)` ≈ 15 s before `EIO`, and server-side
+reads of large trees are seconds-slow even when healthy. Hence:
+
+- **Fail-fast guard**: every server-side access to a path under a host mount
+  goes through one helper that first consults the host's cached health (§4.6,
+  in memory, no I/O); a host not `ok` makes the call fail immediately with
+  `host-unavailable` instead of touching the mount. The health check itself
+  probes the mount over SSH, never through the mount.
+- **Codegraph is disabled** for trees under a host mount in v1 (a sync
+  fingerprint of a 15k-file tree took 4–5 s over NFS vs 120 ms locally).
+- The export uses `sync` (safe) and the server mounts with
+  `soft,timeo=50,retrans=2,vers=4.2,proto=tcp,noatime,actimeo=60,nconnect=4`.
+- NFS hardening documented once (§11 item 1): NFSv4 only, listening on the
+  Tailscale address only, `rpcbind`/`rpc-statd` masked, `all_squash` to the
+  agent account, export restricted to the server's address.
 
 ### 4.3 Claude trust seed
 
 The seed `.claude.json` must come from **H's** `~/.claude.json` (userID,
 onboarding), not the built-in host's (`claude.ts:440-446`). The host check
 (§4.6) copies it over SSH into `H.mount/runtime/seed/claude.json`; the claude
-adapter reads the seed from the session's host. Verified in lot 0 that a fresh
-session on H does not stop on a trust or login dialog.
+adapter reads the seed from the session's host and **always forces
+`hasCompletedOnboarding: true`** (a fresh account's file lacks it and the
+session stops on the theme/onboarding dialog — Lot 0).
+
+The host check also `mkdir -p`s the shared `~/.claude` entries the session dir
+symlinks to (`projects`, `session-env`, …): on a fresh account they do not
+exist, the links dangle, the `SessionStart` hook fails and **no transcript is
+written, silently** (Lot 0). Transcripts live in the host's home (via those
+symlinks), not on the export: they are read over SSH (42 ms over the mux), and
+the `transcript_path` bound (§4.5) is the host-side path under
+`sessions/<id>/projects`.
 
 ### 4.4 Tunnel and hooks
 
@@ -194,12 +217,31 @@ session on H does not stop on a trust or login dialog.
 - Remote ports default to values derived from the instance name, overridable;
   a collision fails loudly (below) as `tunnel-down: port in use`.
 
-**Explicit mux master per host**, owned by the host registry:
+**Explicit mux master per host**, owned by the host registry (validated in
+Lot 0: a collision exits 255 with `remote port forwarding failed`; without
+`ExitOnForwardFailure` the master exits 0 with no forward — today's silent bug):
 `ssh -MNf -o ExitOnForwardFailure=yes -o ControlPath=<…-<hostId>.sock> -R …`
 started on first use and supervised (re-created on exit). Sessions, readers and
 probes connect with `ControlMaster=no` on that path; the socket is keyed by
 **host id** (today by `sshTarget`, so two hosts with the same target but a
-different key would share a master).
+different key would share a master). Details from Lot 0:
+
+- `ControlPath` must stay short (Unix socket limit ~104–108 bytes): e.g.
+  `/run/swarm-os/<hostId>.sock` or `<dataDir>/s/<hostId>.sock`.
+- Before starting a master: `ssh -O check`; if the socket is stale (master
+  killed), unlink it — otherwise the new master prints "already exists,
+  disabling multiplexing" and runs as a plain connection.
+- After a network blip the host keeps the old forwards bound until sshd notices
+  the dead connection, so re-creating the master **retries with backoff on
+  "port in use"** — that is the normal state, not an error to surface at once.
+- Never pass `-R` on mux clients: a client's forward lands on the master and
+  outlives the client.
+- `ServerAliveInterval=15`, `ServerAliveCountMax=3` on the master: the server
+  notices a dead link in ~45 s.
+- All hook `curl`s (Notification included) get `-m 5`: one hung inside a dead
+  tunnel in Lot 0.
+- Any local user on H can reach the forwarded loopback ports — one more reason
+  for the per-host hook token (§4.5).
 
 ### 4.5 Hook security
 
@@ -247,14 +289,23 @@ A spawn on a `down` host fails fast; `maxAgents` caps live sessions per host.
   default, and setting it needs root, which the dedicated-account rule
   excludes; kept as optional hardening in the docs) or TCP keepalive (~2 h).
   Resuming without a kill would start a second agent on the same cwd and
-  transcript. Under `ssh -tt` the login shell leads a new session and `exec`
-  (`agent-process.ts:142`) keeps its pid, so `$$` is pid = pgid = sid. The
-  remote command records `$$` **and its start time** (field 22 of
-  `/proc/$$/stat`) in `runtime/…/<session>/pid`; before resuming, the server
-  kills the whole **session** (`pkill -TERM -s <sid>`, then `KILL` after a
-  grace) — tool subprocesses may have their own process groups but stay in the
-  session — and only if the recorded start time still matches (pid reuse after
-  a host reboot). Long-term option: `tmux`/`dtach` on the host (§9).
+  transcript. Under `ssh -tt` + `exec` (`agent-process.ts:142`), `$$` is pid = pgid = sid
+  (confirmed), but **claude's Bash tool runs each command in its own session**
+  and detached children are reparented to pid 1, so a session kill misses them
+  (Lot 0). What works: every descendant inherits `CLAUDE_CONFIG_DIR=<session
+  dir>` (a unique value). The remote command records `$$` and its start time
+  (field 22 of `/proc/$$/stat`) in `runtime/…/<session>/pid`; before resuming,
+  the server runs one remote script as the agent account: `SIGTERM` the pid if
+  its start time still matches, then after a grace `SIGKILL` every process of
+  that user whose `/proc/<pid>/environ` contains that exact
+  `CLAUDE_CONFIG_DIR` (non-claude providers get an equivalent per-session env
+  marker, e.g. `SWARM_OS_SESSION_ID`). A clean local close already kills the
+  remote CLI at once; this is for blips.
+- **sshd `ClientAliveInterval 15` / `ClientAliveCountMax 3` under
+  `Match User <agent account>` is part of the host setup** (not optional): with
+  it, orphans and stale forwards were gone ~80 s after a blip even with the
+  network still down; without it an idle dead connection lingers up to the TCP
+  keepalive (2 h). It needs root once, like the NFS setup.
 - **Host down at boot**: its sessions are marked `interrupted` with the reason;
   never moved elsewhere.
 
@@ -283,7 +334,7 @@ ALTER TABLE roles         ADD COLUMN default_exec_host TEXT;
 Vertical slices; each ships green (`pnpm -r typecheck`, unit, integration — one
 suite at a time, fixed ports).
 
-**Lot 0 — Spike on the first real host (no product code).**
+**Lot 0 — Spike on the first real host (no product code). Done — §11.**
 The first host is a second server reachable over SSH via Tailscale. By hand:
 NFS export (soft) of one directory mounted on the server; explicit master with
 `ExitOnForwardFailure=yes` and a non-default remote port; a claude session
@@ -307,7 +358,10 @@ settings and `mcp.json` to today.
 resume; per-host runtime dirs under the mount; explicit master + supervised
 tunnel; hook-only loopback listener; per-host hook token + `transcript_path`
 check; trust seed; per-host known_hosts; pid file + remote kill before resume;
-`transport-lost` classification. Selection via API only. **After this lot a
+`transport-lost` classification; mount fail-fast guard (§4.2); seed with
+forced onboarding + shared-dir `mkdir -p` (§4.3); master hardening (short
+socket, stale unlink, port-in-use backoff, `curl -m 5`); environ-marker kill
+(§4.7); codegraph off on host mounts. Selection via API only. **After this lot a
 team can run on the remote host.**
 
 **Lot 3 — Providers and health on hosts.**
@@ -367,3 +421,51 @@ binary not on PATH, workspace not mapped, mount stalled).
   rather than sharing the MCP one; orphan kill targets the whole session with a
   start-time guard; a `builtin` of kind `ssh` needs H's export mounted on the
   host OS with `rslave` propagation, checked from the agent's real host.
+
+## 11. Lot 0 findings (spike, 2026-12)
+
+Done on the first real host (second server, SSH over Tailscale) with a
+dedicated unprivileged agent account authenticated by a long-lived
+`CLAUDE_CODE_OAUTH_TOKEN` in a 0600 env file sourced by its `~/.profile`. The
+real `prepareSessionConfig`, `writeSessionMcpConfig`, `buildClaudeArgs` and
+`buildRemoteCommand` were driven from a script; stand-in MCP and hook
+listeners on the server's loopback.
+
+1. **Export** — NFSv4.2 works; sshfs not needed. Host: `nfs-kernel-server`,
+   `vers3=n`, listener bound to the Tailscale address, systemd drop-in ordering
+   `nfs-server` after `tailscaled`, `rpcbind`/`rpc-statd` masked (they listened
+   on 0.0.0.0 on a public, firewall-less machine). Export
+   `rw,sync,no_subtree_check,all_squash,anonuid=<agent>,anongid=<agent>` to the
+   server's address only. `all_squash` removes uid mapping issues (server
+   writes land as the agent account) — any local user on the server who can
+   reach the mount point acts as that account. Modes 0600/0700 preserved;
+   symlinks stored verbatim (dangling one side, valid the other).
+2. **Master** — `ssh -MNf -o ControlMaster=yes -o ExitOnForwardFailure=yes
+   -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -R … -R …` starts in
+   0.28 s; sessions through `ControlMaster=no` in 0.067 s. Collisions fail
+   loudly (exit 255). Mux clients can add forwards that land on the master and
+   outlive them. Socket path length limit and stale-socket behaviour: §4.4.
+3. **Session** — MCP `initialize`/`tools/list`/`tools/call` and both hooks
+   reached the server through the forwards. Fresh account: onboarding dialog
+   (fixed by forcing `hasCompletedOnboarding`) and dangling shared dirs
+   (silently no transcript; fixed by `mkdir -p`): §4.3.
+4. **Failure / kill** — pid = pgid = sid confirmed; session kill misses
+   claude's tool subprocesses (own sessions); environ-marker kill works; start
+   time guard works. Silent blip: local master/session die at ~45–52 s, remote
+   claude + children survive; a hook `curl` without `-m` hung; stale forwards
+   block master re-creation until sshd notices; with `ClientAlive` under
+   `Match User`, cleaned in ~80 s: §4.4, §4.7.
+5. **Latency** (local → over NFS, cold / warm):
+
+   | Workload | Local | NFS |
+   |---|---|---|
+   | small repo (736 files) `git status` | ≤ 0.06 s | 0.96 s / 0.12 s |
+   | 15.6k-file tree `find` | 0.06 s | 11.0 s / 3.1 s |
+   | same tree `git status` | 0.24 s | 13.6 s / 1.2 s |
+   | codegraph `sourceFingerprint` (sync) | 120 ms | 4.2–4.6 s |
+   | `git clone` (small repo) | 0.29 s | 56 s (`sync` export) |
+
+   With `actimeo=60,nconnect=4`: fingerprint 1.2–2.1 s, `git status` ~1.0 s.
+   Export blocked: every sync `stat`/`read`/`write` → `EIO` after 15.0 s; two
+   sync calls blocked the event loop 30.2 s: §4.2. Consequence for operators:
+   clone and build **on the host**, not through the mount.
