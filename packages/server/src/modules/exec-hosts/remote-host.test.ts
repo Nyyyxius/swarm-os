@@ -41,7 +41,7 @@ vi.mock('../orchestrator/preamble.js', async (importOriginal) => {
   return { ...actual, buildPreamble: () => '<PREAMBLE>' };
 });
 
-import { Orchestrator } from '../orchestrator/index.js';
+import { Orchestrator, STOP_ORPHAN_KILL_DELAY_MS } from '../orchestrator/index.js';
 import { FakeAgentProcess } from '../orchestrator/agent-process.js';
 import type { Session } from '../orchestrator/session.js';
 import type { Config } from '../../config.js';
@@ -896,6 +896,104 @@ describe('a team on a user-defined exec host', () => {
       for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
       expect(calls).toContain('kill:w-1');
       expect(orch.liveSessionsOnHost('exec-1')).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('a requested stop runs the orphan kill after the exit grace, never blocking, skipped when the host is unusable or the id is live again', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const config = makeConfig();
+      const registry = new ExecHostRegistry(config);
+      registry.setHealth('exec-1', 'ok');
+      const tunnels = fakeTunnels(registry);
+      let release: () => void = () => undefined;
+      (tunnels as unknown as { killOrphans: (h: unknown, id: string) => Promise<number> }).killOrphans = (_h, id) => {
+        tunnels.calls.push(`kill:${id}`);
+        // Never settles until released: the stop must not wait for it.
+        return new Promise((r) => (release = () => r(0)));
+      };
+      const orch = newOrch(config, registry, { tunnels });
+      orch.start({ agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }) });
+      const settle = async (): Promise<void> => {
+        for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+      };
+
+      // 1. stopSession (the KILL button): killed at once, orphan kill only after the grace.
+      const w1 = orch.addWorker({
+        name: 'w1', role: 'dev', prompt: 'W',
+        agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }),
+      });
+      orch.stopSession(w1.id);
+      await settle();
+      expect(w1.status).toBe('killed');
+      expect(tunnels.calls).toEqual([]);
+      await vi.advanceTimersByTimeAsync(STOP_ORPHAN_KILL_DELAY_MS - 1);
+      expect(tunnels.calls).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(tunnels.calls).toEqual([`kill:${w1.id}`]);
+      release();
+
+      // 2. host no longer usable when the timer fires: skipped quietly.
+      tunnels.calls.length = 0;
+      const w2 = orch.addWorker({
+        name: 'w2', role: 'dev', prompt: 'W',
+        agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }),
+      });
+      orch.stopSession(w2.id);
+      await settle();
+      registry.setHealth('exec-1', 'down', 'unreachable: test');
+      await vi.advanceTimersByTimeAsync(STOP_ORPHAN_KILL_DELAY_MS);
+      expect(tunnels.calls).toEqual([]);
+      registry.setHealth('exec-1', 'ok');
+
+      // 3. a crash (not a requested stop) does not go through this path.
+      const f3 = new FakeAgentProcess({ command: 'x', args: [], cwd: '/' });
+      orch.addWorker({ name: 'w3', role: 'dev', prompt: 'W', agentProcessOverride: f3 });
+      f3._simulateExit({ exitCode: 1 });
+      await settle();
+      await vi.advanceTimersByTimeAsync(STOP_ORPHAN_KILL_DELAY_MS);
+      expect(tunnels.calls).toEqual([]);
+
+      // 4. the whole team stops: the lead and the live worker are both orphan-killed.
+      const w4 = orch.addWorker({
+        name: 'w4', role: 'dev', prompt: 'W',
+        agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }),
+      });
+      const leadId = orch.lead!.id;
+      orch.stop('user');
+      await settle();
+      await vi.advanceTimersByTimeAsync(STOP_ORPHAN_KILL_DELAY_MS);
+      expect([...tunnels.calls].sort()).toEqual([`kill:${leadId}`, `kill:${w4.id}`].sort());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a requested stop is not orphan-killed once the same id is live again (in-place respawn)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const config = makeConfig();
+      const registry = new ExecHostRegistry(config);
+      registry.setHealth('exec-1', 'ok');
+      const tunnels = fakeTunnels(registry);
+      const orch = newOrch(config, registry, { tunnels });
+      orch.start({ agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }) });
+      const w = orch.addWorker({
+        name: 'w', role: 'dev', prompt: 'W',
+        agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }),
+      });
+      w.stop('user', 0);
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+      // A new incarnation under the same id takes the map slot before the grace ends.
+      const again = orch.addWorker({
+        name: 'w', role: 'dev', prompt: 'W', existingId: w.id, inPlaceResume: true,
+        agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }),
+      });
+      expect(again.id).toBe(w.id);
+      expect(orch.getSession(w.id)).toBe(again);
+      await vi.advanceTimersByTimeAsync(STOP_ORPHAN_KILL_DELAY_MS);
+      expect(tunnels.calls.filter((c) => c.startsWith('kill:'))).toEqual([]);
     } finally {
       vi.useRealTimers();
     }

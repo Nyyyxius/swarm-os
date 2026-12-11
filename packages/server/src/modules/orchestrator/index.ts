@@ -79,6 +79,12 @@ const HOST_UNAVAILABLE_ABANDONED = 'host-unavailable-abandoned';
 const TRANSPORT_RESUME_BACKOFF_MS = [2_000, 5_000, 10_000, 20_000, 30_000, 60_000];
 /** Past this, a transport-lost session stays `interrupted` (a lead stops its team). */
 const TRANSPORT_RESUME_GIVE_UP_MS = 30 * 60_000;
+/**
+ * After a requested stop of a remote session, how long its agent gets to exit
+ * on its own (the same grace as `Session.stop`) before the orphan kill runs.
+ */
+export const STOP_ORPHAN_KILL_DELAY_MS = 5_000;
+const TERMINAL_STATUSES: ReadonlySet<string> = new Set(['exited', 'killed', 'failed', 'interrupted']);
 
 /** The monitoring readers of the sessions on one exec host. */
 interface TranscriptReaders {
@@ -851,7 +857,35 @@ export class Orchestrator {
         if (tunnels) tunnels.noteTransportLost(host.id);
         else registry.setHealth(host.id, 'down', 'transport-lost');
       },
+      onStoppedExit: (sessionId: string) => this._scheduleStopOrphanKill(host.id, sessionId),
     };
+  }
+
+  /**
+   * A remote session exited on a requested stop (kill, remove, team stop or
+   * delete). Its ssh client is gone, but an agent that ignores SIGHUP/SIGTERM
+   * survives on the host (§4.7): once the normal exit grace has passed, run
+   * the orphan kill for it. Fire and forget — never blocks the stop; skipped
+   * quietly when the host is not usable (sshd's `ClientAlive` reaps it then),
+   * or when the same id is live again (an in-place respawn owns it now).
+   */
+  private _scheduleStopOrphanKill(hostId: string, sessionId: string): void {
+    const tunnels = this._tunnels;
+    if (!tunnels) return;
+    const timer = setTimeout(() => {
+      const skip = (why: string): void => {
+        log.info({ event: 'stop.orphan_kill_skipped', orchId: this.id, hostId, sessionId, error: why });
+      };
+      const host = this._execHosts.get(hostId);
+      if (!isRemoteExecHost(host)) return skip('host no longer defined');
+      if (!isUsableHealth(this._execHosts.health(hostId).state)) return skip('host not usable');
+      const cur = this.sessions.get(sessionId);
+      if (cur && !TERMINAL_STATUSES.has(cur.status)) return skip('session live again');
+      void tunnels.killOrphans(host, sessionId).catch((err: unknown) => {
+        skip(err instanceof Error ? err.message : String(err));
+      });
+    }, STOP_ORPHAN_KILL_DELAY_MS);
+    timer.unref?.();
   }
 
   /**

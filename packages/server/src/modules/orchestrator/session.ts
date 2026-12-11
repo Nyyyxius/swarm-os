@@ -479,12 +479,18 @@ export interface SessionInit {
    *    `down` first and the guard above already says no;
    *  - `masterGeneration`: the generation of the host's ssh master when this
    *    session was spawned (`HostTunnels.masterGeneration`), so an exit 255
-   *    can be told apart from a crash even if the master was replaced since.
+   *    can be told apart from a crash even if the master was replaced since;
+   *  - `onStoppedExit(sessionId)`: called once the agent's ssh client exited
+   *    on a REQUESTED stop (status `killed`). The ssh client dying only hangs
+   *    up the remote PTY: an agent that ignores SIGHUP/SIGTERM survives it on
+   *    the host, so the Orchestrator schedules the orphan kill (§4.7). Must
+   *    not block — the exit path calls it synchronously.
    */
   hostHooks?: {
     mayTouchMount(): boolean;
     onTransportLost(): void;
     masterGeneration?: number;
+    onStoppedExit?(sessionId: string): void;
   } | null;
   /**
    * Monitoring (docs/monitoring-agents.md, Lot 2) — TTL, model limit resolver
@@ -3007,6 +3013,15 @@ export class Session extends EventEmitter {
     });
     // Phase 4: final, forced persistence write so endedAt/exitCode land.
     this._notifyState(true);
+    // plan §4.7 — a requested stop on a remote host: the remote agent may have
+    // survived its hung-up PTY. Hand it to the Orchestrator (async, delayed).
+    if (this._hostHooks !== null && this._stopRequested && this._status === 'killed') {
+      try {
+        this._hostHooks.onStoppedExit?.(this.id);
+      } catch {
+        /* a host hook must never cost the exit path */
+      }
+    }
     // Monitoring — the last read of this agent's transcript. The turns it
     // finished after the previous poll or boundary are still unbilled, and
     // nothing will ever read this file again: without this, every worker that
