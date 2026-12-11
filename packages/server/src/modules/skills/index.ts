@@ -15,6 +15,8 @@
  */
 
 import * as path from 'node:path';
+import { BUILTIN_EXEC_HOST_ID, isRemoteExecHost, type ExecHostRegistry } from '../exec-hosts/index.js';
+import type { AssetsTarget } from './activation.js';
 import { randomUUID } from 'node:crypto';
 import { withModule } from '../../logger.js';
 import type { Config } from '../../config.js';
@@ -141,6 +143,8 @@ export class SkillsSubsystem {
   private readonly config: Config;
   private readonly skillsDir: string;
   private orchLookup: OrchestratorLookup | null = null;
+  /** Exec host registry (plan §4.2) — per-host asset staging. Set after the Spawner. */
+  private execHosts: ExecHostRegistry | null = null;
   private pluginLookup: PluginLookup | null = null;
 
   constructor(deps: SkillsSubsystemDeps) {
@@ -158,6 +162,33 @@ export class SkillsSubsystem {
    */
   setOrchestratorLookup(fn: OrchestratorLookup): void {
     this.orchLookup = fn;
+  }
+
+  /**
+   * Wire the exec host registry (set by `src/index.ts` with the Spawner's).
+   * Until set, every session is staged for as if on the built-in host.
+   */
+  setExecHosts(registry: ExecHostRegistry): void {
+    this.execHosts = registry;
+  }
+
+  /**
+   * The staging target of a user-defined host: its workspace under the mount,
+   * after the fail-fast guard (plan §4.2). `null` = unknown host or not usable
+   * right now — nothing is written.
+   */
+  private assetsTargetFor(hostId: string): AssetsTarget | null {
+    if (hostId === BUILTIN_EXEC_HOST_ID || !this.execHosts) {
+      return { workspaceRoot: this.config.workspaceRoot };
+    }
+    const host = this.execHosts.get(hostId);
+    if (!host || !isRemoteExecHost(host)) return null;
+    try {
+      this.execHosts.assertUsable(host);
+    } catch {
+      return null;
+    }
+    return { workspaceRoot: host.paths.workspaceRoot, host };
   }
 
   /**
@@ -354,6 +385,8 @@ export class SkillsSubsystem {
     roleId: string | null,
     orchestratorId: string | null,
     sessionId: string | null,
+    /** Exec host the session is spawned on — where its durable assets go. */
+    hostId: string = BUILTIN_EXEC_HOST_ID,
   ): SkillFragment[] {
     const input: ScopeInput = {
       roleRefs: this.refsForRole(roleId),
@@ -361,7 +394,7 @@ export class SkillsSubsystem {
       sessionActivations: sessionId ? this.store.listActivations('session', sessionId) : [],
     };
     const frags = resolveMergedFragments(this.store, input);
-    this.stageDurableAssets(frags);
+    this.stageDurableAssets(frags, hostId);
     return frags;
   }
 
@@ -417,7 +450,7 @@ export class SkillsSubsystem {
     return role?.skills ?? [];
   }
 
-  private stageDurableAssets(frags: readonly SkillFragment[]): void {
+  private stageDurableAssets(frags: readonly SkillFragment[], hostId: string): void {
     for (const f of frags) {
       const row = this.store.get(f.name);
       if (!row?.assets_present) continue;
@@ -430,7 +463,7 @@ export class SkillsSubsystem {
         log.warn({ event: 'skills.assets_stage_skipped', name: row.name, reason: 'review_required' });
         continue;
       }
-      stageAssets(this.hotDeps(), row);
+      stageAssets(this.hotDeps(), row, hostId);
     }
   }
 
@@ -536,7 +569,12 @@ export class SkillsSubsystem {
   }
 
   private hotDeps(): HotActivationDeps {
-    return { store: this.store, skillsDir: this.skillsDir, assetsConfig: this.assetsConfig() };
+    return {
+      store: this.store,
+      skillsDir: this.skillsDir,
+      assetsConfig: this.assetsConfig(),
+      targetFor: (hostId) => this.assetsTargetFor(hostId),
+    };
   }
 
   private assetsConfig(): SkillAssetsConfig {

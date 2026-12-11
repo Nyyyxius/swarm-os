@@ -67,6 +67,11 @@ export interface CodegraphJanitorDeps {
   engine: CodegraphEngine;
   /** Per-run graphify timeout (ms). */
   runTimeoutMs: number;
+  /**
+   * Exec host mount points, read at every sweep (the hosts file is re-read
+   * lazily). Trees under them get no codegraph scope (plan §4.2).
+   */
+  excludedRoots?: () => readonly string[];
   /** Enable the debounced, bounded fs.watch accelerator (default true). */
   watch?: boolean;
   /**
@@ -352,6 +357,14 @@ export function startCodegraphJanitor(
     }
   }
 
+  function safeExcludedRoots(): readonly string[] {
+    try {
+      return deps.excludedRoots?.() ?? [];
+    } catch {
+      return [];
+    }
+  }
+
   async function sweep(): Promise<void> {
     if (sweepInFlight || stopped) return;
     sweepInFlight = true;
@@ -360,6 +373,7 @@ export function startCodegraphJanitor(
         workspaceRoot: deps.workspaceRoot,
         dataDir: deps.dataDir,
         pluginStore: deps.pluginStore ?? null,
+        excludedRoots: safeExcludedRoots(),
       });
       const discoveredIds = new Set(discovered.map((s) => s.id));
 

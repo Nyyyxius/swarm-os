@@ -18,6 +18,7 @@ import type { Session } from '../orchestrator/session.js';
 import type { SkillFragment } from '../orchestrator/preamble.js';
 import type { RoleSkillRef } from '../roles/index.js';
 import type { SkillStore, SkillRow, SkillActivationRow } from './store.js';
+import { BUILTIN_EXEC_HOST_ID, type ExecHost } from '../exec-hosts/index.js';
 import { copySkillAssets, removeSkillAssets, skillAssetsBasePath, type SkillAssetsConfig } from './assets.js';
 
 const log = withModule('skills.activation');
@@ -93,18 +94,69 @@ export function resolveMergedFragments(store: SkillStore, input: ScopeInput): Sk
   return out;
 }
 
+/**
+ * Where a session's assets live, per exec host (docs/internal/plans/
+ * plan_exec_hosts.md §4.2): the workspace root to stage into, and the host to
+ * translate the announced path with. `null` = that host is not usable now —
+ * the fail-fast guard said no, so nothing is written under its mount.
+ */
+export interface AssetsTarget {
+  workspaceRoot: string;
+  host?: ExecHost;
+}
+
 export interface HotActivationDeps {
   store: SkillStore;
   skillsDir: string;
   assetsConfig: SkillAssetsConfig;
+  /**
+   * Exec host id → staging target. Absent (tests, no registry wired) ⇒ every
+   * session is treated as on the built-in host: `assetsConfig.workspaceRoot`.
+   */
+  targetFor?: (hostId: string) => AssetsTarget | null;
 }
 
-/** Stage a skill's assets into the workspace (idempotent). Safe to call per-spawn. */
-export function stageAssets(deps: HotActivationDeps, row: SkillRow): void {
+function targetOf(deps: HotActivationDeps, hostId: string): AssetsTarget | null {
+  if (!deps.targetFor || hostId === BUILTIN_EXEC_HOST_ID) {
+    return { workspaceRoot: deps.assetsConfig.workspaceRoot };
+  }
+  return deps.targetFor(hostId);
+}
+
+/** The exec host of a session (`execHostId`; test doubles may lack it). */
+function hostIdOf(s: Session): string {
+  return (s as { execHostId?: string }).execHostId ?? BUILTIN_EXEC_HOST_ID;
+}
+
+/**
+ * Stage a skill's assets into the workspace of `hostId` (idempotent; default
+ * the built-in host's). Safe to call per-spawn.
+ */
+export function stageAssets(
+  deps: HotActivationDeps,
+  row: SkillRow,
+  hostId: string = BUILTIN_EXEC_HOST_ID,
+): void {
   if (!row.assets_present) return;
   const dir = assetsDirOf(row);
   if (!dir) return;
-  copySkillAssets(deps.assetsConfig.workspaceRoot, path.join(deps.skillsDir, row.name), row.name, dir);
+  const target = targetOf(deps, hostId);
+  if (!target) {
+    log.warn({ event: 'skills.assets_stage_skipped', name: row.name, hostId, reason: 'host_unavailable' });
+    return;
+  }
+  copySkillAssets(target.workspaceRoot, path.join(deps.skillsDir, row.name), row.name, dir);
+}
+
+/** The distinct exec hosts of the live sessions a notice is aimed at. */
+function targetHosts(orch: Orchestrator, targetSessionId?: string): Set<string> {
+  const hosts = new Set<string>([BUILTIN_EXEC_HOST_ID]);
+  for (const s of orch.listSessions()) {
+    if (!isLiveSession(s)) continue;
+    if (targetSessionId && s.id !== targetSessionId) continue;
+    hosts.add(hostIdOf(s));
+  }
+  return hosts;
 }
 
 /** Announce a freshly-activated skill to LIVE sessions (all, or one target). */
@@ -114,8 +166,11 @@ export function activateHot(
   row: SkillRow,
   opts: { targetSessionId?: string } = {},
 ): { injected: number } {
-  stageAssets(deps, row);
-  return broadcast(orch, renderActivation(deps, row), opts.targetSessionId);
+  // The built-in workspace always (durable behaviour unchanged), plus the
+  // workspace of every user-defined host a targeted session runs on.
+  for (const hostId of targetHosts(orch, opts.targetSessionId)) stageAssets(deps, row, hostId);
+  // Rendered PER SESSION: the announced path is the one THAT agent resolves.
+  return broadcast(orch, (s) => renderActivation(deps, row, hostIdOf(s)), opts.targetSessionId);
 }
 
 /** Notice of a de-activated skill; drops any staged assets. */
@@ -125,7 +180,10 @@ export function deactivateHot(
   row: SkillRow,
   opts: { targetSessionId?: string } = {},
 ): { injected: number } {
-  removeSkillAssets(deps.assetsConfig.workspaceRoot, row.name);
+  for (const hostId of targetHosts(orch, opts.targetSessionId)) {
+    const target = targetOf(deps, hostId);
+    if (target) removeSkillAssets(target.workspaceRoot, row.name);
+  }
   const content =
     `[skill deactivated] « ${row.name} » is no longer active for you. Disregard its ` +
     `instructions from here on. (It also drops out of the durable preamble at your ` +
@@ -133,12 +191,16 @@ export function deactivateHot(
   return broadcast(orch, content, opts.targetSessionId);
 }
 
-function broadcast(orch: Orchestrator, content: string, targetSessionId?: string): { injected: number } {
+function broadcast(
+  orch: Orchestrator,
+  content: string | ((s: Session) => string),
+  targetSessionId?: string,
+): { injected: number } {
   let injected = 0;
   for (const s of orch.listSessions()) {
     if (!isLiveSession(s)) continue;
     if (targetSessionId && s.id !== targetSessionId) continue;
-    orch.mailbox.push(s.id, { from: 'system', content });
+    orch.mailbox.push(s.id, { from: 'system', content: typeof content === 'string' ? content : content(s) });
     try {
       // docs/auto-compact.md §3.2 — single gate. Best-effort as before: the
       // notice is already in the inbox, and a refusal (a dialog on screen, a
@@ -164,14 +226,21 @@ function assetsDirOf(row: SkillRow): string | null {
   }
 }
 
-function renderActivation(deps: HotActivationDeps, row: SkillRow): string {
+function renderActivation(
+  deps: HotActivationDeps,
+  row: SkillRow,
+  hostId: string = BUILTIN_EXEC_HOST_ID,
+): string {
   const lines: string[] = [
     `[skill activated] « ${row.name} »${row.version ? ` (v${row.version})` : ''} is now ACTIVE. ` +
       `Apply its instructions as part of your role; they augment your discipline ` +
       `(mailbox, approval, task board…), never replace it.`,
   ];
   if (row.assets_present) {
-    lines.push(`Its assets are staged under: ${skillAssetsBasePath(deps.assetsConfig, row.name)}`);
+    const target = targetOf(deps, hostId);
+    lines.push(
+      `Its assets are staged under: ${skillAssetsBasePath(deps.assetsConfig, row.name, target?.host)}`,
+    );
   }
   lines.push('', '--- SKILL INSTRUCTIONS ---', row.body_md.trim());
   return lines.join('\n');

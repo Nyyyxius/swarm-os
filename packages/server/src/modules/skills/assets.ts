@@ -14,7 +14,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { toHostPath } from '../orchestrator/path-translate.js';
-import { pathMapperFor, type ExecHost } from '../exec-hosts/index.js';
+import { isRemoteExecHost, pathMapperFor, type ExecHost } from '../exec-hosts/index.js';
 import { withModule } from '../../logger.js';
 
 const log = withModule('skills.assets');
@@ -38,16 +38,19 @@ function destDir(workspaceRoot: string, name: string): string {
  * the workspace bind-mount is translated to its host equivalent.
  *
  * `host`: the exec host of the agents the path is announced to — its workspace
- * mapping wins. Absent ⇒ the built-in host's mapping, read from `config`
- * (today's only caller, the role activation notice, addresses every agent of a
- * role and they all run on the built-in host until exec hosts Lot 2).
+ * mapping wins, and for a user-defined host the assets live under ITS
+ * workspace. Absent ⇒ the built-in host's mapping, read from `config`. The
+ * activation notice is rendered per session, with that session's host.
  */
 export function skillAssetsBasePath(
   config: SkillAssetsConfig,
   name: string,
   host?: ExecHost,
 ): string {
-  const containerPath = destDir(config.workspaceRoot, name);
+  // A user-defined host stages under ITS workspace (`<mount>/workspace`), not
+  // the server's: its agents cannot see the server's tree (plan §4.2).
+  const root = host && isRemoteExecHost(host) ? host.paths.workspaceRoot : config.workspaceRoot;
+  const containerPath = destDir(root, name);
   if (host) return pathMapperFor(host).workspace(containerPath);
   if (config.agentTransport === 'ssh' && config.hostWorkspaceRoot) {
     return toHostPath({

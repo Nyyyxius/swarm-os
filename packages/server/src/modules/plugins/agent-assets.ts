@@ -16,7 +16,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { toHostPath } from '../orchestrator/path-translate.js';
-import { pathMapperFor, type ExecHost } from '../exec-hosts/index.js';
+import { isRemoteExecHost, pathMapperFor, type ExecHost } from '../exec-hosts/index.js';
 import { withModule } from '../../logger.js';
 
 const log = withModule('plugins.agent-assets');
@@ -46,11 +46,17 @@ export function agentAssetsBasePath(
   name: string,
   host?: ExecHost,
 ): string {
-  const containerPath = destDir(config, name);
   // `host`: the exec host of the agents the path is handed to — its workspace
-  // mapping wins. Absent ⇒ the built-in host's mapping from `config` (plugin
-  // enable is instance-level; every agent runs on the built-in host until exec
-  // hosts Lot 2, which has to announce one path per host).
+  // mapping wins, and a user-defined host has its own copy under ITS workspace
+  // (`stageAgentAssetsOnHost`). Absent ⇒ the built-in host's mapping from
+  // `config` — what `api.agentAssets.basePath` announces (plugin enable is
+  // instance-level: one path for the plugin).
+  if (host && isRemoteExecHost(host)) {
+    return pathMapperFor(host).workspace(
+      path.join(host.paths.workspaceRoot, AGENT_ASSETS_SUBDIR, name),
+    );
+  }
+  const containerPath = destDir(config, name);
   if (host) return pathMapperFor(host).workspace(containerPath);
   if (config.agentTransport === 'ssh' && config.hostWorkspaceRoot) {
     return toHostPath({

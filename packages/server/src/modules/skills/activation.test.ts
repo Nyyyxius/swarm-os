@@ -186,3 +186,60 @@ describe('resolveMergedFragments (scope precedence)', () => {
     expect(frags).toEqual([]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Exec hosts (docs/internal/plans/plan_exec_hosts.md §4.2) — assets per host
+// ---------------------------------------------------------------------------
+
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as nodePath from 'node:path';
+import { userExecHost } from '../exec-hosts/index.js';
+import type { Config } from '../../config.js';
+
+describe('activateHot — sessions on a user-defined exec host', () => {
+  it('stages under the host workspace and announces the HOST path to that session only', () => {
+    const tmp = fs.mkdtempSync(nodePath.join(os.tmpdir(), 'skill-host-'));
+    const skillsDir = nodePath.join(tmp, 'skills');
+    fs.mkdirSync(nodePath.join(skillsDir, 'hello-skill', 'assets'), { recursive: true });
+    fs.writeFileSync(nodePath.join(skillsDir, 'hello-skill', 'assets', 'run.sh'), 'echo hi');
+    const mount = nodePath.join(tmp, 'mnt');
+    const host = userExecHost(
+      {
+        id: 'exec-1',
+        ssh: { target: 'a@h', keyPath: '/k' },
+        mount,
+        hostRoot: '/srv/x',
+        home: '/home/a',
+      },
+      { dataDir: tmp, hookToken: 't', projectName: 'p' } as unknown as Config,
+    );
+    let usable = true;
+    const deps: HotActivationDeps = {
+      store: fakeStore({}),
+      skillsDir,
+      assetsConfig: { workspaceRoot: nodePath.join(tmp, 'ws'), hostWorkspaceRoot: null, agentTransport: 'local' },
+      targetFor: (id) =>
+        id === 'exec-1' && usable ? { workspaceRoot: host.paths.workspaceRoot, host } : null,
+    };
+    const row = skillRow({ assets_present: 1, frontmatter_json: JSON.stringify({ assets: { dir: 'assets' } }) });
+    const local = fakeSession('s-local', 'running');
+    const remote = { ...fakeSession('s-remote', 'running'), execHostId: 'exec-1' };
+    const { orch, pushed } = fakeOrch([local, remote as unknown as ReturnType<typeof fakeSession>]);
+
+    activateHot(deps, orch, row);
+    expect(fs.existsSync(nodePath.join(tmp, 'ws', '.swarm-skills', 'hello-skill', 'run.sh'))).toBe(true);
+    expect(fs.existsSync(nodePath.join(mount, 'workspace', '.swarm-skills', 'hello-skill', 'run.sh'))).toBe(true);
+    const toLocal = pushed.find((p) => p.to === 's-local')?.content ?? '';
+    const toRemote = pushed.find((p) => p.to === 's-remote')?.content ?? '';
+    expect(toLocal).toContain(`staged under: ${nodePath.join(tmp, 'ws', '.swarm-skills', 'hello-skill')}`);
+    expect(toRemote).toContain('staged under: /srv/x/workspace/.swarm-skills/hello-skill');
+
+    // Host not usable: nothing written under its mount (fail-fast guard).
+    fs.rmSync(nodePath.join(mount, 'workspace'), { recursive: true, force: true });
+    usable = false;
+    activateHot(deps, orch, row);
+    expect(fs.existsSync(nodePath.join(mount, 'workspace'))).toBe(false);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+});

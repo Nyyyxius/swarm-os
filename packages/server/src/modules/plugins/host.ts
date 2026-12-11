@@ -534,15 +534,40 @@ export class PluginHost {
     if (!this.config) return;
     if (!manifest.agentAssets || !grantedCaps.includes('agent-assets')) {
       // No (longer any) assets — clean up a prior copy.
-      removeAgentAssets(this.config, name);
+      this.removeAllAgentAssets(name);
       return;
     }
-    copyAgentAssets(
-      this.config,
-      path.join(this.pluginsDir, name),
-      name,
-      manifest.agentAssets.dir,
-    );
+    for (const cfg of [this.config, ...this.remoteAssetConfigs()]) {
+      copyAgentAssets(cfg, path.join(this.pluginsDir, name), name, manifest.agentAssets.dir);
+    }
+  }
+
+  /**
+   * The asset configs of the user-defined exec hosts that are usable RIGHT NOW
+   * (docs/internal/plans/plan_exec_hosts.md §4.2): their agents cannot see the
+   * server's workspace, so they get their own copy under `<mount>/workspace`.
+   * A host that is not `ok` is skipped — the fail-fast guard, never a write
+   * blocking on a dead mount. Best-effort like the rest of the asset sync.
+   */
+  private remoteAssetConfigs(): Array<NonNullable<typeof this.config>> {
+    const cfg = this.config;
+    const registry = this.spawner?.execHosts;
+    if (!cfg || !registry) return [];
+    const out: Array<NonNullable<typeof this.config>> = [];
+    for (const host of registry.listRemote()) {
+      try {
+        registry.assertUsable(host);
+      } catch {
+        continue;
+      }
+      out.push({ ...cfg, workspaceRoot: host.paths.workspaceRoot });
+    }
+    return out;
+  }
+
+  private removeAllAgentAssets(name: string): void {
+    if (!this.config) return;
+    for (const cfg of [this.config, ...this.remoteAssetConfigs()]) removeAgentAssets(cfg, name);
   }
 
   /**
@@ -609,7 +634,7 @@ export class PluginHost {
       const inst = this.active.get(name);
       if (inst) await this.deactivateInstance(name, inst);
       // Remove copied agentAssets from the workspace.
-      if (this.config) removeAgentAssets(this.config, name);
+      this.removeAllAgentAssets(name);
       this.store.patch(name, { enabled: 0, quarantined_until: null, last_error: null });
       this.crashedNames.delete(name);
       this.crashWindows.delete(name);
@@ -697,7 +722,7 @@ export class PluginHost {
     return this.locks.run(name, async () => {
       const inst = this.active.get(name);
       if (inst) await this.deactivateInstance(name, inst);
-      if (this.config) removeAgentAssets(this.config, name);
+      this.removeAllAgentAssets(name);
       const dir = path.join(this.pluginsDir, name);
       try {
         fs.rmSync(dir, { recursive: true, force: true });
@@ -743,7 +768,7 @@ export class PluginHost {
       if (wasActive) {
         const inst = this.active.get(name);
         if (inst) await this.deactivateInstance(name, inst);
-        if (this.config) removeAgentAssets(this.config, name);
+        this.removeAllAgentAssets(name);
       }
 
       // 2. Swap the code into place (same-device rename, EXDEV → copy fallback).
