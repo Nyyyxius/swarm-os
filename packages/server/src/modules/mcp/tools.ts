@@ -1,3 +1,5 @@
+import { isRemoteExecHost } from '../exec-hosts/index.js';
+import { resolveCwdForHost } from '../../http/exec-host-ingress.js';
 import { z } from 'zod';
 import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -545,7 +547,7 @@ export function registerTeamCommsTools(
     {
       title: 'Spawn a new worker session (lead-only)',
       description:
-        "Lead-only. Spawns a new PTY worker agent with its own team-comms MCP. Returns the new session metadata. cwd defaults to the lead's cwd; provider/model/effort/permissionMode default to the team's defaults. For claude, prefer the family aliases `opus` / `sonnet` / `fable` / `haiku` (optionally `opus[1m]`): they always run the newest release of that family, and a concrete id such as `claude-sonnet-4-6` is upgraded to its family's newest anyway. `provider` selects which CLI the worker runs (see GET /providers) — that is how a mixed team is built, e.g. a claude lead with gemini workers.",
+        "Lead-only. Spawns a new PTY worker agent with its own team-comms MCP. Returns the new session metadata. cwd defaults to the lead's cwd; provider/model/effort/permissionMode default to the team's defaults. For claude, prefer the family aliases `opus` / `sonnet` / `fable` / `haiku` (optionally `opus[1m]`): they always run the newest release of that family, and a concrete id such as `claude-sonnet-4-6` is upgraded to its family's newest anyway. `provider` selects which CLI the worker runs (see GET /providers) — that is how a mixed team is built, e.g. a claude lead with gemini workers. `exec_host` names the machine the worker runs on; a lead may only use its OWN host (the default), any other is refused with PERMISSION_DENIED.",
       inputSchema: {
         name: z.string(),
         role: z.string(),
@@ -555,6 +557,7 @@ export function registerTeamCommsTools(
         effort: z.string().optional(),
         permissionMode: z.string().optional(),
         provider: z.string().optional(),
+        exec_host: z.string().optional(),
       },
       outputSchema: {
         session: z.object({
@@ -583,7 +586,22 @@ export function registerTeamCommsTools(
         effort?: string;
         permissionMode?: string;
         provider?: string;
+        exec_host?: string;
       };
+      // Exec host (docs/internal/plans/plan_exec_hosts.md §4.5): a lead may
+      // spawn ONLY on its own host. A lead runs code as its host's account; on
+      // a remote host that account must not be able to start agents elsewhere —
+      // least of all on the built-in host, next to the server. A per-team
+      // allow-list is Lot 3; until then every other host is denied. Omitted ⇒
+      // the lead's own host (not the team default, which could differ).
+      const leadHost = ctx.session.execHostId;
+      const workerHost = a.exec_host && a.exec_host.length > 0 ? a.exec_host : leadHost;
+      if (workerHost !== leadHost) {
+        throw new McpError(
+          ErrorCode.InvalidRequest,
+          `PERMISSION_DENIED: a lead may spawn workers only on its own exec host ('${leadHost}'), not '${workerHost}'`,
+        );
+      }
       // Prompt size cap (same envelope as the REST orchestrator-create
       // surface, plan §13).
       const promptBytes = Buffer.byteLength(a.prompt, 'utf8');
@@ -652,9 +670,24 @@ export function registerTeamCommsTools(
           'INVALID_CWD: lead has no cwd to inherit; pass cwd explicitly',
         );
       }
+      // The host must be ready (master + prepare) before the synchronous spawn.
+      let host;
+      try {
+        host = ctx.spawner.execHosts.require(workerHost);
+        await ctx.spawner.execHostTunnels.ensureReady(host);
+      } catch (err) {
+        throw new McpError(
+          ErrorCode.InvalidRequest,
+          `EXEC_HOST_UNAVAILABLE: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
       let resolvedCwd: string;
       try {
-        resolvedCwd = await validateCwdUnderWorkspace(cwdInput, ctx.config.workspaceRoot);
+        // On a remote host the lead sees HOST-side paths; `resolveCwdForHost`
+        // accepts both spellings and checks containment in that host's tree.
+        resolvedCwd = isRemoteExecHost(host)
+          ? await resolveCwdForHost(ctx.spawner.execHosts, host, cwdInput)
+          : await validateCwdUnderWorkspace(cwdInput, ctx.config.workspaceRoot);
       } catch (err) {
         throw new McpError(
           ErrorCode.InvalidParams,
@@ -686,6 +719,7 @@ export function registerTeamCommsTools(
           effort: a.effort as EffortLevel | undefined,
           permissionMode: a.permissionMode as PermissionMode | undefined,
           provider: a.provider,
+          execHost: workerHost,
         });
         logCall('team.spawn_worker', ctx, true);
         const v = worker.toView();

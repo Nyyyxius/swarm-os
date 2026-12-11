@@ -251,6 +251,18 @@ export interface SessionConfigRequest {
    * `hostStateDirs`: `undefined` ⇒ the adapter's construction-time value.
    */
   geminiAuthType?: string | null | undefined;
+  /**
+   * `curl -m <n>` on EVERY hook command (user-defined exec hosts, plan §4.4):
+   * a hook curl hung for ever inside a dead tunnel in Lot 0. Absent ⇒ the
+   * historical flags, so the built-in host's files stay byte-identical.
+   */
+  hookMaxTimeSec?: number | undefined;
+  /**
+   * Force `hasCompletedOnboarding: true` into claude's trust seed (plan §4.3):
+   * a fresh host account's `~/.claude.json` lacks it and the session would
+   * stop on the onboarding dialog. Set for user-defined hosts only.
+   */
+  forceOnboarded?: boolean | undefined;
 }
 
 export interface SessionConfigResult {

@@ -38,6 +38,7 @@ import { buildApprovalReplyResolver } from '../approvals/reply.js';
 import { buildApprovalReactionResolver } from '../approvals/reaction.js';
 import { isIdle, pushToLeadInbox, emitMailboxMessage } from '../orchestrator/messaging.js';
 import { ExecHostRegistry } from '../exec-hosts/index.js';
+import { HostTunnels } from '../exec-hosts/tunnels.js';
 
 const log = withModule('spawner');
 
@@ -151,6 +152,8 @@ export interface SpawnerDeps {
    * is also all it holds today: the built-in host (Lot 1).
    */
   execHosts?: ExecHostRegistry;
+  /** Exec host runtime services. Omitted ⇒ built over `execHosts`. */
+  execHostTunnels?: HostTunnels;
   /**
    * Optional — when present the spawner looks up the role attached to the
    * orchestrator init (if any) to (a) build a per-role notifier that wins
@@ -280,6 +283,12 @@ export class Spawner {
 
   /** See `SpawnerDeps.execHosts`. Handed to every `Orchestrator`. */
   readonly execHosts: ExecHostRegistry;
+  /**
+   * Masters, prepare round trips and orphan kills of the user-defined exec
+   * hosts (docs/internal/plans/plan_exec_hosts.md §4.4). One per process,
+   * handed to every `Orchestrator`; the HTTP layer wires its hook listener.
+   */
+  readonly execHostTunnels: HostTunnels;
 
   /**
    * The live model catalogue, or `null` when none was wired (every test, and any
@@ -329,6 +338,7 @@ export class Spawner {
     this.connectorRegistry = deps.connectorRegistry ?? null;
     this.providerRegistry = deps.providerRegistry ?? createBuiltinProviderRegistry(config);
     this.execHosts = deps.execHosts ?? new ExecHostRegistry(config);
+    this.execHostTunnels = deps.execHostTunnels ?? new HostTunnels(this.execHosts, config);
     this.pluginTools = deps.pluginTools ?? null;
     this.features = deps.features ?? null;
     this.providerAvailability = new ProviderAvailabilityCache({
@@ -546,6 +556,8 @@ export class Spawner {
       persistence: this.persistence,
       providerRegistry: this.providerRegistry,
       execHosts: this.execHosts,
+      execHostTunnels: this.execHostTunnels,
+      execHostDefaultFor: (roleId) => this.execHostDefaultFor(roleId),
       // Monitoring — model context limits for the context-usage gauges.
       modelCatalogue: this.modelCatalogue,
       callLedger: this.callLedger,
@@ -567,8 +579,8 @@ export class Spawner {
       toolPolicy: {
         builtinToolsFor: (roleId, sessionType) => this.builtinToolsFor(roleId, sessionType),
       },
-      skills: (orchestratorId, sessionId) =>
-        this.resolveSkillsFor(spec.roleId ?? null, orchestratorId, sessionId),
+      skills: (orchestratorId, sessionId, hostId) =>
+        this.resolveSkillsFor(spec.roleId ?? null, orchestratorId, sessionId, hostId),
     });
     this.orchestrators.set(orch.id, orch);
     eventBus.emitEvent({
@@ -579,7 +591,17 @@ export class Spawner {
     // Persist the orchestrator NOW (before lead spawn) so the row exists in
     // case the lead spawn itself crashes the process.
     this.persistence.writeOrchestrator(orch);
-    const lead = orch.start(opts);
+    let lead: Session;
+    try {
+      lead = orch.start(opts);
+    } catch (err) {
+      // The lead could not even be BUILT (exec host unknown / disabled /
+      // unavailable, plan §3): no PTY exists, nothing to stop. Take the team
+      // back out rather than leave a `starting` ghost in the map and the DB.
+      this.orchestrators.delete(orch.id);
+      this.persistence.db.hideOrchestrator(orch.id);
+      throw err;
+    }
     // Persist the lead after `start()` mints it (and may have flipped the
     // orchestrator to `failed`).
     this.persistence.writeSession(lead, { force: true });
@@ -664,6 +686,25 @@ export class Spawner {
    * `role.workerTools`. `null` (no role, deleted role, field unset) = every
    * tool. Read at each spawn, never cached.
    */
+  /**
+   * The role-level default exec host (plan §3), read LIVE at each spawn like
+   * the tool policy. `null` = no role, deleted role, or no choice on it.
+   */
+  execHostDefaultFor(roleId: string | null): string | null {
+    const role = roleId ? this.roleStore?.get(roleId) : null;
+    return role?.defaultExecHost ?? null;
+  }
+
+  /**
+   * Await a user-defined host's readiness (master + prepare) before a
+   * synchronous spawn on it. No-op for the built-in host. Throws
+   * `ExecHostConfigError` (unknown / disabled) or `ExecHostUnavailableError`.
+   */
+  async prepareExecHost(hostId: string | null | undefined): Promise<void> {
+    const host = this.execHosts.require(hostId);
+    await this.execHostTunnels.ensureReady(host);
+  }
+
   builtinToolsFor(roleId: string | null, sessionType: SessionType): string[] | null {
     const role = roleId ? this.roleStore?.get(roleId) : null;
     if (!role) return null;
@@ -687,8 +728,11 @@ export class Spawner {
     roleId: string | null,
     orchestratorId: string,
     sessionId: string,
+    hostId?: string,
   ): readonly SkillFragment[] {
-    return this.skills ? this.skills.resolveForSession(roleId, orchestratorId, sessionId) : [];
+    return this.skills
+      ? this.skills.resolveForSession(roleId, orchestratorId, sessionId, hostId)
+      : [];
   }
 
   get(id: string): Orchestrator | undefined {
@@ -717,6 +761,9 @@ export class Spawner {
     if (orch) {
       if (orch.status !== 'stopped' && orch.status !== 'failed') return false;
       this.orchestrators.delete(id);
+      // plan §8 risk 6 — the per-session dirs of a removed team's sessions on
+      // a user-defined host leave that host's disk. No-op for built-in ones.
+      for (const s of orch.listSessions()) s.cleanupHostArtifacts();
     }
     // Drop any connector subscription so a recycled orch id with a different
     // role can't piggyback on a stale channel binding.
@@ -1162,6 +1209,7 @@ export class Spawner {
         defaultEffort: row.default_effort as EffortLevel,
         defaultPermissionMode: row.default_permission_mode as PermissionMode,
         defaultProvider: row.default_provider,
+        defaultExecHost: row.default_exec_host ?? null,
         leadPreamble: row.lead_preamble,
         workerPreamble: row.worker_preamble,
         lead: {
@@ -1178,6 +1226,8 @@ export class Spawner {
         persistence: this.persistence,
         providerRegistry: this.providerRegistry,
         execHosts: this.execHosts,
+      execHostTunnels: this.execHostTunnels,
+      execHostDefaultFor: (roleId) => this.execHostDefaultFor(roleId),
         modelCatalogue: this.modelCatalogue,
         callLedger: this.callLedger,
         onHideRequested: (id) => this.hideOrchestrator(id),
@@ -1194,8 +1244,8 @@ export class Spawner {
         toolPolicy: {
           builtinToolsFor: (roleId, sessionType) => this.builtinToolsFor(roleId, sessionType),
         },
-        skills: (orchestratorId, sessionId) =>
-          this.resolveSkillsFor(init.roleId ?? null, orchestratorId, sessionId),
+        skills: (orchestratorId, sessionId, hostId) =>
+          this.resolveSkillsFor(init.roleId ?? null, orchestratorId, sessionId, hostId),
       });
       this.orchestrators.set(orch.id, orch);
 
@@ -1307,6 +1357,7 @@ export class Spawner {
         defaultEffort: row.default_effort as EffortLevel,
         defaultPermissionMode: row.default_permission_mode as PermissionMode,
         defaultProvider: row.default_provider,
+        defaultExecHost: row.default_exec_host ?? null,
         leadPreamble: row.lead_preamble,
         workerPreamble: row.worker_preamble,
         lead: {

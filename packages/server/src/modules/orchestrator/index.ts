@@ -23,7 +23,7 @@ import type { Config, EffortLevel, PermissionMode } from '../../config.js';
 import type { Notifier } from '../notify/index.js';
 import { NoOpNotifier } from '../notify/null.js';
 import type { Persistence } from './persistence.js';
-import { NoOpPersistence, sessionRowTokenSeed } from './persistence.js';
+import { NoOpPersistence, sessionRowTokenSeed, sessionToRow } from './persistence.js';
 import { computeOrchestratorHealth, type OrchestratorHealth } from './health.js';
 import { makeMailboxPersistenceForOrch } from './mailbox-persistence.js';
 import { buildResumeNotice } from './log-tail-reader.js';
@@ -45,17 +45,30 @@ import type { ProviderRegistry } from '../providers/registry.js';
 import { resolveAgentDefaults } from '../providers/resolve.js';
 import type { AgentProvider } from '../providers/types.js';
 import type { TaskboardStore } from '../taskboard/store.js';
+import type { HostTunnels } from '../exec-hosts/tunnels.js';
 import {
+  BUILTIN_EXEC_HOST_ID,
+  ExecHostConfigError,
   ExecHostRegistry,
+  hookTokenFor,
   hookUrlFor,
+  isRemoteExecHost,
   isSshExecHost,
   mcpEndpointFor,
   requireAgentExecHost,
+  resolveExecHostId,
   sessionRuntimeFor,
   type ExecHost,
 } from '../exec-hosts/index.js';
 
 const log = withModule('orchestrator');
+
+/** `Session.stopReason` of an agent whose ssh link died (plan §4.7). */
+const TRANSPORT_LOST = 'transport-lost';
+/** Delays between in-place resume attempts after a transport loss. */
+const TRANSPORT_RESUME_BACKOFF_MS = [2_000, 5_000, 10_000, 20_000, 30_000, 60_000];
+/** Past this, a transport-lost session stays `interrupted` (a lead stops its team). */
+const TRANSPORT_RESUME_GIVE_UP_MS = 30 * 60_000;
 
 /** The monitoring readers of the sessions on one exec host. */
 interface TranscriptReaders {
@@ -82,6 +95,12 @@ export interface OrchestratorInit {
    * back to `config.defaultProvider` (itself `'claude'` by default).
    */
   defaultProvider?: string;
+  /**
+   * Exec host every session of this team runs on unless it names its own
+   * (docs/internal/plans/plan_exec_hosts.md §3). `null`/absent = no team-level
+   * choice: the role's default, then the built-in host.
+   */
+  defaultExecHost?: string | null;
   leadPreamble: string | null;
   workerPreamble: string | null;
   lead: {
@@ -120,6 +139,8 @@ export interface OrchestratorView {
   defaultPermissionMode: PermissionMode;
   /** Team-level provider default. Each session's own is on `SessionView.provider`. */
   defaultProvider: string;
+  /** Team-level exec host, when one was chosen. Absent = none (additive). */
+  defaultExecHost?: string;
   leadPreamble: string | null;
   workerPreamble: string | null;
   createdAt: string;
@@ -215,7 +236,7 @@ export interface OrchestratorDeps {
    * importables.md §2.1, durable channel). Called at EACH spawn so the preamble
    * reflects the CURRENT activation. Mirrors `pluginTools`. Omitted ⇒ none.
    */
-  skills?: (orchestratorId: string, sessionId: string) => readonly SkillFragment[];
+  skills?: (orchestratorId: string, sessionId: string, hostId?: string) => readonly SkillFragment[];
   /**
    * Durable task-board store (docs/tableau-de-taches.md). When present, each
    * NEWLY-spawned worker (not a resumed one) auto-gets a `todo` card assigned to
@@ -255,6 +276,18 @@ export interface OrchestratorDeps {
    * the built-in host; that is also all a shared one holds today (Lot 1).
    */
   execHosts?: ExecHostRegistry;
+  /**
+   * Master / prepare / orphan-kill services of the user-defined hosts. Absent
+   * (unit tests, embedders) ⇒ a session on a remote host is never resumed
+   * after a transport loss (it stays `interrupted`), and `resume()` skips the
+   * readiness step — the cached health then decides alone.
+   */
+  execHostTunnels?: HostTunnels;
+  /**
+   * The role-level default exec host, read LIVE at each spawn (resolution
+   * `session > team > role > builtin`, plan §3). Omitted ⇒ no role layer.
+   */
+  execHostDefaultFor?: (roleId: string | null) => string | null;
 }
 
 export interface StartOptions {
@@ -284,6 +317,11 @@ export interface WorkerSpec {
    * fed by `team.spawn_worker` and, from Lot 7, by the UI.
    */
   provider?: string;
+  /**
+   * Exec host for THIS worker (plan §3). Omitted ⇒ the team default, then the
+   * role's, then the built-in host. Resolved and persisted on the session.
+   */
+  execHost?: string | null;
   /** Optional override that wins over the orchestrator-level worker preamble. */
   preamble?: string | null;
   /** Test hooks — same as StartOptions for the lead. */
@@ -395,6 +433,8 @@ export class Orchestrator {
   readonly defaultPermissionMode: PermissionMode;
   /** Team-level provider id (see `_resolveProvider` for id → adapter). */
   readonly defaultProvider: string;
+  /** See `OrchestratorInit.defaultExecHost`. */
+  readonly defaultExecHost: string | null;
   /** Adapter lookup — public so the MCP layer can validate a requested id. */
   readonly providerRegistry: ProviderRegistry;
   readonly leadPreamble: string | null;
@@ -433,7 +473,7 @@ export class Orchestrator {
   private readonly _features: (() => Record<FeatureName, boolean>) | null;
   private readonly _taskboard: TaskboardStore | null;
   private readonly _skills:
-    | ((orchestratorId: string, sessionId: string) => readonly SkillFragment[])
+    | ((orchestratorId: string, sessionId: string, hostId?: string) => readonly SkillFragment[])
     | null;
   /** Monitoring — model context limits (`null` ⇒ the pinned table answers). */
   private readonly _modelCatalogue: ModelCatalogue | null;
@@ -447,6 +487,15 @@ export class Orchestrator {
   } | null;
   /** Where each session's agent runs. See `OrchestratorDeps.execHosts`. */
   private readonly _execHosts: ExecHostRegistry;
+  /** See `OrchestratorDeps.execHostTunnels`. */
+  private readonly _tunnels: HostTunnels | null;
+  /** See `OrchestratorDeps.execHostDefaultFor`. */
+  private readonly _execHostDefaultFor: ((roleId: string | null) => string | null) | null;
+  /**
+   * Sessions waiting to be resumed in place after a transport loss (plan
+   * §4.7), keyed by session id. Holds the pending timer so a stop can cancel it.
+   */
+  private readonly _transportResumes = new Map<string, NodeJS.Timeout>();
   /**
    * Monitoring — transcript tail / range readers and codex rollout lister, ONE
    * SET PER EXEC HOST, built on first use. They used to be chosen once per
@@ -500,10 +549,11 @@ export class Orchestrator {
    * discipline, so it must fail loudly), this section is advisory. Losing a
    * capability listing is worth strictly less than losing the team.
    */
-  private _readSkills(sessionId: string): readonly SkillFragment[] {
+  private _readSkills(sessionId: string, hostId: string): readonly SkillFragment[] {
     if (!this._skills) return [];
     try {
-      return this._skills(this.id, sessionId);
+      // The host decides WHERE the skill assets are staged (plan §4.2).
+      return this._skills(this.id, sessionId, hostId);
     } catch (err) {
       log.warn({
         event: 'orch.skills_unavailable',
@@ -565,6 +615,9 @@ export class Orchestrator {
     this._modelCatalogue = deps.modelCatalogue ?? null;
     this._callLedger = deps.callLedger ?? new CallLedger(this.persistence.db);
     this._execHosts = deps.execHosts ?? new ExecHostRegistry(config);
+    this._tunnels = deps.execHostTunnels ?? null;
+    this._execHostDefaultFor = deps.execHostDefaultFor ?? null;
+    this.defaultExecHost = init.defaultExecHost ?? null;
     // Phase 8 — write-through mailbox: every push/markDelivered routes to
     // SQLite via the hook below. Constructed AFTER persistence is set.
     // The hook impl is provided by mailbox-persistence.ts to keep the DB
@@ -593,13 +646,73 @@ export class Orchestrator {
   }
 
   /**
-   * The exec host a new session runs on. Lot 1: always the built-in host (the
-   * resolution `session > team > role > builtin` and its persistence arrive in
-   * Lot 2). Throws `ExecHostConfigError` on an incomplete ssh config — the
-   * session is NOT built, rather than silently built as a local one.
+   * The exec host id a NEW session resolves to: `session > team > role >
+   * builtin` (plan §3) — the pure rule, see `resolveExecHostId`.
    */
-  private _hostForSession(): ExecHost {
-    return requireAgentExecHost(this._execHosts.builtin);
+  resolveExecHostId(sessionLevel: string | null | undefined): string {
+    let roleLevel: string | null = null;
+    if (this._execHostDefaultFor) {
+      try {
+        roleLevel = this._execHostDefaultFor(this.roleId);
+      } catch {
+        // A role-store hiccup must not move a session elsewhere silently — but
+        // it must not block the spawn either: no role layer this time.
+        roleLevel = null;
+      }
+    }
+    return resolveExecHostId({
+      session: sessionLevel ?? null,
+      team: this.defaultExecHost,
+      role: roleLevel,
+    });
+  }
+
+  /**
+   * The exec host a session runs on, by id (`null` = built-in), or a THROW:
+   * unknown / disabled host and incomplete ssh config are `ExecHostConfigError`,
+   * a user-defined host whose cached health is not `ok` is
+   * `ExecHostUnavailableError` — the session is NOT built, never silently built
+   * somewhere else. The health check is in memory only (the fail-fast guard,
+   * plan §4.2); callers that can await run `HostTunnels.ensureReady` first.
+   *
+   * Also refuses what a remote host cannot run: opencode (plan §1 non-goals —
+   * its control plane needs a `-L` forward that does not exist), and a cwd
+   * outside the host's workspace (§4.2: all sessions of a team must see the
+   * same tree, and the agent would otherwise `cd` into nothing).
+   */
+  private _hostForSession(
+    hostId: string | null | undefined,
+    check: { providerId: string; cwd: string },
+  ): ExecHost {
+    const host = requireAgentExecHost(this._execHosts.require(hostId ?? BUILTIN_EXEC_HOST_ID));
+    if (isRemoteExecHost(host)) {
+      if (check.providerId === 'opencode') {
+        throw new ExecHostConfigError(host.id, 'opencode cannot run on a remote exec host');
+      }
+      const ws = host.paths.workspaceRoot;
+      if (check.cwd !== ws && !check.cwd.startsWith(ws + '/')) {
+        throw new ExecHostConfigError(
+          host.id,
+          `cwd ${check.cwd} is not under this host's workspace (${ws})`,
+        );
+      }
+      this._execHosts.assertUsable(host);
+    }
+    return host;
+  }
+
+  /** The host-health hooks of a session on `host` (`SessionInit.hostHooks`). */
+  private _hostHooksFor(host: ExecHost): SessionInit['hostHooks'] {
+    if (!isRemoteExecHost(host)) return null;
+    const registry = this._execHosts;
+    const tunnels = this._tunnels;
+    return {
+      mayTouchMount: () => registry.health(host.id).state === 'ok',
+      onTransportLost: () => {
+        if (tunnels) tunnels.noteTransportLost(host.id);
+        else registry.setHealth(host.id, 'down', 'transport-lost');
+      },
+    };
   }
 
   /**
@@ -614,10 +727,12 @@ export class Orchestrator {
   private _transportFor(host: ExecHost): Pick<
     SessionInit,
     | 'execHost'
+    | 'hostHooks'
     | 'mcpRuntimeDir'
     | 'mcpHost'
     | 'mcpPort'
     | 'hookUrl'
+    | 'hookToken'
     | 'runtimeRoot'
     | 'sourceDir'
     | 'siblingSource'
@@ -637,6 +752,10 @@ export class Orchestrator {
       mcpHost: mcp.host,
       mcpPort: mcp.port,
       hookUrl: hookUrlFor(host),
+      // Per-host bearer (plan §4.5): the instance token for the built-in host,
+      // a derived one for a user-defined host.
+      hookToken: hookTokenFor(host, this.config),
+      hostHooks: this._hostHooksFor(host),
     };
   }
 
@@ -700,6 +819,7 @@ export class Orchestrator {
     }
 
     const sessionId = crypto.randomUUID();
+    const leadHostId = this.resolveExecHostId(null);
     // Resolved BEFORE the preamble because the preamble is rendered for it: the
     // CLIs do not agree on what an MCP tool is called, and a text that names
     // tools the agent does not have is a team member that cannot reach its
@@ -740,13 +860,16 @@ export class Orchestrator {
       customOverride: this.init.lead.preamble ?? this.leadPreamble,
       mcpToolName: (n) => provider.mcpToolName(n),
       pluginTools: this._readPluginTools(),
-      skills: this._readSkills(sessionId),
+      skills: this._readSkills(sessionId, leadHostId),
       // Strip OFF features' preamble sections + lint stale mentions (D5).
       features: this._features?.() ?? null,
     });
 
     // Resolved before the Session is built: an unusable host throws here.
-    const host = this._hostForSession();
+    const host = this._hostForSession(leadHostId, {
+      providerId: provider.id,
+      cwd: this.init.lead.cwd,
+    });
     const transport = this._transportFor(host);
     const lead = new Session({
       id: sessionId,
@@ -784,7 +907,6 @@ export class Orchestrator {
       // the Notification hook. The CLAUDE_CONFIG_DIR sub-tree lives under
       // <dataDir>/.claude-runtime/sessions/<id>/. We pass the resolved
       // hookToken + main HTTP port so the hook command can POST back.
-      hookToken: this.config.hookToken,
       mainHttpPort: this.config.port,
       contextUsage: this._contextUsageWiring(provider, leadModel, host),
     });
@@ -811,6 +933,138 @@ export class Orchestrator {
     lead.once('exit', () => this._onLeadExit());
 
     return lead;
+  }
+
+  /**
+   * Build the lead `Session` from a persisted (or snapshotted) row, with a
+   * resume notice — shared by boot `resume()` and the in-place resume after a
+   * transport loss (plan §4.7), so both bring a lead back identically.
+   */
+  private _leadSessionFromRow(leadRow: SessionRow, leadNotice: string): Session {
+    // Resume on the provider the lead was ACTUALLY running (a mixed team's lead
+    // may differ from the team default) — and render its preamble for THAT
+    // provider, or a resumed gemini lead would come back with claude's tool
+    // names.
+    const provider = this._resolveProvider(leadRow.provider);
+    // The row is one coherent tuple, so this normally returns it verbatim. It
+    // earns its place on the two paths where the row is NOT coherent: a
+    // `permission_mode` written before server-side coercion existed, and a row
+    // naming a provider this build cannot resolve (`_resolveProvider` then
+    // hands back a different CLI, which must not inherit the old model id).
+    const resolved = resolveAgentDefaults({
+      provider,
+      layers: [
+        {
+          source: 'session-row',
+          provider: leadRow.provider,
+          model: leadRow.model,
+          effort: leadRow.effort as EffortLevel,
+          permissionMode: leadRow.permission_mode as PermissionMode,
+        },
+      ],
+      fallbackProvider: this.defaultProvider,
+      context: { channel: 'resume', orchId: this.id, sessionId: leadRow.id },
+    });
+    // Build the preamble with the resume notice appended. We use the
+    // persisted `init.lead.preamble` (already in `this.init.lead.preamble`)
+    // OR the orchestrator-level `leadPreamble` for the customOverride —
+    // same precedence as `start()`.
+    const preamble = buildPreamble({
+      identity: {
+        name: leadRow.name,
+        role: leadRow.role,
+        sessionId: leadRow.id,
+        orchName: this.name,
+      },
+      isLead: true,
+      customOverride: this.init.lead.preamble ?? this.leadPreamble,
+      mcpToolName: (n) => provider.mcpToolName(n),
+      pluginTools: this._readPluginTools(),
+      skills: this._readSkills(leadRow.id, leadRow.exec_host ?? BUILTIN_EXEC_HOST_ID),
+      // Strip OFF features' preamble sections + lint stale mentions (D5).
+      features: this._features?.() ?? null,
+    });
+
+    // The host the lead ACTUALLY ran on, persisted on its row (NULL = the
+    // built-in host, every pre-exec-hosts row). Never re-resolved: a resumed
+    // agent comes back where its transcript and its tree are.
+    const host = this._hostForSession(leadRow.exec_host ?? BUILTIN_EXEC_HOST_ID, {
+      providerId: provider.id,
+      cwd: leadRow.cwd,
+    });
+    const transport = this._transportFor(host);
+    return new Session({
+      id: leadRow.id,
+      startedAt: leadRow.started_at,
+      // Monitoring — the operator's running total survives the restart.
+      messagesProcessed: leadRow.messages_processed ?? 0,
+      tokenUsage: sessionRowTokenSeed(leadRow),
+      // Lot 13 — the reported bill cannot be recomputed; without this seed a
+      // redeploy would silently reset it to the estimate.
+      reportedCostUsd: leadRow.reported_cost_usd ?? null,
+      orchestratorId: this.id,
+      name: leadRow.name,
+      role: leadRow.role,
+      type: 'lead',
+      builtinTools: this._builtinToolsFor('lead'),
+      cwd: leadRow.cwd,
+      initialPrompt: leadRow.initial_prompt,
+      preamble,
+      resumeNotice: leadNotice,
+      model: resolved.model,
+      effort: resolved.effort,
+      permissionMode: resolved.permissionMode,
+      provider,
+      logsDir: this.config.logsDir,
+      ...transport,
+      onStateChange: (s, force) => this._onSessionState(s, force),
+      onContextReset: (s, cmd) => this._onSessionContextReset(s, cmd),
+      // docs/auto-compact.md D1/D2 — the task boundary of this agent.
+      onIdle: (s) => this._onSessionIdle(s),
+      idleThresholdMs: this.config.idleThresholdMs,
+      autoCompactBytes: this.config.contextAutoCompactBytes,
+      // docs/auto-compact.md §8.1 (D9) — "resume" line after each `/compact`.
+      // `=== true`: a hand-built partial `Config` (tests, embedders) without
+      // the key keeps the v0.10.0 behaviour, like `autoCompactPct` undefined
+      // reads as `disabled`.
+      continueAfterCompact: this.config.continueAfterCompact === true,
+      mainHttpPort: this.config.port,
+      contextUsage: this._contextUsageWiring(provider, resolved.model, host),
+    });
+  }
+
+  /**
+   * Resume-time readiness of every user-defined host among `rows`: master +
+   * prepare (`ensureReady`), then the orphan kill of each of those sessions.
+   * Errors are LOGGED, not thrown: the session on an unready host then fails
+   * at construction with the host's reason (cached health), which is what
+   * marks it, without blocking the rest of the team.
+   */
+  private async _readyHostsForResume(rows: readonly SessionRow[]): Promise<void> {
+    const tunnels = this._tunnels;
+    if (!tunnels) return;
+    const byHost = new Map<string, SessionRow[]>();
+    for (const r of rows) {
+      const id = r.exec_host ?? BUILTIN_EXEC_HOST_ID;
+      if (id === BUILTIN_EXEC_HOST_ID) continue;
+      const list = byHost.get(id) ?? [];
+      list.push(r);
+      byHost.set(id, list);
+    }
+    for (const [hostId, list] of byHost) {
+      try {
+        const host = this._execHosts.require(hostId);
+        await tunnels.ensureReady(host, { budgetMs: 60_000 });
+        for (const r of list) await tunnels.killOrphans(host, r.id);
+      } catch (err) {
+        log.warn({
+          event: 'resume.exec_host_not_ready',
+          orchId: this.id,
+          hostId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
   }
 
   /**
@@ -854,92 +1108,13 @@ export class Orchestrator {
 
     const leadRow = opts.leadRow;
     const leadNotice = buildResumeNotice(leadRow.log_path, opts.banner);
-
-    // Resume on the provider the lead was ACTUALLY running (a mixed team's lead
-    // may differ from the team default) — and render its preamble for THAT
-    // provider, or a resumed gemini lead would come back with claude's tool
-    // names.
-    const provider = this._resolveProvider(leadRow.provider);
-    // The row is one coherent tuple, so this normally returns it verbatim. It
-    // earns its place on the two paths where the row is NOT coherent: a
-    // `permission_mode` written before server-side coercion existed, and a row
-    // naming a provider this build cannot resolve (`_resolveProvider` then
-    // hands back a different CLI, which must not inherit the old model id).
-    const resolved = resolveAgentDefaults({
-      provider,
-      layers: [
-        {
-          source: 'session-row',
-          provider: leadRow.provider,
-          model: leadRow.model,
-          effort: leadRow.effort as EffortLevel,
-          permissionMode: leadRow.permission_mode as PermissionMode,
-        },
-      ],
-      fallbackProvider: this.defaultProvider,
-      context: { channel: 'resume', orchId: this.id, sessionId: leadRow.id },
-    });
-    // Build the preamble with the resume notice appended. We use the
-    // persisted `init.lead.preamble` (already in `this.init.lead.preamble`)
-    // OR the orchestrator-level `leadPreamble` for the customOverride —
-    // same precedence as `start()`.
-    const preamble = buildPreamble({
-      identity: {
-        name: leadRow.name,
-        role: leadRow.role,
-        sessionId: leadRow.id,
-        orchName: this.name,
-      },
-      isLead: true,
-      customOverride: this.init.lead.preamble ?? this.leadPreamble,
-      mcpToolName: (n) => provider.mcpToolName(n),
-      pluginTools: this._readPluginTools(),
-      skills: this._readSkills(leadRow.id),
-      // Strip OFF features' preamble sections + lint stale mentions (D5).
-      features: this._features?.() ?? null,
-    });
-
-    const host = this._hostForSession();
-    const transport = this._transportFor(host);
-    const lead = new Session({
-      id: leadRow.id,
-      startedAt: leadRow.started_at,
-      // Monitoring — the operator's running total survives the restart.
-      messagesProcessed: leadRow.messages_processed ?? 0,
-      tokenUsage: sessionRowTokenSeed(leadRow),
-      // Lot 13 — the reported bill cannot be recomputed; without this seed a
-      // redeploy would silently reset it to the estimate.
-      reportedCostUsd: leadRow.reported_cost_usd ?? null,
-      orchestratorId: this.id,
-      name: leadRow.name,
-      role: leadRow.role,
-      type: 'lead',
-      builtinTools: this._builtinToolsFor('lead'),
-      cwd: leadRow.cwd,
-      initialPrompt: leadRow.initial_prompt,
-      preamble,
-      resumeNotice: leadNotice,
-      model: resolved.model,
-      effort: resolved.effort,
-      permissionMode: resolved.permissionMode,
-      provider,
-      logsDir: this.config.logsDir,
-      ...transport,
-      onStateChange: (s, force) => this._onSessionState(s, force),
-      onContextReset: (s, cmd) => this._onSessionContextReset(s, cmd),
-      // docs/auto-compact.md D1/D2 — the task boundary of this agent.
-      onIdle: (s) => this._onSessionIdle(s),
-      idleThresholdMs: this.config.idleThresholdMs,
-      autoCompactBytes: this.config.contextAutoCompactBytes,
-      // docs/auto-compact.md §8.1 (D9) — "resume" line after each `/compact`.
-      // `=== true`: a hand-built partial `Config` (tests, embedders) without
-      // the key keeps the v0.10.0 behaviour, like `autoCompactPct` undefined
-      // reads as `disabled`.
-      continueAfterCompact: this.config.continueAfterCompact === true,
-      hookToken: this.config.hookToken,
-      mainHttpPort: this.config.port,
-      contextUsage: this._contextUsageWiring(provider, resolved.model, host),
-    });
+    // A remote host must be READY (master up, prepare done) before the
+    // synchronous Session construction, and the previous incarnation's agents
+    // there killed: a server restart closes our ssh clients, but a remote CLI
+    // and its tool subprocesses may survive it (plan §4.7). Every host the team
+    // used, once.
+    await this._readyHostsForResume([leadRow, ...opts.workerRows]);
+    const lead = this._leadSessionFromRow(leadRow, leadNotice);
 
     this._leadSessionId = lead.id;
     this.sessions.set(lead.id, lead);
@@ -981,6 +1156,8 @@ export class Orchestrator {
           effort: workerRow.effort as EffortLevel,
           permissionMode: workerRow.permission_mode as PermissionMode,
           provider: workerRow.provider,
+          // Where it ran — never re-resolved (NULL = built-in, legacy rows).
+          execHost: workerRow.exec_host ?? BUILTIN_EXEC_HOST_ID,
           existingId: workerRow.id,
           startedAt: workerRow.started_at,
           messagesProcessed: workerRow.messages_processed ?? 0,
@@ -1073,6 +1250,12 @@ export class Orchestrator {
     // Phase 8: reuse the persisted id when resuming so the row + log path
     // + mailbox routing stay stable; otherwise mint a fresh UUID.
     const sessionId = spec.existingId ?? crypto.randomUUID();
+    // A resumed worker (`existingId`) comes back on the host its row names; a
+    // new one resolves `spec > team > role > builtin`.
+    const hostId =
+      spec.existingId != null
+        ? (spec.execHost ?? BUILTIN_EXEC_HOST_ID)
+        : this.resolveExecHostId(spec.execHost);
     const preambleText = buildPreamble({
       identity: {
         name: spec.name,
@@ -1086,12 +1269,12 @@ export class Orchestrator {
       // necessarily the team default (`team.spawn_worker({ provider })`).
       mcpToolName: (n) => provider.mcpToolName(n),
       pluginTools: this._readPluginTools(),
-      skills: this._readSkills(sessionId),
+      skills: this._readSkills(sessionId, hostId),
       // Strip OFF features' preamble sections + lint stale mentions (D5).
       features: this._features?.() ?? null,
     });
 
-    const host = this._hostForSession();
+    const host = this._hostForSession(hostId, { providerId: provider.id, cwd });
     const transport = this._transportFor(host);
     const worker = new Session({
       id: sessionId,
@@ -1127,7 +1310,6 @@ export class Orchestrator {
       // the key keeps the v0.10.0 behaviour, like `autoCompactPct` undefined
       // reads as `disabled`.
       continueAfterCompact: this.config.continueAfterCompact === true,
-      hookToken: this.config.hookToken,
       mainHttpPort: this.config.port,
       contextUsage: this._contextUsageWiring(provider, model, host),
     });
@@ -1786,6 +1968,8 @@ export class Orchestrator {
       // claude team would bring it back as claude — with `old.model` (a gemini
       // id) still pinned, which then fails inside the agent's PTY.
       provider: old.toView().provider,
+      // Same machine as before: a restart is not a migration.
+      execHost: old.execHostId,
     };
     // Kill the old session if it's still alive — otherwise leave it as-is
     // (its row stays in history). Even terminated, mark the stop reason so
@@ -1820,6 +2004,7 @@ export class Orchestrator {
       this._setStatus('stopping');
     }
     this._stopReason ??= reason;
+    this._cancelTransportResumes();
     for (const s of this.sessions.values()) {
       s.stop(reason, 5000);
     }
@@ -1855,6 +2040,7 @@ export class Orchestrator {
     // Suppress the lead/worker exit cascade so the dying PTYs don't drag
     // the orch into 'stopping' via _onLeadExit → this.stop('lead-stopped').
     this._shuttingDownForRestart = true;
+    this._cancelTransportResumes();
     for (const s of this.sessions.values()) {
       s.stop(reason, 5000);
     }
@@ -1898,6 +2084,10 @@ export class Orchestrator {
     if (!session) return false;
     this.sessions.delete(id);
     this.mailbox.removeSession(id);
+    this._cancelTransportResume(id);
+    // plan §8 risk 6 — a removed session on a user-defined host takes its
+    // per-session dir off the host's disk. Guarded, best-effort, no-op locally.
+    session.cleanupHostArtifacts();
     this.persistence.db.hideSession(id);
     return true;
   }
@@ -1928,6 +2118,7 @@ export class Orchestrator {
       defaultEffort: this.defaultEffort,
       defaultPermissionMode: this.defaultPermissionMode,
       defaultProvider: this.defaultProvider,
+      ...(this.defaultExecHost ? { defaultExecHost: this.defaultExecHost } : {}),
       leadPreamble: this.leadPreamble,
       workerPreamble: this.workerPreamble,
       createdAt: this.createdAt,
@@ -2068,11 +2259,147 @@ export class Orchestrator {
     }
   }
 
+  /**
+   * Resume `old` IN PLACE (same id, same row, same transcript tree) once its
+   * exec host answers again, after a transport loss (plan §4.7).
+   *
+   * Each attempt: `ensureReady` (re-creates the master — retrying through
+   * "port in use" while the host still holds the old forwards — and redoes the
+   * prepare round trip), then the orphan kill (the remote CLI and its tool
+   * subprocesses usually survive a blip, and a second agent on the same cwd
+   * and transcript is the one outcome that must never happen), then the spawn.
+   * Backoff between attempts; gives up after `TRANSPORT_RESUME_GIVE_UP_MS`
+   * (the session stays `interrupted`; a lead then takes the team down as an
+   * ordinary lead exit would have).
+   */
+  private _scheduleTransportResume(old: Session, attempt = 0, firstAt = Date.now()): void {
+    const tunnels = this._tunnels;
+    if (!tunnels) return;
+    this._cancelTransportResume(old.id);
+    if (Date.now() - firstAt > TRANSPORT_RESUME_GIVE_UP_MS) {
+      log.warn({ event: 'transport_resume.gave_up', orchId: this.id, sessionId: old.id, attempt });
+      if (old.id === this._leadSessionId && this._status === 'running') this.stop('transport-lost');
+      return;
+    }
+    const delay =
+      TRANSPORT_RESUME_BACKOFF_MS[Math.min(attempt, TRANSPORT_RESUME_BACKOFF_MS.length - 1)] as number;
+    log.info({
+      event: 'transport_resume.scheduled',
+      orchId: this.id,
+      sessionId: old.id,
+      hostId: old.execHostId,
+      attempt,
+      delayMs: delay,
+    });
+    const timer = setTimeout(() => {
+      this._transportResumes.delete(old.id);
+      void this._attemptTransportResume(old, tunnels).then((done) => {
+        if (!done && this._stillResumable(old)) {
+          this._scheduleTransportResume(old, attempt + 1, firstAt);
+        }
+      });
+    }, delay);
+    timer.unref?.();
+    this._transportResumes.set(old.id, timer);
+  }
+
+  /** The team still wants `old` back, and nothing replaced it meanwhile. */
+  private _stillResumable(old: Session): boolean {
+    return (
+      this._status === 'running' &&
+      !this._shuttingDownForRestart &&
+      this.sessions.get(old.id) === old
+    );
+  }
+
+  /** One attempt; `true` when the session is back (or no longer wanted). */
+  private async _attemptTransportResume(old: Session, tunnels: HostTunnels): Promise<boolean> {
+    if (!this._stillResumable(old)) return true;
+    const started = Date.now();
+    try {
+      const host = this._execHosts.require(old.execHostId);
+      await tunnels.ensureReady(host, { budgetMs: 60_000 });
+      const remaining = await tunnels.killOrphans(host, old.id);
+      if (remaining !== 0) {
+        // Never start a second agent next to a survivor we could not kill.
+        throw new Error(`orphan kill left ${remaining ?? 'an unknown number of'} process(es)`);
+      }
+      if (!this._stillResumable(old)) return true;
+      const notice = buildResumeNotice(old.logPath);
+      if (old.id === this._leadSessionId) {
+        const row = { ...sessionToRow(old.toView(), old.initialPromptRaw), exec_host: host.id };
+        const lead = this._leadSessionFromRow(row, notice);
+        this.sessions.set(lead.id, lead);
+        eventBus.emitEvent({
+          kind: 'session.created',
+          orchestratorId: this.id,
+          sessionId: lead.id,
+          payload: lead.toView(),
+        });
+        this.persistence.writeSession(lead, { force: true });
+        lead.once('exit', () => this._onLeadExit());
+      } else {
+        const v = old.toView();
+        this.addWorker({
+          name: old.name,
+          role: old.role,
+          prompt: old.initialPromptRaw ?? '',
+          cwd: old.cwd,
+          model: old.model,
+          effort: old.effort,
+          permissionMode: old.permissionMode,
+          provider: v.provider,
+          execHost: host.id,
+          existingId: old.id,
+          startedAt: old.startedAt,
+          messagesProcessed: old.messagesProcessed,
+          tokenUsage: old.tokenUsage,
+          reportedCostUsd: old.reportedCostUsd,
+          resumeNotice: notice,
+        });
+      }
+      log.info({
+        event: 'transport_resume.ok',
+        orchId: this.id,
+        sessionId: old.id,
+        hostId: host.id,
+        ms: Date.now() - started,
+      });
+      return true;
+    } catch (err) {
+      log.warn({
+        event: 'transport_resume.attempt_failed',
+        orchId: this.id,
+        sessionId: old.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  private _cancelTransportResume(id: string): void {
+    const t = this._transportResumes.get(id);
+    if (t) clearTimeout(t);
+    this._transportResumes.delete(id);
+  }
+
+  private _cancelTransportResumes(): void {
+    for (const t of this._transportResumes.values()) clearTimeout(t);
+    this._transportResumes.clear();
+  }
+
   private _onLeadExit(): void {
     if (this._status === 'stopped' || this._status === 'failed') return;
     if (this._shuttingDownForRestart) {
       // Process is going down — leave the orch row in 'running' so the
       // next boot's loadResumableState picks it up via auto-resume.
+      return;
+    }
+    // plan §4.7 — the LINK to the lead's host died, not the lead: keep the
+    // team (workers elsewhere carry on) and bring the lead back in place.
+    const lead = this.lead;
+    if (lead && this._status === 'running' && lead.stopReason === TRANSPORT_LOST) {
+      this._scheduleTransportResume(lead);
       return;
     }
     if (this._status === 'stopping') {
@@ -2113,6 +2440,18 @@ export class Orchestrator {
     // so the hide happens even when the orchestrator itself is also shutting
     // down (clean cascade).
     if (worker.hideAfterExit) this.hideSession(worker.id);
+
+    // plan §4.7 — transport lost, not a crash: no anomaly mail to the lead
+    // (`interrupted` is a clean status below), and the worker comes back in
+    // place once its host answers again.
+    if (
+      worker.stopReason === TRANSPORT_LOST &&
+      this._status === 'running' &&
+      !this._shuttingDownForRestart &&
+      this.sessions.get(worker.id) === worker
+    ) {
+      this._scheduleTransportResume(worker);
+    }
 
     const lead = this.lead;
     if (!lead) return; // lead already gone — no point notifying anyone

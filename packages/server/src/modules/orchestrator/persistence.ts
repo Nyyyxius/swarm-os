@@ -235,6 +235,7 @@ export function orchToRow(
     // Phase 8 — auto-resume audit.
     last_resumed_at: view.lastResumedAt,
     resume_count: view.resumeCount,
+    default_exec_host: view.defaultExecHost ?? null,
   };
 }
 
@@ -254,6 +255,8 @@ export function sessionToRow(
     effort: view.effort,
     permission_mode: view.permissionMode,
     provider: view.provider,
+    // Absent on the view = the built-in host = NULL, as for every legacy row.
+    exec_host: view.execHost ?? null,
     status: view.status,
     pid: view.pid,
     started_at: view.startedAt,
@@ -308,6 +311,7 @@ export function rowToOrchView(
     // Legacy rows predate the column; SQLite's ADD COLUMN default already made
     // them 'claude', the `??` only covers a hand-written row.
     defaultProvider: row.default_provider ?? 'claude',
+    ...(row.default_exec_host ? { defaultExecHost: row.default_exec_host } : {}),
     leadPreamble: row.lead_preamble,
     workerPreamble: row.worker_preamble,
     createdAt: row.created_at,
@@ -446,6 +450,7 @@ export function rowToSessionView(
     effort: row.effort as SessionView['effort'],
     permissionMode: row.permission_mode as SessionView['permissionMode'],
     provider: row.provider ?? 'claude',
+    ...(row.exec_host ? { execHost: row.exec_host } : {}),
     status: row.status,
     pid: row.pid,
     startedAt: row.started_at,

@@ -1,0 +1,409 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+/**
+ * A team on a USER-DEFINED exec host (docs/internal/plans/plan_exec_hosts.md,
+ * Lot 2), end to end inside the server: what is spawned (the ssh client argv +
+ * remote command), what is written under the host's mount, what is refused, and
+ * the transport-lost path (classification, guard, in-place resume).
+ *
+ * The snapshot (`__snapshots__/remote-host.txt`) is the remote twin of
+ * `builtin-freeze.*.txt`: a change to it changes what an agent on a remote host
+ * sees, and must be deliberate.
+ */
+
+const spawned = vi.hoisted(() => [] as Array<{ file: string; args: string[] }>);
+
+vi.mock('node-pty', () => ({
+  spawn: (file: string, args: string[]) => {
+    spawned.push({ file, args: [...args] });
+    return {
+      pid: 4242,
+      onData: () => ({ dispose: () => undefined }),
+      onExit: () => ({ dispose: () => undefined }),
+      write: () => undefined,
+      resize: () => undefined,
+      kill: () => undefined,
+    };
+  },
+}));
+
+vi.mock('../orchestrator/preamble.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../orchestrator/preamble.js')>();
+  return { ...actual, buildPreamble: () => '<PREAMBLE>' };
+});
+
+import { Orchestrator } from '../orchestrator/index.js';
+import { FakeAgentProcess } from '../orchestrator/agent-process.js';
+import type { Session } from '../orchestrator/session.js';
+import type { Config } from '../../config.js';
+import { ExecHostRegistry, ExecHostUnavailableError } from './index.js';
+import type { HostTunnels } from './tunnels.js';
+
+let tmpRoot: string;
+let mount: string;
+const openOrchs: Orchestrator[] = [];
+const ORCH_ID = '00000000-0000-4000-8000-000000000002';
+
+function makeConfig(): Config {
+  const dataDir = path.join(tmpRoot, 'data');
+  const cfg = {
+    port: 8787,
+    hookUrl: 'http://127.0.0.1:8787',
+    mcpPort: 8788,
+    projectName: 'test',
+    defaultModel: 'claude-opus-4-8',
+    defaultEffort: 'high',
+    defaultPermissionMode: 'bypassPermissions',
+    defaultProvider: 'claude',
+    maxOrchestrators: 10,
+    maxPromptSizeBytes: 64 * 1024,
+    workspaceRoot: path.join(tmpRoot, 'workspace'),
+    dataDir,
+    logsDir: path.join(dataDir, 'logs'),
+    mcpRuntimeDir: path.join(tmpRoot, 'tmp-swarm-os'),
+    claudeSourceDir: path.join(tmpRoot, 'claude-source'),
+    claudeRuntimeDir: path.join(dataDir, '.claude-runtime'),
+    claudeJsonSource: null,
+    maxWorkersPerOrch: 5,
+    maxMessageSizeBytes: 1024,
+    maxInboxSize: 100,
+    idleThresholdMs: 2000,
+    contextUsageTtlMs: 15_000,
+    autoCompactPct: 0,
+    workerAutoCompactPct: 0,
+    continueAfterCompact: true,
+    token: 'tk',
+    hookToken: 'hook-token-xyz',
+    logLevel: 'fatal',
+    agentTransport: 'local',
+    sshTarget: null,
+    sshKey: '/host-ssh/id_ed25519',
+    sshPort: 22,
+    hostDataDir: null,
+    hostWorkspaceRoot: null,
+    geminiAuthType: null,
+  };
+  fs.mkdirSync(cfg.logsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dataDir, 'exec-hosts.json'),
+    JSON.stringify({
+      hosts: [
+        {
+          id: 'exec-1',
+          ssh: { target: 'agent@exec-1', keyPath: '/keys/exec-1', port: 2222 },
+          mount,
+          hostRoot: '/srv/swarm-exec',
+          home: '/home/agent',
+          remotePorts: { mcp: 20010, hook: 20011 },
+        },
+      ],
+    }),
+  );
+  return cfg as unknown as Config;
+}
+
+/** Tunnels double: records calls, host always comes back ready. */
+function fakeTunnels(registry: ExecHostRegistry): HostTunnels & { calls: string[] } {
+  const calls: string[] = [];
+  return {
+    calls,
+    ensureReady: async (h: { id: string }) => {
+      calls.push(`ready:${h.id}`);
+      registry.setHealth(h.id, 'ok');
+    },
+    killOrphans: async (_h: unknown, sid: string) => {
+      calls.push(`kill:${sid}`);
+      return 0;
+    },
+    noteTransportLost: (id: string) => {
+      calls.push(`lost:${id}`);
+      registry.setHealth(id, 'down', 'transport-lost');
+    },
+  } as unknown as HostTunnels & { calls: string[] };
+}
+
+function newOrch(
+  config: Config,
+  registry: ExecHostRegistry,
+  extra: { tunnels?: HostTunnels; defaultExecHost?: string | null; provider?: string } = {},
+): Orchestrator {
+  const orch = new Orchestrator(
+    {
+      id: ORCH_ID,
+      name: 'remote',
+      role: 'tester',
+      defaultModel: 'claude-opus-4-8',
+      defaultEffort: 'high',
+      defaultPermissionMode: 'bypassPermissions',
+      defaultProvider: extra.provider ?? 'claude',
+      defaultExecHost: extra.defaultExecHost === undefined ? 'exec-1' : extra.defaultExecHost,
+      leadPreamble: null,
+      workerPreamble: null,
+      lead: { cwd: path.join(mount, 'workspace', 'proj'), prompt: 'LEAD TASK' },
+    },
+    config,
+    { execHosts: registry, ...(extra.tunnels ? { execHostTunnels: extra.tunnels } : {}) },
+  );
+  openOrchs.push(orch);
+  return orch;
+}
+
+function dumpTree(root: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const e of entries) {
+      const p = path.join(dir, e.name);
+      const rel = path.relative(root, p);
+      if (e.isSymbolicLink()) out.push(`${rel} -> ${fs.readlinkSync(p)}`);
+      else if (e.isDirectory()) {
+        out.push(`${rel}/`);
+        walk(p);
+      } else {
+        out.push(`${rel} (${(fs.statSync(p).mode & 0o777).toString(8)})\n${fs.readFileSync(p, 'utf8')}\n<<EOF`);
+      }
+    }
+  };
+  walk(root);
+  return out;
+}
+
+function normalise(text: string, sessions: Session[]): string {
+  let t = text.split(tmpRoot).join('<TMP>');
+  sessions.forEach((s, i) => {
+    t = t.split(s.id).join(`<S${i}>`);
+    t = t.split(s.sessionSecret).join(`<SECRET${i}>`);
+  });
+  return t;
+}
+
+beforeEach(() => {
+  spawned.length = 0;
+  tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-remote-host-')));
+  mount = path.join(tmpRoot, 'mnt');
+  fs.mkdirSync(path.join(mount, 'workspace', 'proj'), { recursive: true });
+  fs.mkdirSync(path.join(mount, 'runtime', 'seed'), { recursive: true });
+  // The seed the prepare round trip would have fetched (forced onboarded).
+  fs.writeFileSync(
+    path.join(mount, 'runtime', 'seed', 'claude.json'),
+    JSON.stringify({ userID: 'remote-user', hasCompletedOnboarding: true }),
+  );
+});
+
+afterEach(async () => {
+  for (const o of openOrchs) {
+    try {
+      for (const s of o.listSessions()) s.stop('test-cleanup', 0);
+    } catch {
+      /* ignore */
+    }
+  }
+  openOrchs.length = 0;
+  await new Promise((r) => setTimeout(r, 20));
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+describe('a team on a user-defined exec host', () => {
+  it('spawns mux clients with a pid file and the session marker; files land under the mount (snapshot)', async () => {
+    const config = makeConfig();
+    const registry = new ExecHostRegistry(config);
+    registry.setHealth('exec-1', 'ok');
+    const orch = newOrch(config, registry);
+    const lead = orch.start();
+    const codex = orch.addWorker({ name: 'w-codex', role: 'dev', prompt: 'CODEX TASK', provider: 'codex', model: 'gpt-5.5' });
+    const sessions = [lead, codex];
+    expect(lead.toView().execHost).toBe('exec-1');
+    expect(lead.execHostId).toBe('exec-1');
+
+    const parts: string[] = [];
+    for (const [i, s] of sessions.entries()) {
+      parts.push(`## session S${i} status=${s.status} configDir=${s.claudeConfigDir ?? 'null'}`);
+    }
+    for (const [i, sp] of spawned.entries()) {
+      parts.push(`## spawn #${i} file=${sp.file}`);
+      for (const a of sp.args) parts.push(`argv: ${a}`);
+    }
+    parts.push('## mount runtime');
+    parts.push(...dumpTree(path.join(mount, 'runtime')));
+    const dump = normalise(parts.join('\n'), sessions) + '\n';
+    await expect(dump).toMatchFileSnapshot('./__snapshots__/remote-host.txt');
+
+    // The key properties, spelled out so a snapshot refresh cannot hide them.
+    const leadArgs = spawned[0]?.args ?? [];
+    expect(leadArgs).toContain('ControlMaster=no');
+    expect(leadArgs).toContain('ProxyCommand=false');
+    expect(leadArgs).not.toContain('-R');
+    const remote = leadArgs[leadArgs.length - 1] ?? '';
+    expect(remote).toContain(`SWARM_OS_SESSION_ID='\\''${lead.id}'\\''`);
+    expect(remote).toContain(`/srv/swarm-exec/runtime/pids/${lead.id}`);
+    expect(remote).toContain("cd '\\''/srv/swarm-exec/workspace/proj'\\''");
+    const settings = fs.readFileSync(path.join(lead.claudeConfigDir ?? '', 'settings.json'), 'utf8');
+    expect(settings).toContain('http://127.0.0.1:20011/hooks/notification');
+    expect(settings).not.toContain('hook-token-xyz'); // the host's own token, not the instance's
+    expect(settings).toContain('-s -m 5 -X POST');
+    const seed = JSON.parse(fs.readFileSync(path.join(lead.claudeConfigDir ?? '', '.claude.json'), 'utf8'));
+    expect(seed.hasCompletedOnboarding).toBe(true);
+    expect(seed.userID).toBe('remote-user');
+  });
+
+  it('refuses: a host that is not ok, opencode, a cwd outside the host workspace, an unknown host', () => {
+    const config = makeConfig();
+    const registry = new ExecHostRegistry(config);
+    // Health unknown: fail fast, nothing spawned, nothing written.
+    expect(() => newOrch(config, registry).start()).toThrow(ExecHostUnavailableError);
+    expect(spawned).toHaveLength(0);
+    expect(fs.existsSync(path.join(mount, 'runtime', 'claude'))).toBe(false);
+
+    registry.setHealth('exec-1', 'ok');
+    openOrchs.length = 0;
+    expect(() => newOrch(config, registry, { provider: 'opencode' }).start()).toThrow(/opencode/);
+
+    const orch = newOrch(config, registry);
+    orch.start();
+    expect(() =>
+      orch.addWorker({ name: 'w', role: 'dev', prompt: 'x', cwd: path.join(tmpRoot, 'workspace') }),
+    ).toThrow(/not under this host's workspace/);
+    expect(() => orch.addWorker({ name: 'w', role: 'dev', prompt: 'x', execHost: 'nope' })).toThrow(
+      /unknown exec host/,
+    );
+  });
+
+  it('accepts only transcript paths under the session own projects dir', () => {
+    const config = makeConfig();
+    const registry = new ExecHostRegistry(config);
+    registry.setHealth('exec-1', 'ok');
+    const lead = newOrch(config, registry).start();
+    const hostDir = `/srv/swarm-exec/runtime/claude/sessions/${lead.id}`;
+    expect(lead.isExpectedTranscriptPath(`${hostDir}/projects/-srv-x/abc.jsonl`)).toBe(true);
+    expect(lead.isExpectedTranscriptPath('/dev/zero')).toBe(false);
+    expect(lead.isExpectedTranscriptPath(`${hostDir}/projects/../../other/projects/x.jsonl`)).toBe(false);
+    expect(lead.isExpectedTranscriptPath(`${hostDir}/settings.json`)).toBe(false);
+    expect(lead.isExpectedTranscriptPath('/srv/swarm-exec/runtime/claude/sessions/other/projects/x.jsonl')).toBe(false);
+    expect(lead.isExpectedTranscriptPath('relative/projects/x.jsonl')).toBe(false);
+  });
+
+  it('ssh exit 255 = transport-lost: host marked down BEFORE cleanup, worker resumed in place after orphan kill', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const config = makeConfig();
+      const registry = new ExecHostRegistry(config);
+      registry.setHealth('exec-1', 'ok');
+      const tunnels = fakeTunnels(registry);
+      const orch = newOrch(config, registry, { tunnels });
+      orch.start({ agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }) });
+      const fake = new FakeAgentProcess({ command: 'x', args: [], cwd: '/' });
+      const worker = orch.addWorker({ name: 'w', role: 'dev', prompt: 'W', agentProcessOverride: fake });
+      const mcpJson = path.join(mount, 'runtime', 'mcp', `orch-${ORCH_ID}`, `session-${worker.id}`, 'mcp.json');
+      expect(fs.existsSync(mcpJson)).toBe(true);
+
+      fake._simulateExit({ exitCode: 255 });
+      await vi.advanceTimersByTimeAsync(0);
+      await new Promise((r) => setImmediate(r));
+      expect(worker.status).toBe('interrupted');
+      expect(worker.stopReason).toBe('transport-lost');
+      expect(tunnels.calls).toContain('lost:exec-1');
+      // The guard was closed before the exit path: the file under the mount was
+      // NOT touched (it is overwritten by the resumed spawn of the same id).
+      expect(fs.existsSync(mcpJson)).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+      expect(tunnels.calls).toEqual(['lost:exec-1', 'ready:exec-1', `kill:${worker.id}`]);
+      const back = orch.getSession(worker.id);
+      expect(back).toBeDefined();
+      expect(back).not.toBe(worker);
+      expect(back?.status).toBe('running');
+      expect(back?.execHostId).toBe('exec-1');
+      expect(orch.status).toBe('running');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a lead transport loss keeps the team running and resumes the lead in place', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const config = makeConfig();
+      const registry = new ExecHostRegistry(config);
+      registry.setHealth('exec-1', 'ok');
+      const tunnels = fakeTunnels(registry);
+      const orch = newOrch(config, registry, { tunnels });
+      const fake = new FakeAgentProcess({ command: 'x', args: [], cwd: '/' });
+      const lead = orch.start({ agentProcessOverride: fake });
+      fake._simulateExit({ exitCode: 255 });
+      await vi.advanceTimersByTimeAsync(0);
+      await new Promise((r) => setImmediate(r));
+      expect(orch.status).toBe('running');
+      expect(lead.status).toBe('interrupted');
+      await vi.advanceTimersByTimeAsync(2_000);
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+      const back = orch.lead;
+      expect(back?.id).toBe(lead.id);
+      expect(back).not.toBe(lead);
+      expect(back?.status).toBe('running');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('removing a terminated remote session deletes its per-session dir and pid file (plan §8 risk 6)', async () => {
+    const config = makeConfig();
+    const registry = new ExecHostRegistry(config);
+    registry.setHealth('exec-1', 'ok');
+    const orch = newOrch(config, registry, { tunnels: fakeTunnels(registry) });
+    orch.start({ agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }) });
+    const f = new FakeAgentProcess({ command: 'x', args: [], cwd: '/' });
+    const w = orch.addWorker({ name: 'w', role: 'dev', prompt: 'W', agentProcessOverride: f });
+    const dir = w.claudeConfigDir ?? '';
+    const pidFile = path.join(mount, 'runtime', 'pids', w.id);
+    fs.mkdirSync(path.dirname(pidFile), { recursive: true });
+    fs.writeFileSync(pidFile, '1 2');
+    expect(fs.existsSync(dir)).toBe(true);
+    w.stop('user', 0);
+    await new Promise((r) => setImmediate(r));
+    // Kept on exit (the final transcript read goes through its `projects` link).
+    expect(fs.existsSync(dir)).toBe(true);
+    // Host down: removal does not touch the mount.
+    registry.setHealth('exec-1', 'down', 'x');
+    w.cleanupHostArtifacts();
+    expect(fs.existsSync(dir)).toBe(true);
+    registry.setHealth('exec-1', 'ok');
+    try {
+      orch.hideSession(w.id);
+    } catch {
+      // The NoOp persistence of this test has no `hideSession`; the cleanup
+      // runs before the DB flip.
+    }
+    expect(orch.getSession(w.id)).toBeUndefined();
+    expect(fs.existsSync(dir)).toBe(false);
+    expect(fs.existsSync(pidFile)).toBe(false);
+  });
+
+  it('a non-255 exit stays an ordinary crash; a stop never reads as transport-lost', async () => {
+    const config = makeConfig();
+    const registry = new ExecHostRegistry(config);
+    registry.setHealth('exec-1', 'ok');
+    const orch = newOrch(config, registry, { tunnels: fakeTunnels(registry) });
+    orch.start({ agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }) });
+    const f1 = new FakeAgentProcess({ command: 'x', args: [], cwd: '/' });
+    const w1 = orch.addWorker({ name: 'w1', role: 'dev', prompt: 'W', agentProcessOverride: f1 });
+    f1._simulateExit({ exitCode: 1 });
+    await new Promise((r) => setImmediate(r));
+    expect(w1.status).toBe('failed');
+    const f2 = new FakeAgentProcess({ command: 'x', args: [], cwd: '/' });
+    const w2 = orch.addWorker({ name: 'w2', role: 'dev', prompt: 'W', agentProcessOverride: f2 });
+    w2.stop('user', 0);
+    await new Promise((r) => setImmediate(r));
+    expect(w2.status).toBe('killed');
+    expect(registry.health('exec-1').state).toBe('ok');
+  });
+});

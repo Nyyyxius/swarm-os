@@ -451,6 +451,7 @@ export class ClaudeProvider implements AgentProvider {
         hookToken: req.hookToken,
         mainHttpPort: req.mainHttpPort,
         hookUrl: req.hookUrl,
+        maxTimeSec: req.hookMaxTimeSec,
       });
       // Monitoring (docs/monitoring-agents.md, Lot 2) — `SessionStart` is the
       // only thing that ever tells us WHERE this agent's transcript is, and it
@@ -462,6 +463,7 @@ export class ClaudeProvider implements AgentProvider {
         hookToken: req.hookToken,
         mainHttpPort: req.mainHttpPort,
         hookUrl: req.hookUrl,
+        maxTimeSec: req.hookMaxTimeSec,
       });
       // Pre-accept the "bypass permissions mode" disclaimer at the
       // user-settings level. claude-code 2.1.143 migrates the legacy
@@ -644,6 +646,11 @@ export class ClaudeProvider implements AgentProvider {
     // We set it unconditionally: the flag means "the user has seen the
     // disclaimer once"; it's a no-op for other modes.
     base.bypassPermissionsModeAccepted = true;
+    // plan §4.3 — a remote host's seed comes from that account's own
+    // `~/.claude.json`, which on a fresh account lacks the flag: the CLI would
+    // stop on the theme / onboarding dialog. Only when asked, so the built-in
+    // host's seed stays exactly what its source file says.
+    if (req.forceOnboarded) base.hasCompletedOnboarding = true;
 
     const projectsRaw = base.projects;
     const projects: Record<string, Record<string, unknown>> =

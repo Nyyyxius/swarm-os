@@ -151,6 +151,11 @@ export interface HookCommandOptions {
    * `http://127.0.0.1:<mainHttpPort>`.
    */
   hookUrl?: string | undefined;
+  /**
+   * `-m <n>` on the curl whatever the kind (user-defined exec hosts, plan
+   * §4.4). Absent ⇒ the historical flags, character for character.
+   */
+  maxTimeSec?: number | undefined;
 }
 
 /**
@@ -190,7 +195,14 @@ export function buildHookCommand(opts: HookCommandOptions & { kind: SessionHookK
     ? opts.hookUrl.replace(/\/+$/, '')
     : `http://127.0.0.1:${opts.mainHttpPort}`;
   const hookUrl = `${hookBase}/hooks/notification`;
-  const curlFlags = opts.kind === 'session.transcript' ? '-sS -m 5 -o /dev/null' : '-s';
+  const maxTime =
+    opts.maxTimeSec !== undefined ? Math.max(1, Math.floor(opts.maxTimeSec)) : undefined;
+  const curlFlags =
+    opts.kind === 'session.transcript'
+      ? `-sS -m ${maxTime ?? 5} -o /dev/null`
+      : maxTime !== undefined
+        ? `-s -m ${maxTime}`
+        : '-s';
   return (
     `payload=$(cat); ` +
     `msg=$(printf '%s' "$payload" | python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.stdin.read()))' 2>/dev/null) || ` +

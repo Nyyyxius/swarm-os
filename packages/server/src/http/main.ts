@@ -11,7 +11,9 @@ import { makeAuthMiddleware, consumeTicket } from './auth.js';
 import { createOrchestratorsRouter } from './routes/orchestrators.js';
 import { createSessionsRouter } from './routes/sessions.js';
 import { createWsTicketRouter } from './routes/ws-ticket.js';
-import { createHooksRouter } from './routes/hooks.js';
+import { createHookHandler, createHooksRouter } from './routes/hooks.js';
+import { HookListener } from './hook-listener.js';
+import { createExecHostsRouter } from './routes/exec-hosts.js';
 import { createRolesRouter } from './routes/roles.js';
 import { createSkillsRouter } from './routes/skills.js';
 import { createProvidersRouter } from './routes/providers.js';
@@ -245,6 +247,27 @@ export function createApp(
 
   // Phase 4: hook endpoint — Bearer-auth, NOT X-Auth-Token. Mounted before
   // the X-Auth-Token middleware so the user-facing token never leaks here.
+  // ONE handler instance, two entry points: this main-port route (built-in
+  // host) and the hook-only loopback listener the user-defined exec hosts'
+  // reverse forwards land on (plan §4.4). The listener binds lazily, the first
+  // time a remote host's master needs its port.
+  const hookHandler = createHookHandler(
+    spawner,
+    config.hookToken,
+    spawner.notifier,
+    {
+      compactOnWaiting: config.contextCompactOnWaiting,
+      idleThresholdMs: config.idleThresholdMs,
+    },
+    approvals,
+    // docs/builtin-features.md D9 — gate ONLY the approval-creation site inside
+    // the hook; the legacy `waiting`/Discord fallback runs regardless.
+    features,
+  );
+  // Optional chaining: test doubles of the Spawner carry no tunnels.
+  (spawner.execHostTunnels as Spawner['execHostTunnels'] | undefined)?.setHookListener(
+    new HookListener(hookHandler),
+  );
   app.use(
     createHooksRouter(
       spawner,
@@ -255,9 +278,8 @@ export function createApp(
         idleThresholdMs: config.idleThresholdMs,
       },
       approvals,
-      // docs/builtin-features.md D9 — gate ONLY the approval-creation site inside
-      // the hook; the legacy `waiting`/Discord fallback runs regardless.
       features,
+      hookHandler,
     ),
   );
 
@@ -358,6 +380,8 @@ export function createApp(
   app.use(createOrchestratorsRouter(spawner, config));
   app.use(createSessionsRouter(spawner, config));
   app.use(createWsTicketRouter(spawner));
+  // Exec hosts — read-only list + on-demand check (plan §6).
+  app.use(createExecHostsRouter(spawner));
   // The provider registry is handed in so `defaultProvider` is validated by the
   // form that sets it (400 UNKNOWN_PROVIDER) instead of surfacing days later at
   // team creation.
@@ -368,6 +392,7 @@ export function createApp(
       connectorRegistry,
       spawner.providerRegistry,
       crons ? () => crons.store.countsByRole() : undefined,
+      spawner.execHosts,
     ),
   );
 

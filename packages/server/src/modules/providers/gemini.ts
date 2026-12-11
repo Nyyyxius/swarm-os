@@ -826,6 +826,7 @@ export class GeminiProvider implements AgentProvider {
         hookToken: req.hookToken,
         mainHttpPort: req.mainHttpPort,
         hookUrl: req.hookUrl,
+        maxTimeSec: req.hookMaxTimeSec,
       });
       // `AfterAgent`, not `Notification` — see the module header. Same
       // `{ matcher, hooks[] }` schema as Claude Code (verified against

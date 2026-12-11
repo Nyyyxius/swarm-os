@@ -2,6 +2,8 @@ import { Router, type Request, type Response } from 'express';
 import { Spawner, SpawnerError } from '../../modules/spawner/index.js';
 import { WorkerCapError } from '../../modules/orchestrator/index.js';
 import { normalizeWorkspaceRelativeCwd, validateCwdUnderWorkspace } from '../validation.js';
+import { execHostHttpError, parseExecHostField, resolveCwdForHost } from '../exec-host-ingress.js';
+import { BUILTIN_EXEC_HOST_ID, resolveExecHostId } from '../../modules/exec-hosts/index.js';
 import type { Config, EffortLevel, PermissionMode } from '../../config.js';
 import {
   broadcast as messagingBroadcast,
@@ -52,6 +54,12 @@ interface CreateBody {
     permissionMode?: unknown;
     /** Agent provider id (`claude` | `codex` | …). Body > role > server default. */
     provider?: unknown;
+    /**
+     * Exec host id (docs/internal/plans/plan_exec_hosts.md §3). Body > role >
+     * built-in. Stored as the TEAM default; the lead and every worker resolve
+     * from it unless they name their own.
+     */
+    execHost?: unknown;
   };
 }
 
@@ -78,6 +86,8 @@ interface SpawnWorkerBody {
   permissionMode?: unknown;
   /** Provider id for THIS worker — how a mixed team is built from the UI. */
   provider?: unknown;
+  /** Exec host for THIS worker. Omitted ⇒ team > role > built-in. */
+  execHost?: unknown;
 }
 
 function isString(x: unknown): x is string {
@@ -296,12 +306,54 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
     const effort = resolved.effort;
     const permissionMode = resolved.permissionMode;
 
-    // cwd realpath validation under workspace root
+    // Exec host (plan §3): body > role > built-in. Validated and made READY
+    // here, before anything is created — the spawn itself is synchronous and
+    // only reads the host's cached health.
+    const eh = parseExecHostField(body.defaults?.execHost, 'defaults.execHost');
+    if (!eh.ok) {
+      res.status(400).json({ error: eh.error });
+      return;
+    }
+    const teamExecHost = eh.value ?? null;
+    const execHostId = resolveExecHostId({ team: teamExecHost, role: role?.defaultExecHost ?? null });
+    let execHost;
+    try {
+      execHost = spawner.execHosts.require(execHostId);
+      if (execHostId !== BUILTIN_EXEC_HOST_ID) {
+        if (provider === 'opencode') {
+          res.status(400).json({
+            error: 'opencode cannot run on a remote exec host',
+            code: 'INVALID_EXEC_HOST',
+          });
+          return;
+        }
+        await spawner.execHostTunnels.ensureReady(execHost);
+      }
+    } catch (err) {
+      const mapped = execHostHttpError(err);
+      if (mapped) {
+        res.status(mapped.status).json(mapped.body);
+        return;
+      }
+      throw err;
+    }
+
+    // cwd realpath validation under workspace root — the HOST's workspace for a
+    // team on a user-defined host (plan §4.2).
     let resolvedCwd: string;
     try {
-      const normalized = normalizeWorkspaceRelativeCwd(lead.cwd, config.workspaceRoot);
-      resolvedCwd = await validateCwdUnderWorkspace(normalized, config.workspaceRoot);
+      if (execHostId !== BUILTIN_EXEC_HOST_ID) {
+        resolvedCwd = await resolveCwdForHost(spawner.execHosts, execHost, lead.cwd);
+      } else {
+        const normalized = normalizeWorkspaceRelativeCwd(lead.cwd, config.workspaceRoot);
+        resolvedCwd = await validateCwdUnderWorkspace(normalized, config.workspaceRoot);
+      }
     } catch (err) {
+      const mapped = execHostHttpError(err);
+      if (mapped) {
+        res.status(mapped.status).json(mapped.body);
+        return;
+      }
       res.status(400).json({
         error: 'lead.cwd validation failed',
         reason: err instanceof Error ? err.message : String(err),
@@ -318,6 +370,7 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
         defaultEffort: effort,
         defaultPermissionMode: permissionMode,
         defaultProvider: provider,
+        defaultExecHost: teamExecHost,
         leadPreamble: effectiveLeadPreamble,
         workerPreamble: effectiveWorkerPreamble,
         lead: {
@@ -333,6 +386,11 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
     } catch (err) {
       if (err instanceof SpawnerError) {
         res.status(err.httpStatus).json({ error: err.message, code: err.code });
+        return;
+      }
+      const mapped = execHostHttpError(err);
+      if (mapped) {
+        res.status(mapped.status).json(mapped.body);
         return;
       }
       res.status(500).json({
@@ -409,13 +467,37 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
   // button so a dead team can come back without a KILL + create-new-team.
   router.post(
     '/orchestrators/:id/restart',
-    (req: Request<{ id: string }>, res: Response) => {
+    async (req: Request<{ id: string }>, res: Response) => {
+      // A team on a user-defined exec host: make the host ready before the
+      // synchronous relaunch (plan §4.4). The lead resolves team > role >
+      // built-in, the same rule `start()` applies.
+      try {
+        const row = spawner.persistence.db.getOrchestrator(req.params.id);
+        if (row) {
+          const roleHost = row.role_id ? spawner.execHostDefaultFor(row.role_id) : null;
+          await spawner.prepareExecHost(
+            resolveExecHostId({ team: row.default_exec_host ?? null, role: roleHost }),
+          );
+        }
+      } catch (err) {
+        const mapped = execHostHttpError(err);
+        if (mapped) {
+          res.status(mapped.status).json(mapped.body);
+          return;
+        }
+        throw err;
+      }
       try {
         const orch = spawner.restartOrchestrator(req.params.id);
         res.status(200).json({ orchestrator: orch.toView() });
       } catch (err) {
         if (err instanceof SpawnerError) {
           res.status(err.httpStatus).json({ error: err.message, code: err.code });
+          return;
+        }
+        const mapped = execHostHttpError(err);
+        if (mapped) {
+          res.status(mapped.status).json(mapped.body);
           return;
         }
         res.status(500).json({
@@ -654,6 +736,25 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
       }
     }
 
+    // Exec host: spec > team > role > built-in, made ready before the
+    // synchronous spawn. The worker's cwd is the lead's, so a host whose
+    // workspace does not hold it is refused by `addWorker` (plan §4.2).
+    const weh = parseExecHostField(body.execHost, 'execHost');
+    if (!weh.ok) {
+      res.status(400).json({ error: weh.error });
+      return;
+    }
+    try {
+      await spawner.prepareExecHost(orch.resolveExecHostId(weh.value ?? null));
+    } catch (err) {
+      const mapped = execHostHttpError(err);
+      if (mapped) {
+        res.status(mapped.status).json(mapped.body);
+        return;
+      }
+      throw err;
+    }
+
     // Defaults for the two fields `addWorker` requires but a UI caller may not
     // want to invent: the team's own role, and the naming scheme the role-driven
     // initial workers already use (`spawner.create`).
@@ -677,12 +778,18 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
           ? { permissionMode: body.permissionMode as PermissionMode }
           : {}),
         ...(isString(body.provider) ? { provider: body.provider } : {}),
+        ...(weh.value ? { execHost: weh.value } : {}),
         ...(preamble !== null ? { preamble } : {}),
       });
       res.status(201).json({ session: worker.toView() });
     } catch (err) {
       if (err instanceof WorkerCapError) {
         res.status(429).json({ error: err.message, code: err.code });
+        return;
+      }
+      const mapped = execHostHttpError(err);
+      if (mapped) {
+        res.status(mapped.status).json(mapped.body);
         return;
       }
       res.status(500).json({

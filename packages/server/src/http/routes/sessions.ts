@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { execHostHttpError } from '../exec-host-ingress.js';
 import { Router, type Request, type Response } from 'express';
 import { Spawner } from '../../modules/spawner/index.js';
 import { SessionActionError } from '../../modules/orchestrator/index.js';
@@ -207,11 +208,23 @@ export function createSessionsRouter(spawner: Spawner, config: Config): Router {
     }
   });
 
-  router.post('/sessions/:id/restart', (req: Request<{ id: string }>, res: Response) => {
+  router.post('/sessions/:id/restart', async (req: Request<{ id: string }>, res: Response) => {
     const found = spawner.findSession(req.params.id);
     if (!found) {
       res.status(404).json({ error: 'SESSION_UNKNOWN' });
       return;
+    }
+    // A restart stays on the session's exec host; a user-defined one must be
+    // ready before the synchronous respawn (plan §4.4).
+    try {
+      await spawner.prepareExecHost(found.session.execHostId);
+    } catch (err) {
+      const mapped = execHostHttpError(err);
+      if (mapped) {
+        res.status(mapped.status).json(mapped.body);
+        return;
+      }
+      throw err;
     }
     try {
       const { oldSession, newSession } = found.orchestrator.restartSession(req.params.id);

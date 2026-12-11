@@ -284,6 +284,7 @@ export function buildCodexNotifyScript(opts: {
   hookToken: string;
   mainHttpPort: number;
   hookUrl?: string | undefined;
+  maxTimeSec?: number | undefined;
 }): string {
   const post = buildNotificationHookCommand(opts);
   return [
@@ -496,6 +497,7 @@ export class CodexProvider implements AgentProvider {
         hookToken: req.hookToken,
         mainHttpPort: req.mainHttpPort,
         hookUrl: req.hookUrl,
+        maxTimeSec: req.hookMaxTimeSec,
       }),
       SESSION_EXEC_MODE,
     );
