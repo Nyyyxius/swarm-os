@@ -218,8 +218,19 @@ export function copyTreeSafeSync(src: string, dest: string): void {
     return;
   }
   if (st.isDirectory()) {
-    fs.mkdirSync(dest, { mode: st.mode & 0o7777 });
+    // Owner-writable while its contents are copied, the source mode only
+    // afterwards (post-order): a read-only source dir (0555 — a read-only
+    // mount, a packaged plugin) would otherwise make every create inside it
+    // fail with EACCES for a non-root server.
+    fs.mkdirSync(dest, { mode: 0o700 });
     for (const name of fs.readdirSync(src)) copyTreeSafeSync(path.join(src, name), path.join(dest, name));
+    // fchmod through an fd that refuses a link swapped in meanwhile.
+    const dfd = fs.openSync(dest, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    try {
+      fs.fchmodSync(dfd, st.mode & 0o7777);
+    } finally {
+      fs.closeSync(dfd);
+    }
     return;
   }
   if (!st.isFile()) return; // sockets / FIFOs in a source tree are never assets

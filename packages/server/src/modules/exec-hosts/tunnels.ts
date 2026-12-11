@@ -254,6 +254,12 @@ export class HostTunnels {
     if (!isRemoteExecHost(host)) return;
     if (!host.enabled) throw new ExecHostUnavailableError(host.id, 'exec host is disabled');
     const st = this._st(host.id);
+    // Its master is being closed by `retireRemovedMasters` (host removed from
+    // or disabled in the file; `host` is a stale copy): never start a new one
+    // in its place.
+    if (st.closing) {
+      throw new ExecHostUnavailableError(host.id, 'exec host is being retired (removed or disabled in exec-hosts.json)');
+    }
     if (st.inflight) return st.inflight;
     const h = this.registry.health(host.id);
     if (!opts.force && !opts.retry && h.state === 'down' && Date.now() - h.at < DOWN_RETRY_MS) {

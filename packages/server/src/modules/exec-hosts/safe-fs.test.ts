@@ -103,4 +103,32 @@ describe('safe-fs: a planted FIFO fails fast', () => {
     expect((r.error as NodeJS.ErrnoException).code).toBe('EEXIST');
     expect(r.ms).toBeLessThan(FAST_MS);
   });
+
+  // root ignores directory permissions: the regression only shows as non-root.
+  it.skipIf(process.getuid?.() === 0)('copyTreeSafeSync copies a read-only (0555) source tree as non-root', () => {
+    const d = tmp();
+    const src = path.join(d, 'src');
+    fs.mkdirSync(path.join(src, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(src, 'sub', 'a.txt'), 'A');
+    fs.writeFileSync(path.join(src, 'top.txt'), 'T');
+    fs.chmodSync(path.join(src, 'sub'), 0o555);
+    fs.chmodSync(src, 0o555);
+    const dest = path.join(d, 'dest');
+    try {
+      copyTreeSafeSync(src, dest);
+      expect(fs.readFileSync(path.join(dest, 'sub', 'a.txt'), 'utf8')).toBe('A');
+      expect(fs.readFileSync(path.join(dest, 'top.txt'), 'utf8')).toBe('T');
+      // The source modes land once the contents are in.
+      expect(fs.statSync(dest).mode & 0o777).toBe(0o555);
+      expect(fs.statSync(path.join(dest, 'sub')).mode & 0o777).toBe(0o555);
+    } finally {
+      for (const p of [src, path.join(src, 'sub'), dest, path.join(dest, 'sub')]) {
+        try {
+          fs.chmodSync(p, 0o755);
+        } catch {
+          /* absent */
+        }
+      }
+    }
+  });
 });

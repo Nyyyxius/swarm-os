@@ -462,6 +462,42 @@ describe('HostTunnels.ensureReady', () => {
     await t.stopAll();
   });
 
+  it('ensureReady refuses a host whose master is being retired (stale host object)', async () => {
+    const { reg, config } = setup();
+    const file = path.join(config.dataDir, 'exec-hosts.json');
+    let releaseExit: () => void = () => undefined;
+    let exitStarted = false;
+    const t = new HostTunnels(reg, config, {
+      hookListener: listener,
+      spawnMaster: fakeMaster([{ code: 0 }], []),
+      runSsh: async (args) => {
+        if (args.includes('exit') && exitStarted === false && retiring) {
+          exitStarted = true;
+          await new Promise<void>((r) => (releaseExit = r));
+          return { code: 0, stderr: '' };
+        }
+        return { code: args.includes('check') ? 0 : 255, stderr: '' };
+      },
+      hostExec: healthyHost({ mount }),
+      sleep: async () => undefined,
+      mountInfo: () => safeMounts(),
+    });
+    let retiring = false;
+    const stale = reg.require('exec-1');
+    await t.ensureReady(stale);
+    retiring = true;
+    fs.writeFileSync(file, JSON.stringify({ hosts: [] }));
+    const at = new Date(Date.now() + 5_000);
+    fs.utimesSync(file, at, at);
+    const retire = t.retireRemovedMasters();
+    for (let i = 0; i < 5 && !exitStarted; i++) await new Promise((r) => setImmediate(r));
+    expect(exitStarted).toBe(true);
+    await expect(t.ensureReady(stale)).rejects.toThrow(/being retired/);
+    releaseExit();
+    await retire;
+    await t.stopAll();
+  });
+
   it('shutdown closes every master it started, including a removed host kept for its sessions', async () => {
     const { reg, config } = setup();
     const file = path.join(config.dataDir, 'exec-hosts.json');
