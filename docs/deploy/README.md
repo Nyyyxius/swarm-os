@@ -6,6 +6,7 @@ Everything needed to install and operate swarm-os on your own host — bilingual
 |---|---|---|
 | Install, remote access, troubleshooting | [install.en.md](install.en.md) | [install.fr.md](install.fr.md) |
 | Usage guide (concepts, UI, backups) | [usage.en.md](usage.en.md) | [usage.fr.md](usage.fr.md) |
+| Execution hosts: agents on other machines over SSH | [exec-hosts.en.md](exec-hosts.en.md) | [exec-hosts.fr.md](exec-hosts.fr.md) |
 | Trust model: what the agents can reach, what the token grants | [../../SECURITY.md](../../SECURITY.md) | (English only) |
 
 **Read order:** security → install → first login → remote access → usage.

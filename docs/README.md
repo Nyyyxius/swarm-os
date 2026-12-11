@@ -13,6 +13,9 @@ they are being translated to English over time.
   troubleshooting.
 - [deploy/usage.en.md](deploy/usage.en.md) / [deploy/usage.fr.md](deploy/usage.fr.md):
   day-to-day operation of a running instance.
+- [deploy/exec-hosts.en.md](deploy/exec-hosts.en.md) / [deploy/exec-hosts.fr.md](deploy/exec-hosts.fr.md):
+  execution hosts — running some agents on other machines over SSH (setup,
+  security model, `exec-hosts.json` reference, troubleshooting).
 
 ## Agents
 

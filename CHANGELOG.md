@@ -31,6 +31,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Continuous integration: lint, typecheck, tests and build on every pull
   request.
 - Security policy (`SECURITY.md`) with private vulnerability reporting.
+- Execution hosts: run chosen teams, roles or workers on other machines over
+  SSH while the server stays put. Hosts are declared in
+  `<dataDir>/exec-hosts.json` (reloaded without restart), each exporting one
+  directory over NFS to the server and reached through one supervised SSH
+  master carrying the MCP and hook tunnels. Per-host hook token, mandatory
+  `nosymfollow,nodev,nosuid` mount, lead spawn allow-list, per-host provider
+  availability and health check (`GET /exec-hosts`,
+  `POST /exec-hosts/:id/check`, `GET /providers?execHost=`), `maxAgents` cap,
+  in-place resume after a link loss with orphan cleanup. opencode is not
+  supported on remote hosts. Guide: `docs/deploy/exec-hosts.en.md`.
 - Contributor documentation: `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, this
   changelog, issue and pull request templates, and a documentation index
   (`docs/README.md`).
