@@ -568,9 +568,11 @@ describe('a team on a user-defined exec host', () => {
     };
     const orch = mk();
     openOrchs.push(orch);
-    await expect(orch.resume({ leadRow: base, workerRows: [], staggerMs: 0 })).rejects.toBeInstanceOf(
+    const sibling = { ...base, id: 'w-0', type: 'worker' as const, name: 'w0' };
+    await expect(orch.resume({ leadRow: base, workerRows: [sibling], staggerMs: 0 })).rejects.toBeInstanceOf(
       ExecHostUnavailableError,
     );
+    expect(written.find((r) => r.id === 'w-0')).toMatchObject({ status: 'interrupted', stop_reason: 'host-unavailable' });
     expect(written[0]).toMatchObject({
       id: 'lead-1',
       status: 'interrupted',

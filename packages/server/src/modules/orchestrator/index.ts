@@ -1333,6 +1333,11 @@ export class Orchestrator {
     const leadDown = downHosts.get(leadHostId);
     if (leadDown !== undefined) {
       this._markRowHostInterrupted(leadRow, HOST_UNAVAILABLE, `host-unavailable: ${leadDown}`);
+      // Its workers on a down host too, so every row says why it did not come back.
+      for (const w of opts.workerRows) {
+        const why = downHosts.get(w.exec_host ?? BUILTIN_EXEC_HOST_ID);
+        if (why !== undefined) this._markRowHostInterrupted(w, HOST_UNAVAILABLE, `host-unavailable: ${why}`);
+      }
       throw new ExecHostUnavailableError(leadHostId, leadDown);
     }
     const lead = this._leadSessionFromRow(leadRow, leadNotice);
