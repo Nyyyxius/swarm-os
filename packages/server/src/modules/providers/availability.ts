@@ -20,7 +20,7 @@
  * One cache answers for ONE exec host (`opts.host`, default the built-in host);
  * with only the built-in host (exec hosts Lot 1) the key's host part is the
  * constant `builtin` and nothing observable changes. Per-host caches for remote
- * hosts arrive with Lot 3.
+ * hosts are built by `Spawner.providerAvailabilityFor` (Lot 3), with a `gate`.
  */
 
 import { withModule } from '../../logger.js';
@@ -98,6 +98,13 @@ export interface ProviderAvailabilityCacheOptions {
    */
   host?: ExecHost;
   ttlMs?: number;
+  /**
+   * Runs before each probe; a non-null answer IS the verdict and no probe is
+   * made. The per-remote-host caches use it to require the host usable first
+   * (a probe through a dead master is an ssh exit 255, which says nothing
+   * about the CLI) and to answer from the host check's binary list.
+   */
+  gate?: (id: ProviderId) => Promise<ProviderAvailability | null>;
   /** Injectable clock — same seam as `UpdateService`. */
   now?: () => number;
   probeTimeoutMs?: number;
@@ -114,6 +121,7 @@ export class ProviderAvailabilityCache {
   private readonly ttlMs: number;
   private readonly now: () => number;
   private readonly probeTimeoutMs: number;
+  private readonly gate: ProviderAvailabilityCacheOptions['gate'] | null;
 
   constructor(opts: ProviderAvailabilityCacheOptions) {
     this.registry = opts.registry;
@@ -123,6 +131,12 @@ export class ProviderAvailabilityCache {
     this.ttlMs = opts.ttlMs ?? AVAILABILITY_TTL_MS;
     this.now = opts.now ?? (() => Date.now());
     this.probeTimeoutMs = opts.probeTimeoutMs ?? AVAILABILITY_PROBE_TIMEOUT_MS;
+    this.gate = opts.gate ?? null;
+  }
+
+  /** The exec host this cache answers for. */
+  get hostId(): string {
+    return this.host?.id ?? BUILTIN_EXEC_HOST_ID;
   }
 
   private key(id: ProviderId): string {
@@ -225,8 +239,18 @@ export class ProviderAvailabilityCache {
   private async runProbe(id: ProviderId): Promise<void> {
     const provider = this.registry.get(id);
     let result: ProviderAvailability;
+    let gated: ProviderAvailability | null = null;
+    if (provider && this.gate) {
+      try {
+        gated = await this.gate(id);
+      } catch (err) {
+        gated = { available: false, reason: `gate threw: ${err instanceof Error ? err.message : String(err)}` };
+      }
+    }
     if (!provider) {
       result = { available: false, reason: `no adapter registered for '${id}'` };
+    } else if (gated) {
+      result = gated;
     } else {
       try {
         result = await provider.probe({

@@ -50,11 +50,14 @@ import type { TaskboardStore } from '../taskboard/store.js';
 import type { HostTunnels } from '../exec-hosts/tunnels.js';
 import {
   BUILTIN_EXEC_HOST_ID,
+  ExecHostCapacityError,
   ExecHostConfigError,
   ExecHostRegistry,
+  ExecHostUnavailableError,
   hookTokenFor,
   hookUrlFor,
   isRemoteExecHost,
+  isUsableHealth,
   isSshExecHost,
   mcpEndpointFor,
   requireAgentExecHost,
@@ -69,6 +72,9 @@ const log = withModule('orchestrator');
 const TRANSPORT_LOST = 'transport-lost';
 /** Stop reason of a transport-lost session whose in-place resume gave up. */
 const TRANSPORT_RESUME_ABANDONED = 'transport-lost-abandoned';
+/** Stop reason of a session whose exec host was down when it should have (re)started. */
+const HOST_UNAVAILABLE = 'host-unavailable';
+const HOST_UNAVAILABLE_ABANDONED = 'host-unavailable-abandoned';
 /** Delays between in-place resume attempts after a transport loss. */
 const TRANSPORT_RESUME_BACKOFF_MS = [2_000, 5_000, 10_000, 20_000, 30_000, 60_000];
 /** Past this, a transport-lost session stays `interrupted` (a lead stops its team). */
@@ -105,6 +111,12 @@ export interface OrchestratorInit {
    * choice: the role's default, then the built-in host.
    */
   defaultExecHost?: string | null;
+  /**
+   * Extra exec hosts this team's lead may target with `team.spawn_worker`
+   * (plan §4.5). `null`/absent = the team does not say: the role's list, else
+   * the lead's own host only.
+   */
+  execHostAllow?: string[] | null;
   leadPreamble: string | null;
   workerPreamble: string | null;
   lead: {
@@ -145,6 +157,8 @@ export interface OrchestratorView {
   defaultProvider: string;
   /** Team-level exec host, when one was chosen. Absent = none (additive). */
   defaultExecHost?: string;
+  /** Team-level `team.spawn_worker` host allow-list, when set. Absent = none. */
+  execHostAllow?: string[];
   leadPreamble: string | null;
   workerPreamble: string | null;
   createdAt: string;
@@ -292,6 +306,16 @@ export interface OrchestratorDeps {
    * `session > team > role > builtin`, plan §3). Omitted ⇒ no role layer.
    */
   execHostDefaultFor?: (roleId: string | null) => string | null;
+  /**
+   * Live sessions on a host across the WHOLE instance (every team), for the
+   * host's `maxAgents` cap (§4.6). Omitted ⇒ this team's own sessions only.
+   */
+  execHostLoad?: (hostId: string) => number;
+  /**
+   * The role-level `team.spawn_worker` host allow-list, read LIVE (§4.5).
+   * Omitted ⇒ no role layer.
+   */
+  execHostAllowFor?: (roleId: string | null) => readonly string[] | null;
 }
 
 export interface StartOptions {
@@ -439,6 +463,8 @@ export class Orchestrator {
   readonly defaultProvider: string;
   /** See `OrchestratorInit.defaultExecHost`. */
   readonly defaultExecHost: string | null;
+  /** See `OrchestratorInit.execHostAllow`. Mutable through `setExecHostAllow`. */
+  private _execHostAllow: string[] | null;
   /** Adapter lookup — public so the MCP layer can validate a requested id. */
   readonly providerRegistry: ProviderRegistry;
   readonly leadPreamble: string | null;
@@ -495,6 +521,8 @@ export class Orchestrator {
   private readonly _tunnels: HostTunnels | null;
   /** See `OrchestratorDeps.execHostDefaultFor`. */
   private readonly _execHostDefaultFor: ((roleId: string | null) => string | null) | null;
+  private readonly _execHostLoad: ((hostId: string) => number) | null;
+  private readonly _execHostAllowFor: ((roleId: string | null) => readonly string[] | null) | null;
   /**
    * Sessions waiting to be resumed in place after a transport loss (plan
    * §4.7), keyed by session id. Holds the pending timer so a stop can cancel it.
@@ -621,7 +649,10 @@ export class Orchestrator {
     this._execHosts = deps.execHosts ?? new ExecHostRegistry(config);
     this._tunnels = deps.execHostTunnels ?? null;
     this._execHostDefaultFor = deps.execHostDefaultFor ?? null;
+    this._execHostLoad = deps.execHostLoad ?? null;
+    this._execHostAllowFor = deps.execHostAllowFor ?? null;
     this.defaultExecHost = init.defaultExecHost ?? null;
+    this._execHostAllow = init.execHostAllow ?? null;
     // Phase 8 — write-through mailbox: every push/markDelivered routes to
     // SQLite via the hook below. Constructed AFTER persistence is set.
     // The hook impl is provided by mailbox-persistence.ts to keep the DB
@@ -686,7 +717,7 @@ export class Orchestrator {
    */
   private _hostForSession(
     hostId: string | null | undefined,
-    check: { providerId: string; cwd: string },
+    check: { providerId: string; cwd: string; resumed?: boolean },
   ): ExecHost {
     const host = requireAgentExecHost(this._execHosts.require(hostId ?? BUILTIN_EXEC_HOST_ID));
     if (isRemoteExecHost(host)) {
@@ -708,8 +739,66 @@ export class Orchestrator {
         );
       }
       this._execHosts.assertUsable(host);
+      // `maxAgents` caps NEW sessions only: a resumed one (boot, restart in
+      // place, transport loss) gets back the slot it already had — the same
+      // rule as `maxOrchestrators` at boot. Counted in the same tick as the
+      // synchronous construction that follows, so two spawns cannot race.
+      if (host.maxAgents !== null && !check.resumed && this._liveOnHost(host.id) >= host.maxAgents) {
+        throw new ExecHostCapacityError(host.id, host.maxAgents);
+      }
     }
     return host;
+  }
+
+  /** The team's own `team.spawn_worker` allow-list (`null` = not set). */
+  get execHostAllow(): readonly string[] | null {
+    return this._execHostAllow;
+  }
+
+  /** Replace the team's allow-list (`null` = clear: fall back to the role's). Persisted. */
+  setExecHostAllow(list: string[] | null): void {
+    this._execHostAllow = list && list.length > 0 ? [...new Set(list)] : list ? [] : null;
+    this.persistence.writeOrchestrator(this);
+  }
+
+  /**
+   * May this team's lead, running on `leadHost`, spawn a worker on `target`
+   * (plan §4.5)? Its own host always; another host only when the team's list
+   * — else the role's, read live — names it. Default deny: a lead runs code
+   * as its host's account, and a remote account must not start agents
+   * elsewhere, least of all next to the server.
+   */
+  mayLeadSpawnOn(leadHost: string, target: string): boolean {
+    if (target === leadHost) return true;
+    const list = this._execHostAllow ?? this._execHostAllowFor?.(this.roleId) ?? null;
+    return list !== null && list.includes(target);
+  }
+
+  /** Live sessions on `hostId` — instance-wide when the spawner says. */
+  private _liveOnHost(hostId: string): number {
+    if (this._execHostLoad) return this._execHostLoad(hostId);
+    return this.liveSessionsOnHost(hostId);
+  }
+
+  /** This team's live sessions on `hostId` (what `Spawner` sums across teams). */
+  liveSessionsOnHost(hostId: string): number {
+    let n = 0;
+    for (const s of this.sessions.values()) {
+      if (s.execHostId === hostId && this._isActive(s)) n++;
+    }
+    return n;
+  }
+
+  /**
+   * gemini's auth type on a remote host that does not pin one: the server
+   * cannot see that account's `~/.gemini`, but the host check can — OAuth
+   * credentials there mean `oauth-personal` (§4.6). Otherwise the adapter's
+   * ssh default applies, as on the built-in host.
+   */
+  private _withDetectedGeminiAuth(host: ExecHost): ExecHost {
+    if (!isRemoteExecHost(host) || host.geminiAuthType != null) return host;
+    if (this._execHosts.health(host.id).details?.geminiOAuth !== true) return host;
+    return { ...host, geminiAuthType: 'oauth-personal' };
   }
 
   /** The host-health hooks of a session on `host` (`SessionInit.hostHooks`). */
@@ -718,7 +807,7 @@ export class Orchestrator {
     const registry = this._execHosts;
     const tunnels = this._tunnels;
     return {
-      mayTouchMount: () => registry.health(host.id).state === 'ok',
+      mayTouchMount: () => isUsableHealth(registry.health(host.id).state),
       onTransportLost: () => {
         if (tunnels) tunnels.noteTransportLost(host.id);
         else registry.setHealth(host.id, 'down', 'transport-lost');
@@ -751,7 +840,7 @@ export class Orchestrator {
     const runtime = sessionRuntimeFor(host);
     const mcp = mcpEndpointFor(host);
     return {
-      execHost: host,
+      execHost: this._withDetectedGeminiAuth(host),
       // Per-session runtime roots: where the server writes this session's
       // config dir, mcp.json and secret env file.
       mcpRuntimeDir: runtime.mcpRuntimeDir,
@@ -1002,6 +1091,7 @@ export class Orchestrator {
     const host = this._hostForSession(leadRow.exec_host ?? BUILTIN_EXEC_HOST_ID, {
       providerId: provider.id,
       cwd: leadRow.cwd,
+      resumed: true,
     });
     const transport = this._transportFor(host);
     return new Session({
@@ -1046,14 +1136,13 @@ export class Orchestrator {
 
   /**
    * Resume-time readiness of every user-defined host among `rows`: master +
-   * prepare (`ensureReady`), then the orphan kill of each of those sessions.
-   * Errors are LOGGED, not thrown: the session on an unready host then fails
-   * at construction with the host's reason (cached health), which is what
-   * marks it, without blocking the rest of the team.
+   * full check (`ensureReady`), then the orphan kill of each of those
+   * sessions. Never throws: returns the hosts that are NOT ready, with their
+   * reason — their sessions are then marked, not spawned (§4.7).
    */
-  private async _readyHostsForResume(rows: readonly SessionRow[]): Promise<void> {
+  private async _readyHostsForResume(rows: readonly SessionRow[]): Promise<Map<string, string>> {
+    const down = new Map<string, string>();
     const tunnels = this._tunnels;
-    if (!tunnels) return;
     const byHost = new Map<string, SessionRow[]>();
     for (const r of rows) {
       const id = r.exec_host ?? BUILTIN_EXEC_HOST_ID;
@@ -1065,17 +1154,129 @@ export class Orchestrator {
     for (const [hostId, list] of byHost) {
       try {
         const host = this._execHosts.require(hostId);
-        await tunnels.ensureReady(host, { budgetMs: 60_000 });
+        if (!tunnels) {
+          // No runtime services (tests, embedders): the cached health decides.
+          this._execHosts.assertUsable(host);
+          continue;
+        }
+        await tunnels.ensureReady(host, { budgetMs: 60_000, retry: true });
         for (const r of list) await tunnels.killOrphans(host, r.id);
       } catch (err) {
-        log.warn({
-          event: 'resume.exec_host_not_ready',
-          orchId: this.id,
-          hostId,
-          error: err instanceof Error ? err.message : String(err),
-        });
+        const reason =
+          err instanceof ExecHostUnavailableError
+            ? err.reason
+            : err instanceof Error
+              ? err.message
+              : String(err);
+        down.set(hostId, reason);
+        log.warn({ event: 'resume.exec_host_not_ready', orchId: this.id, hostId, reason });
       }
     }
+    return down;
+  }
+
+  /**
+   * Persist `row` as interrupted by its host (never moved elsewhere, §4.7):
+   * `stop_reason` says which boot-resumable class it is in, `last_error` why.
+   */
+  private _markRowHostInterrupted(row: SessionRow, stopReason: string, why: string): void {
+    try {
+      this.persistence.db.upsertSession({
+        ...row,
+        status: 'interrupted',
+        stop_reason: stopReason,
+        last_error: why,
+        ended_at: row.ended_at ?? new Date().toISOString(),
+      });
+    } catch (err) {
+      log.warn({
+        event: 'resume.mark_failed',
+        orchId: this.id,
+        sessionId: row.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /**
+   * A WORKER whose host was down at boot (it has no `Session` here): mark its
+   * row and bring it back in place once the host answers — the same backoff
+   * and give-up as a transport loss, without a live session to replace.
+   */
+  private _scheduleRowResume(row: SessionRow, attempt = 0, firstAt = Date.now()): void {
+    const tunnels = this._tunnels;
+    if (!tunnels) return;
+    this._cancelTransportResume(row.id);
+    if (Date.now() - firstAt > TRANSPORT_RESUME_GIVE_UP_MS) {
+      log.warn({ event: 'row_resume.gave_up', orchId: this.id, sessionId: row.id, attempt });
+      this._markRowHostInterrupted(row, HOST_UNAVAILABLE_ABANDONED, row.last_error ?? 'host-unavailable');
+      return;
+    }
+    const delay =
+      TRANSPORT_RESUME_BACKOFF_MS[Math.min(attempt, TRANSPORT_RESUME_BACKOFF_MS.length - 1)] as number;
+    const timer = setTimeout(() => {
+      this._transportResumes.delete(row.id);
+      void this._attemptRowResume(row, tunnels).then((done) => {
+        if (!done) this._scheduleRowResume(row, attempt + 1, firstAt);
+      });
+    }, delay);
+    timer.unref?.();
+    this._transportResumes.set(row.id, timer);
+  }
+
+  private _rowStillResumable(row: SessionRow): boolean {
+    return this._status === 'running' && !this._shuttingDownForRestart && !this.sessions.has(row.id);
+  }
+
+  private async _attemptRowResume(row: SessionRow, tunnels: HostTunnels): Promise<boolean> {
+    if (!this._rowStillResumable(row)) return true;
+    try {
+      const host = this._execHosts.require(row.exec_host ?? BUILTIN_EXEC_HOST_ID);
+      await tunnels.ensureReady(host, { budgetMs: 60_000, retry: true });
+      const remaining = await tunnels.killOrphans(host, row.id);
+      if (remaining !== 0) {
+        throw new Error(`orphan kill left ${remaining ?? 'an unknown number of'} process(es)`);
+      }
+      if (!this._rowStillResumable(row)) return true;
+      const worker = this.addWorker(this._workerSpecFromRow(row));
+      if (worker.status === 'failed') {
+        this.sessions.delete(row.id);
+        this._markRowHostInterrupted(row, HOST_UNAVAILABLE, worker.lastError ?? 'respawn failed');
+        return false;
+      }
+      log.info({ event: 'row_resume.ok', orchId: this.id, sessionId: row.id, hostId: host.id });
+      return true;
+    } catch (err) {
+      log.warn({
+        event: 'row_resume.attempt_failed',
+        orchId: this.id,
+        sessionId: row.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  /** The `addWorker` spec that brings a persisted worker row back in place. */
+  private _workerSpecFromRow(workerRow: SessionRow): WorkerSpec {
+    return {
+      name: workerRow.name,
+      role: workerRow.role,
+      prompt: workerRow.initial_prompt ?? '',
+      cwd: workerRow.cwd,
+      model: workerRow.model,
+      effort: workerRow.effort as EffortLevel,
+      permissionMode: workerRow.permission_mode as PermissionMode,
+      provider: workerRow.provider,
+      // Where it ran — never re-resolved (NULL = built-in, legacy rows).
+      execHost: workerRow.exec_host ?? BUILTIN_EXEC_HOST_ID,
+      existingId: workerRow.id,
+      startedAt: workerRow.started_at,
+      messagesProcessed: workerRow.messages_processed ?? 0,
+      tokenUsage: sessionRowTokenSeed(workerRow),
+      reportedCostUsd: workerRow.reported_cost_usd ?? null,
+      resumeNotice: buildResumeNotice(workerRow.log_path),
+    };
   }
 
   /**
@@ -1124,7 +1325,16 @@ export class Orchestrator {
     // there killed: a server restart closes our ssh clients, but a remote CLI
     // and its tool subprocesses may survive it (plan §4.7). Every host the team
     // used, once.
-    await this._readyHostsForResume([leadRow, ...opts.workerRows]);
+    const downHosts = await this._readyHostsForResume([leadRow, ...opts.workerRows]);
+    // Host down at boot (§4.7): the lead is NOT moved elsewhere — its row says
+    // why, and the team stays `interrupted` (with that reason) for the
+    // operator to restart once the host is back.
+    const leadHostId = leadRow.exec_host ?? BUILTIN_EXEC_HOST_ID;
+    const leadDown = downHosts.get(leadHostId);
+    if (leadDown !== undefined) {
+      this._markRowHostInterrupted(leadRow, HOST_UNAVAILABLE, `host-unavailable: ${leadDown}`);
+      throw new ExecHostUnavailableError(leadHostId, leadDown);
+    }
     const lead = this._leadSessionFromRow(leadRow, leadNotice);
 
     this._leadSessionId = lead.id;
@@ -1157,25 +1367,16 @@ export class Orchestrator {
       // SIGSTOP target is gone. Bring them back as 'running' with a
       // last_error stamp so the operator sees what happened.
       const wasPaused = workerRow.status === 'paused';
+      const workerDown = downHosts.get(workerRow.exec_host ?? BUILTIN_EXEC_HOST_ID);
+      if (workerDown !== undefined) {
+        // Never moved (§4.7): marked, and resumed in place once its host answers.
+        const marked = { ...workerRow, last_error: `host-unavailable: ${workerDown}` };
+        this._markRowHostInterrupted(marked, HOST_UNAVAILABLE, marked.last_error);
+        this._scheduleRowResume(marked);
+        continue;
+      }
       try {
-        const worker = this.addWorker({
-          name: workerRow.name,
-          role: workerRow.role,
-          prompt: workerRow.initial_prompt ?? '',
-          cwd: workerRow.cwd,
-          model: workerRow.model,
-          effort: workerRow.effort as EffortLevel,
-          permissionMode: workerRow.permission_mode as PermissionMode,
-          provider: workerRow.provider,
-          // Where it ran — never re-resolved (NULL = built-in, legacy rows).
-          execHost: workerRow.exec_host ?? BUILTIN_EXEC_HOST_ID,
-          existingId: workerRow.id,
-          startedAt: workerRow.started_at,
-          messagesProcessed: workerRow.messages_processed ?? 0,
-          tokenUsage: sessionRowTokenSeed(workerRow),
-          reportedCostUsd: workerRow.reported_cost_usd ?? null,
-          resumeNotice: buildResumeNotice(workerRow.log_path),
-        });
+        const worker = this.addWorker(this._workerSpecFromRow(workerRow));
         if (wasPaused) {
           log.warn({
             event: 'resume.paused_session_unpaused',
@@ -1285,7 +1486,11 @@ export class Orchestrator {
       features: this._features?.() ?? null,
     });
 
-    const host = this._hostForSession(hostId, { providerId: provider.id, cwd });
+    const host = this._hostForSession(hostId, {
+      providerId: provider.id,
+      cwd,
+      resumed: spec.existingId != null,
+    });
     const transport = this._transportFor(host);
     const worker = new Session({
       id: sessionId,
@@ -1377,6 +1582,12 @@ export class Orchestrator {
 
   /** Phase 4: every session state change funnels through here. */
   private _onSessionState(session: Session, force: boolean): void {
+    // Process shutdown (`shutdownForRestart`): the rows must stay as they were
+    // — live — for the next boot's auto-resume. The PTYs we just signalled die
+    // while the shutdown awaits other teardown (MCP, HTTP), and a `killed`
+    // persisted in that window used to make a session silently NOT come back.
+    // Any transport, built-in included; the spawn path is untouched.
+    if (this._shuttingDownForRestart && isTerminalStatus(session.status)) return;
     try {
       this.persistence.writeSession(session, { force });
     } catch (err) {
@@ -2054,6 +2265,9 @@ export class Orchestrator {
     this._shuttingDownForRestart = true;
     this._cancelTransportResumes();
     for (const s of this.sessions.values()) {
+      // Its exit-time transcript read would race the exec hosts' masters going
+      // away (and could not be persisted anyway, see `_onSessionState`).
+      s.prepareForProcessShutdown();
       s.stop(reason, 5000);
     }
     this.mailbox.clearAll();
@@ -2131,6 +2345,7 @@ export class Orchestrator {
       defaultPermissionMode: this.defaultPermissionMode,
       defaultProvider: this.defaultProvider,
       ...(this.defaultExecHost ? { defaultExecHost: this.defaultExecHost } : {}),
+      ...(this._execHostAllow ? { execHostAllow: [...this._execHostAllow] } : {}),
       leadPreamble: this.leadPreamble,
       workerPreamble: this.workerPreamble,
       createdAt: this.createdAt,
@@ -2333,7 +2548,7 @@ export class Orchestrator {
     const started = Date.now();
     try {
       const host = this._execHosts.require(old.execHostId);
-      await tunnels.ensureReady(host, { budgetMs: 60_000 });
+      await tunnels.ensureReady(host, { budgetMs: 60_000, retry: true });
       const remaining = await tunnels.killOrphans(host, old.id);
       if (remaining !== 0) {
         // Never start a second agent next to a survivor we could not kill.
@@ -2639,4 +2854,8 @@ function canonicalUnderMount(mount: string, p: string): string {
   } catch {
     return p;
   }
+}
+
+function isTerminalStatus(status: string): boolean {
+  return status === 'exited' || status === 'killed' || status === 'failed' || status === 'interrupted';
 }

@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
-  buildHostPrepareScript,
+  buildHostCheckScript,
   buildMasterArgs,
   buildMasterControlArgs,
   buildMuxClientArgs,
@@ -14,7 +14,8 @@ import {
   deriveRemotePorts,
   knownHostsPathFor,
   parseOrphanKillOutput,
-  parsePrepareOutput,
+  parseHostCheckOutput,
+  parseSeed,
   remotePidFile,
   type SshEndpoint,
 } from './ssh.js';
@@ -152,43 +153,55 @@ describe('buildRemoteCommand with a pid file (frozen)', () => {
 });
 
 describe('host prepare script', () => {
-  it('mkdirs the shared claude DIRS and the pid dir, prints the seed between markers (frozen)', () => {
+  it('lists the shared claude DIRS only', () => {
     const dirs = claudeSharedDirs(CLAUDE_SHARED_ENTRIES);
     expect(dirs).toContain('projects');
     expect(dirs).toContain('session-env');
     expect(dirs).not.toContain('.credentials.json');
     expect(dirs).not.toContain('history.jsonl');
-    expect(
-      buildHostPrepareScript({ claudeDir: '/home/a/.claude', sharedDirs: ['projects', 'todos'], hostRoot: '/srv/x' }),
-    ).toBe(
-      "mkdir -p '/home/a/.claude/projects' '/home/a/.claude/todos' '/srv/x/runtime/pids' && " +
-        "echo __SWARM_OS_SEED_BEGIN__ && { cat '/home/a/.claude.json' 2>/dev/null || true; } && echo && " +
-        'echo __SWARM_OS_SEED_END__ && echo __SWARM_OS_PREPARE_OK__',
-    );
   });
 
-  it('runs for real against a fake home and the output parses', () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prep-'));
+  it('the full check runs for real against a fake home and the output parses (§4.6)', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'chk-'));
+    const root = path.join(home, 'root');
     fs.writeFileSync(path.join(home, '.claude.json'), JSON.stringify({ userID: 'u1' }));
-    const script = buildHostPrepareScript({
+    fs.mkdirSync(path.join(home, '.gemini'));
+    fs.writeFileSync(path.join(home, '.gemini', 'oauth_creds.json'), '{}');
+    // The server's marker, as if written through the mount.
+    fs.mkdirSync(path.join(root, 'runtime', '.health'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'runtime', '.health', 'server-n1'), 'n1');
+    const script = buildHostCheckScript({
       claudeDir: path.join(home, '.claude'),
       sharedDirs: claudeSharedDirs(CLAUDE_SHARED_ENTRIES),
-      hostRoot: path.join(home, 'root'),
+      hostRoot: root,
+      geminiDir: path.join(home, '.gemini'),
+      binaries: ['bash', 'no-such-cli-xyz', 'bad name;rm'],
+      nonce: 'n1',
+      ports: { mcp: 1, hook: 2 },
     });
+    expect(script).not.toContain('bad name');
     const r = spawnSync('bash', ['-c', script], { encoding: 'utf8' });
     expect(r.status).toBe(0);
     expect(fs.statSync(path.join(home, '.claude', 'projects')).isDirectory()).toBe(true);
-    expect(fs.statSync(path.join(home, 'root', 'runtime', 'pids')).isDirectory()).toBe(true);
-    expect(parsePrepareOutput(r.stdout)).toEqual({ ok: true, seed: { userID: 'u1' } });
+    expect(fs.statSync(path.join(root, 'runtime', 'pids')).isDirectory()).toBe(true);
+    expect(fs.readFileSync(path.join(root, 'runtime', '.health', 'host-n1'), 'utf8')).toBe('n1');
+    expect(fs.existsSync(path.join(root, 'runtime', '.health', 'server-n1'))).toBe(false);
+    const out = parseHostCheckOutput(r.stdout);
+    expect(out.complete).toBe(true);
+    expect(out.seed).toEqual({ userID: 'u1' });
+    expect(out.facts).toMatchObject({ hostWrite: 'ok', serverMarker: 'ok', geminiOAuth: '1' });
+    // Nothing listens on ports 1/2: the forwards read as dead (or curl is absent).
+    if (out.facts.curl !== 'missing') expect(out.facts['tunnel.mcp']).toBe('000');
+    expect(out.binaries.bash?.path).toMatch(/bash$/);
+    expect(out.binaries.bash?.version).toMatch(/bash/i);
+    expect(out.binaries['no-such-cli-xyz']).toEqual({ path: null, version: null });
     fs.rmSync(home, { recursive: true, force: true });
   });
 
-  it('parsePrepareOutput: absent seed, truncated output', () => {
-    expect(parsePrepareOutput('__SWARM_OS_SEED_BEGIN__\n\n__SWARM_OS_SEED_END__\n__SWARM_OS_PREPARE_OK__')).toEqual({
-      ok: true,
-      seed: null,
-    });
-    expect(parsePrepareOutput('__SWARM_OS_SEED_BEGIN__\n{"a":1}')).toEqual({ ok: false, seed: null });
+  it('a truncated output is incomplete; absent seed is null', () => {
+    expect(parseHostCheckOutput('chk\thostWrite\tok\n').complete).toBe(false);
+    expect(parseSeed('__SWARM_OS_SEED_BEGIN__\n\n__SWARM_OS_SEED_END__')).toBeNull();
+    expect(parseSeed('__SWARM_OS_SEED_BEGIN__\n{"a":1}')).toBeNull();
   });
 });
 

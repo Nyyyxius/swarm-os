@@ -733,6 +733,8 @@ export class Session extends EventEmitter {
   private readonly execHost: ExecHost | null;
   /** See `SessionInit.hostHooks`. `null` for every built-in / local session. */
   private readonly _hostHooks: NonNullable<SessionInit['hostHooks']> | null;
+  /** Set by `prepareForProcessShutdown`. */
+  private _processShutdown = false;
   /**
    * Adapter that knows how to configure, launch and talk to this agent's CLI.
    * Everything claude-specific used to be inlined here; it now lives behind
@@ -3006,7 +3008,9 @@ export class Session extends EventEmitter {
     // completes or is killed takes its final calls (and their tokens) with it.
     // Fire and forget; the token delta lands through `recordTokenUsage`, whose
     // write is not throttled any more now that `endedAt` is set.
-    void this.flushContextUsage();
+    // Not during a process shutdown: the read would go through an exec host's
+    // master that is being closed, and its result could not be persisted.
+    if (!this._processShutdown) void this.flushContextUsage();
     this.emit('exit', info);
     // Drop EventEmitter listeners — TerminalRoom registers `.once('exit')` so
     // this is mainly defensive against subscribers that might forget to
@@ -3245,6 +3249,11 @@ export class Session extends EventEmitter {
     this._cleanupMcpConfig();
     this._cleanupRemoteEnvFile();
     this._cleanupSessionConfig();
+  }
+
+  /** The server process is going down: skip the exit-time transcript read. */
+  prepareForProcessShutdown(): void {
+    this._processShutdown = true;
   }
 
   /** A transport-lost session the orchestrator stopped trying to resume. */

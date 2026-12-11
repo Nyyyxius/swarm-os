@@ -87,6 +87,11 @@ export interface OrchestratorRow {
    * session monitoring counters.
    */
   default_exec_host?: string | null;
+  /**
+   * `team.spawn_worker` host allow-list (plan §4.5), a JSON array of host ids.
+   * NULL = the team does not say (the role's list, else own host only).
+   */
+  exec_host_allow?: string | null;
 }
 
 /**
@@ -129,6 +134,8 @@ export interface RoleRow {
   default_provider: string | null;
   /** Role-level exec host (plan §5). NULL = inherit (the built-in host). */
   default_exec_host?: string | null;
+  /** Role-level `team.spawn_worker` host allow-list, JSON array. NULL = none. */
+  exec_host_allow?: string | null;
   connectors_json: string | null;
   schedule: string | null;
   schedule_message: string | null;
@@ -566,12 +573,12 @@ export class SwarmDb {
         id, name, role, role_id, status, lead_session_id, default_model, default_effort,
         default_permission_mode, default_provider, lead_preamble, worker_preamble, created_at,
         ended_at, hidden_at, last_error, stop_reason, last_resumed_at, resume_count,
-        default_exec_host
+        default_exec_host, exec_host_allow
       ) VALUES (
         @id, @name, @role, @role_id, @status, @lead_session_id, @default_model, @default_effort,
         @default_permission_mode, @default_provider, @lead_preamble, @worker_preamble, @created_at,
         @ended_at, @hidden_at, @last_error, @stop_reason, @last_resumed_at, @resume_count,
-        @default_exec_host
+        @default_exec_host, @exec_host_allow
       )
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
@@ -590,7 +597,8 @@ export class SwarmDb {
         stop_reason = excluded.stop_reason,
         last_resumed_at = excluded.last_resumed_at,
         resume_count = excluded.resume_count,
-        default_exec_host = excluded.default_exec_host
+        default_exec_host = excluded.default_exec_host,
+        exec_host_allow = excluded.exec_host_allow
         -- hidden_at intentionally NOT overwritten: once hidden, stays hidden
     `);
 
@@ -999,7 +1007,7 @@ export class SwarmDb {
         auto_remove_dead_workers, auto_remove_dead_workers_delay_ms,
         cost_budget_usd, budget_action, auto_compact_pct, worker_auto_compact_pct,
         lead_tools_json, worker_tools_json, lead_mcp_tools_json, worker_mcp_tools_json,
-        default_exec_host, created_at, updated_at
+        default_exec_host, exec_host_allow, created_at, updated_at
       ) VALUES (
         @id, @label, @lead_prompt, @lead_preamble, @worker_preamble, @worker_count,
         @default_model, @default_effort, @default_permission_mode, @default_provider,
@@ -1007,7 +1015,7 @@ export class SwarmDb {
         @auto_remove_dead_workers, @auto_remove_dead_workers_delay_ms,
         @cost_budget_usd, @budget_action, @auto_compact_pct, @worker_auto_compact_pct,
         @lead_tools_json, @worker_tools_json, @lead_mcp_tools_json, @worker_mcp_tools_json,
-        @default_exec_host, @created_at, @updated_at
+        @default_exec_host, @exec_host_allow, @created_at, @updated_at
       )
     `);
     this.updateRoleStmt = this.db.prepare<RoleRow>(`
@@ -1037,6 +1045,7 @@ export class SwarmDb {
         lead_mcp_tools_json = @lead_mcp_tools_json,
         worker_mcp_tools_json = @worker_mcp_tools_json,
         default_exec_host = @default_exec_host,
+        exec_host_allow = @exec_host_allow,
         updated_at = @updated_at
       WHERE id = @id
     `);
@@ -1092,6 +1101,8 @@ export class SwarmDb {
       { table: 'sessions',      column: 'exec_host',         ddl: 'ALTER TABLE sessions ADD COLUMN exec_host TEXT' },
       { table: 'orchestrators', column: 'default_exec_host', ddl: 'ALTER TABLE orchestrators ADD COLUMN default_exec_host TEXT' },
       { table: 'roles',         column: 'default_exec_host', ddl: 'ALTER TABLE roles ADD COLUMN default_exec_host TEXT' },
+      { table: 'orchestrators', column: 'exec_host_allow',   ddl: 'ALTER TABLE orchestrators ADD COLUMN exec_host_allow TEXT' },
+      { table: 'roles',         column: 'exec_host_allow',   ddl: 'ALTER TABLE roles ADD COLUMN exec_host_allow TEXT' },
       { table: 'orchestrators', column: 'role_id', ddl: 'ALTER TABLE orchestrators ADD COLUMN role_id TEXT' },
       { table: 'orchestrators', column: 'hidden_at', ddl: 'ALTER TABLE orchestrators ADD COLUMN hidden_at TEXT' },
       { table: 'sessions',      column: 'hidden_at', ddl: 'ALTER TABLE sessions ADD COLUMN hidden_at TEXT' },
@@ -1298,7 +1309,11 @@ export class SwarmDb {
     try {
       // Migrations-only column: normalise so a row builder that predates it
       // still binds every named parameter.
-      this.upsertOrchStmt.run({ ...row, default_exec_host: row.default_exec_host ?? null });
+      this.upsertOrchStmt.run({
+        ...row,
+        default_exec_host: row.default_exec_host ?? null,
+        exec_host_allow: row.exec_host_allow ?? null,
+      });
     } catch (err) {
       log.warn({
         event: 'db.write_failed',
@@ -1869,6 +1884,7 @@ export class SwarmDb {
       lead_mcp_tools_json: row.lead_mcp_tools_json ?? null,
       worker_mcp_tools_json: row.worker_mcp_tools_json ?? null,
       default_exec_host: row.default_exec_host ?? null,
+      exec_host_allow: row.exec_host_allow ?? null,
     };
   }
 

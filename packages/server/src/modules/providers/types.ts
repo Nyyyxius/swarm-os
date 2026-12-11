@@ -438,6 +438,14 @@ export interface AgentProvider {
   models(): readonly ProviderModel[];
   defaults(): { model: string; effort: EffortLevel; permissionMode: PermissionMode };
   /**
+   * The catalogue AS SEEN FROM a user-defined exec host, for an adapter whose
+   * list depends on the machine (codex reads the CLI's own `models_cache.json`
+   * there — plan_exec_hosts §4.6). Optional: absent ⇒ `models()` /
+   * `defaults().model` hold on every host.
+   */
+  modelsOn?(host: ExecHost): readonly ProviderModel[];
+  defaultModelOn?(host: ExecHost): string;
+  /**
    * Turn a stored model value into the id to EXEC, at spawn time only
    * (docs/model-aliases.md). A family alias (`opus`, `sonnet[1m]`, …) becomes
    * the newest concrete member; anything else comes back unchanged. Optional:

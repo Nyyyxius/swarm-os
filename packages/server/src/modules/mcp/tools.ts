@@ -1,4 +1,9 @@
-import { isRemoteExecHost } from '../exec-hosts/index.js';
+import {
+  ExecHostCapacityError,
+  ExecHostConfigError,
+  ExecHostUnavailableError,
+  isRemoteExecHost,
+} from '../exec-hosts/index.js';
 import { resolveCwdForHost } from '../../http/exec-host-ingress.js';
 import { z } from 'zod';
 import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
@@ -589,17 +594,19 @@ export function registerTeamCommsTools(
         exec_host?: string;
       };
       // Exec host (docs/internal/plans/plan_exec_hosts.md §4.5): a lead may
-      // spawn ONLY on its own host. A lead runs code as its host's account; on
-      // a remote host that account must not be able to start agents elsewhere —
-      // least of all on the built-in host, next to the server. A per-team
-      // allow-list is Lot 3; until then every other host is denied. Omitted ⇒
-      // the lead's own host (not the team default, which could differ).
+      // spawn on its own host, or on a host its team (else its role)
+      // allow-lists. A lead runs code as its host's account; on a remote host
+      // that account must not be able to start agents elsewhere — least of all
+      // on the built-in host, next to the server — unless the operator said
+      // so. Omitted ⇒ the lead's own host (not the team default, which could
+      // differ).
       const leadHost = ctx.session.execHostId;
       const workerHost = a.exec_host && a.exec_host.length > 0 ? a.exec_host : leadHost;
-      if (workerHost !== leadHost) {
+      if (!ctx.orchestrator.mayLeadSpawnOn(leadHost, workerHost)) {
         throw new McpError(
           ErrorCode.InvalidRequest,
-          `PERMISSION_DENIED: a lead may spawn workers only on its own exec host ('${leadHost}'), not '${workerHost}'`,
+          `PERMISSION_DENIED: this lead may spawn workers on its own exec host ('${leadHost}') ` +
+            `and on its team's allow-listed hosts only, not '${workerHost}'`,
         );
       }
       // Prompt size cap (same envelope as the REST orchestrator-create
@@ -653,7 +660,18 @@ export function registerTeamCommsTools(
             `UNKNOWN_PROVIDER: must be one of ${known.join('|')}`,
           );
         }
-        const availability = await ctx.spawner.providerAvailability.resolve(a.provider);
+        // Availability AS SEEN FROM the worker's host (a CLI installed here
+        // says nothing about that machine).
+        let availabilityCache;
+        try {
+          availabilityCache = ctx.spawner.providerAvailabilityFor(workerHost);
+        } catch (err) {
+          throw new McpError(
+            ErrorCode.InvalidParams,
+            `UNKNOWN_EXEC_HOST: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        const availability = await availabilityCache.resolve(a.provider);
         if (!availability.pending && !availability.available) {
           throw new McpError(
             ErrorCode.InvalidParams,
@@ -744,8 +762,14 @@ export function registerTeamCommsTools(
           false,
           err instanceof Error ? err.message : String(err),
         );
-        if (err instanceof WorkerCapError) {
+        if (err instanceof WorkerCapError || err instanceof ExecHostCapacityError) {
           throw new McpError(ErrorCode.InvalidRequest, `${err.code}: ${err.message}`);
+        }
+        if (err instanceof ExecHostUnavailableError || err instanceof ExecHostConfigError) {
+          throw new McpError(
+            ErrorCode.InvalidRequest,
+            `EXEC_HOST_UNAVAILABLE: ${err.message}`,
+          );
         }
         throw err;
       }

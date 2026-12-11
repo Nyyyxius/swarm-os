@@ -2,7 +2,12 @@ import { Router, type Request, type Response } from 'express';
 import { Spawner, SpawnerError } from '../../modules/spawner/index.js';
 import { WorkerCapError } from '../../modules/orchestrator/index.js';
 import { normalizeWorkspaceRelativeCwd, validateCwdUnderWorkspace } from '../validation.js';
-import { execHostHttpError, parseExecHostField, resolveCwdForHost } from '../exec-host-ingress.js';
+import {
+  execHostHttpError,
+  parseExecHostAllowField,
+  parseExecHostField,
+  resolveCwdForHost,
+} from '../exec-host-ingress.js';
 import { BUILTIN_EXEC_HOST_ID, resolveExecHostId } from '../../modules/exec-hosts/index.js';
 import type { Config, EffortLevel, PermissionMode } from '../../config.js';
 import {
@@ -60,6 +65,8 @@ interface CreateBody {
      * from it unless they name their own.
      */
     execHost?: unknown;
+    /** `team.spawn_worker` host allow-list (plan §4.5): host ids, or null. */
+    execHostAllow?: unknown;
   };
 }
 
@@ -277,19 +284,6 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
       });
       return;
     }
-    // …and refused when we KNOW it cannot run. `pending` (no probe has
-    // completed yet) fails OPEN: blocking a team creation because we have not
-    // finished asking would be worse than letting the spawn fail with the
-    // CLI's own error message in the session log.
-    const availability = await spawner.providerAvailability.resolve(provider);
-    if (!availability.pending && !availability.available) {
-      res.status(409).json({
-        error: `provider '${provider}' is not available`,
-        code: 'PROVIDER_UNAVAILABLE',
-        unavailableReason: availability.reason ?? null,
-      });
-      return;
-    }
     // The model STRING itself is never validated: the code has deliberately
     // never done it (model ids ship far faster than our releases, and a
     // rejected-but-valid id is a worse failure than an accepted-but-wrong one,
@@ -315,6 +309,11 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
       return;
     }
     const teamExecHost = eh.value ?? null;
+    const allow = parseExecHostAllowField(body.defaults?.execHostAllow, 'defaults.execHostAllow', spawner.execHosts);
+    if (!allow.ok) {
+      res.status(allow.status).json(allow.body);
+      return;
+    }
     const execHostId = resolveExecHostId({ team: teamExecHost, role: role?.defaultExecHost ?? null });
     let execHost;
     try {
@@ -336,6 +335,22 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
         return;
       }
       throw err;
+    }
+
+    // …and refused when we KNOW it cannot run THERE — availability as seen
+    // from the team's exec host (plan §4.6). `pending` (no probe has completed
+    // yet) fails OPEN: blocking a team creation because we have not finished
+    // asking would be worse than letting the spawn fail with the CLI's own
+    // error message in the session log.
+    const availability = await spawner.providerAvailabilityFor(execHostId).resolve(provider);
+    if (!availability.pending && !availability.available) {
+      res.status(409).json({
+        error: `provider '${provider}' is not available on exec host '${execHostId}'`,
+        code: 'PROVIDER_UNAVAILABLE',
+        execHost: execHostId,
+        unavailableReason: availability.reason ?? null,
+      });
+      return;
     }
 
     // cwd realpath validation under workspace root — the HOST's workspace for a
@@ -371,6 +386,7 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
         defaultPermissionMode: permissionMode,
         defaultProvider: provider,
         defaultExecHost: teamExecHost,
+        execHostAllow: allow.value ?? null,
         leadPreamble: effectiveLeadPreamble,
         workerPreamble: effectiveWorkerPreamble,
         lead: {
@@ -450,6 +466,34 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
     } catch {
       res.status(404).json({ error: 'not found' });
     }
+  });
+
+  /**
+   * PATCH /orchestrators/:id — the one team setting editable after creation:
+   * `execHostAllow`, the hosts its lead may target with `team.spawn_worker`
+   * besides its own (plan §4.5). `null` clears it (the role's list applies
+   * again). Live teams only; any other field is a 400 so a client cannot
+   * believe it changed something it did not.
+   */
+  router.patch('/orchestrators/:id', (req: Request<{ id: string }>, res: Response) => {
+    const orch = spawner.get(req.params.id);
+    if (!orch) {
+      res.status(404).json({ error: 'not found (or not live)' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const extra = Object.keys(body).filter((k) => k !== 'execHostAllow');
+    if (extra.length > 0 || !('execHostAllow' in body)) {
+      res.status(400).json({ error: `only execHostAllow is patchable (got: ${Object.keys(body).join(', ') || 'nothing'})` });
+      return;
+    }
+    const allow = parseExecHostAllowField(body.execHostAllow, 'execHostAllow', spawner.execHosts);
+    if (!allow.ok) {
+      res.status(allow.status).json(allow.body);
+      return;
+    }
+    orch.setExecHostAllow(allow.value ?? null);
+    res.json(orch.toView());
   });
 
   router.delete('/orchestrators/:id', (req: Request<{ id: string }>, res: Response) => {
@@ -722,18 +766,7 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
         });
         return;
       }
-      // Shared cache with `GET /providers`, `POST /orchestrators` and the MCP
-      // tool — a second one would double the SSH round-trips and could disagree
-      // with the first. `pending` fails OPEN, same rule as team creation.
-      const availability = await spawner.providerAvailability.resolve(body.provider);
-      if (!availability.pending && !availability.available) {
-        res.status(409).json({
-          error: `provider '${body.provider}' is not available`,
-          code: 'PROVIDER_UNAVAILABLE',
-          unavailableReason: availability.reason ?? null,
-        });
-        return;
-      }
+      // Availability is checked below, once the worker's host is known.
     }
 
     // Exec host: spec > team > role > built-in, made ready before the
@@ -744,8 +777,9 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
       res.status(400).json({ error: weh.error });
       return;
     }
+    const workerHostId = orch.resolveExecHostId(weh.value ?? null);
     try {
-      await spawner.prepareExecHost(orch.resolveExecHostId(weh.value ?? null));
+      await spawner.prepareExecHost(workerHostId);
     } catch (err) {
       const mapped = execHostHttpError(err);
       if (mapped) {
@@ -753,6 +787,20 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
         return;
       }
       throw err;
+    }
+    if (isString(body.provider)) {
+      // Availability as seen from the worker's host (plan §4.6). `pending`
+      // fails OPEN, same rule as team creation.
+      const availability = await spawner.providerAvailabilityFor(workerHostId).resolve(body.provider);
+      if (!availability.pending && !availability.available) {
+        res.status(409).json({
+          error: `provider '${body.provider}' is not available on exec host '${workerHostId}'`,
+          code: 'PROVIDER_UNAVAILABLE',
+          execHost: workerHostId,
+          unavailableReason: availability.reason ?? null,
+        });
+        return;
+      }
     }
 
     // Defaults for the two fields `addWorker` requires but a UI caller may not

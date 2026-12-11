@@ -54,6 +54,7 @@
  * (`mcp/server.ts`), so it simply answers the new handshake.
  */
 
+import type { ExecHost } from '../exec-hosts/index.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { withModule } from '../../logger.js';
@@ -338,6 +339,18 @@ export class CodexProvider implements AgentProvider {
 
   models(): readonly ProviderModel[] {
     return this._catalogue?.models('codex', CODEX_MODELS) ?? CODEX_MODELS;
+  }
+
+  /** The codex list of THAT host's CLI cache (exec hosts §4.6), pins as the fallback. */
+  modelsOn(host: ExecHost): readonly ProviderModel[] {
+    return this._catalogue?.modelsOnHost('codex', host, CODEX_MODELS) ?? CODEX_MODELS;
+  }
+
+  defaultModelOn(host: ExecHost): string {
+    return (
+      this._catalogue?.defaultModelOnHost('codex', host, BUILTIN_PROVIDER_DEFAULT_MODELS.codex) ??
+      BUILTIN_PROVIDER_DEFAULT_MODELS.codex
+    );
   }
 
   defaults(): { model: string; effort: EffortLevel; permissionMode: PermissionMode } {

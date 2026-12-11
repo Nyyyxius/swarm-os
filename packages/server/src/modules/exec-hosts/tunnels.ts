@@ -3,8 +3,8 @@
  * (docs/internal/plans/plan_exec_hosts.md §4.3, §4.4, §4.7):
  *
  *  - the explicit, supervised mux master (one per host, keyed by host id);
- *  - the host "prepare" round trip before a spawn (shared `~/.claude` dirs,
- *    trust seed) — Lot 2's light health check;
+ *  - the full host check before a spawn (§4.6, TTL 60 s): shared `~/.claude`
+ *    dirs, trust seed, two-way mount markers, tunnels, provider CLIs;
  *  - the orphan kill before a resume.
  *
  * Everything here is ASYNC and runs BEFORE the (synchronous) `Session`
@@ -17,6 +17,7 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { Config } from '../../config.js';
@@ -33,13 +34,15 @@ import {
   type RemoteExecHost,
 } from './index.js';
 import {
-  buildHostPrepareScript,
+  buildHostCheckScript,
+  CHECK_OK,
+  HEALTH_DIR,
+  parseHostCheckOutput,
   buildMasterArgs,
   buildMasterControlArgs,
   buildOrphanKillScript,
   claudeSharedDirs,
   parseOrphanKillOutput,
-  parsePrepareOutput,
   remotePidFile,
 } from './ssh.js';
 import {
@@ -49,11 +52,19 @@ import {
   withDeadline,
   type MountInfoReader,
 } from './mount-safety.js';
+import { evaluateHostCheck, type HostCheckVerdict } from './health.js';
+
+/** Budget of each server-side I/O on a host mount during the check. */
+const MOUNT_IO_TIMEOUT_MS = 5_000;
+/** Binaries checked when the caller does not say (the built-in providers that can run remotely). */
+const DEFAULT_CHECK_BINARIES = ['claude', 'codex', 'gemini'];
 
 const log = withModule('exec-hosts.tunnels');
 
-/** How long a successful prepare round trip is trusted before the next spawn redoes it. */
-export const PREPARE_TTL_MS = 60_000;
+/** How long a full host check is trusted before the next spawn redoes it (§4.6). */
+export const CHECK_TTL_MS = 60_000;
+/** A host found down this recently fails a spawn at once, without a new ssh attempt. */
+export const DOWN_RETRY_MS = 10_000;
 /** Supervision poll of each started master (`ssh -O check`, a local socket call). */
 export const MASTER_POLL_MS = 15_000;
 /**
@@ -85,6 +96,8 @@ export interface HostTunnelsDeps {
   sleep?: (ms: number) => Promise<void>;
   /** `/proc/self/mountinfo` reader (`mount-safety.ts`). */
   mountInfo?: MountInfoReader;
+  /** Provider binaries the check resolves on the host (live: plugins add providers). */
+  binaries?: () => readonly string[];
 }
 
 interface HostState {
@@ -94,6 +107,8 @@ interface HostState {
   touched: boolean;
   preparedAt: number;
   inflight: Promise<void> | null;
+  /** Verdict of the last full check while it is fresh. */
+  lastCheck: { state: 'ok' | 'degraded' | 'down'; reason: string | null } | null;
   /** Health before `noteTransportLost`, restored when the loss is disproved. */
   beforeLoss: { state: ExecHostHealthState; reason: string | null } | null;
 }
@@ -143,6 +158,7 @@ export class HostTunnels {
   private readonly _hostExec: TunnelHostExec;
   private readonly _sleep: (ms: number) => Promise<void>;
   private readonly _mountInfo: MountInfoReader;
+  private readonly _binaries: () => readonly string[];
   private _hookListener: HookListenerPort | null;
 
   constructor(
@@ -162,6 +178,7 @@ export class HostTunnels {
     this._hostExec = deps.hostExec ?? ((h, i) => hostExec(h, i));
     this._sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms).unref?.()));
     this._mountInfo = deps.mountInfo ?? readProcMountInfo;
+    this._binaries = deps.binaries ?? (() => DEFAULT_CHECK_BINARIES);
   }
 
   /** Wire the hook listener once the HTTP layer has built its handler. */
@@ -172,7 +189,7 @@ export class HostTunnels {
   private _st(id: string): HostState {
     let s = this._state.get(id);
     if (!s) {
-      s = { masterUp: false, touched: false, preparedAt: 0, inflight: null, beforeLoss: null };
+      s = { masterUp: false, touched: false, preparedAt: 0, inflight: null, lastCheck: null, beforeLoss: null };
       this._state.set(id, s);
     }
     return s;
@@ -180,17 +197,30 @@ export class HostTunnels {
 
   /**
    * Make `host` usable for a spawn: master up (re-created if it died), and the
-   * prepare round trip done within the last `PREPARE_TTL_MS`. Sets the host's
-   * health to `ok`, or to `down` with a reason and throws
+   * full host check (§4.6) done within the last `CHECK_TTL_MS`. Sets the host's
+   * health to `ok` / `degraded`, or to `down` with a reason and throws
    * `ExecHostUnavailableError`. No-op for the built-in host.
+   *
+   * Fail fast: a host found `down` less than `DOWN_RETRY_MS` ago is not
+   * re-tried by an ordinary caller (a spawn request) — it gets the cached
+   * reason at once instead of waiting on another ssh connect timeout. `force`
+   * (the on-demand check) and `retry` (the resume loops, which have their own
+   * backoff) always try again.
    *
    * Concurrent callers for one host share one attempt.
    */
-  async ensureReady(host: ExecHost, opts: { budgetMs?: number; force?: boolean } = {}): Promise<void> {
+  async ensureReady(
+    host: ExecHost,
+    opts: { budgetMs?: number; force?: boolean; retry?: boolean } = {},
+  ): Promise<void> {
     if (!isRemoteExecHost(host)) return;
     if (!host.enabled) throw new ExecHostUnavailableError(host.id, 'exec host is disabled');
     const st = this._st(host.id);
     if (st.inflight) return st.inflight;
+    const h = this.registry.health(host.id);
+    if (!opts.force && !opts.retry && h.state === 'down' && Date.now() - h.at < DOWN_RETRY_MS) {
+      throw new ExecHostUnavailableError(host.id, h.reason ?? 'down');
+    }
     const run = this._ensureReady(host, st, opts).finally(() => {
       st.inflight = null;
     });
@@ -205,15 +235,22 @@ export class HostTunnels {
   ): Promise<void> {
     try {
       await this._ensureMaster(host, st, opts.budgetMs ?? 20_000);
-      const fresh = Date.now() - st.preparedAt < PREPARE_TTL_MS;
+      const fresh = st.lastCheck !== null && Date.now() - st.preparedAt < CHECK_TTL_MS;
       if (!fresh || opts.force) {
         // Order matters (§4.2): ssh first — it answered above, so the host is
         // up — then the mount checks, all of them local or asynchronous.
         await this._assertMountSafe(host);
-        await this._prepare(host);
+        const verdict = await this._check(host);
         st.preparedAt = Date.now();
+        st.lastCheck = { state: verdict.state, reason: verdict.reason };
+        this.registry.setHealth(host.id, verdict.state, verdict.reason, verdict.details);
+        if (verdict.state === 'down') {
+          throw new ExecHostUnavailableError(host.id, verdict.reason ?? 'down');
+        }
+      } else {
+        const last = st.lastCheck as NonNullable<HostState['lastCheck']>;
+        this.registry.setHealth(host.id, last.state, last.reason);
       }
-      this.registry.setHealth(host.id, 'ok');
       st.beforeLoss = null;
       this._armPoll();
     } catch (err) {
@@ -225,6 +262,7 @@ export class HostTunnels {
             : String(err);
       this.registry.setHealth(host.id, 'down', reason);
       st.preparedAt = 0;
+      st.lastCheck = null;
       throw err instanceof ExecHostUnavailableError ? err : new ExecHostUnavailableError(host.id, reason);
     }
   }
@@ -387,32 +425,96 @@ export class HostTunnels {
   }
 
   /**
-   * The prepare round trip (§4.3): mkdir the shared `~/.claude` dirs and the
-   * pid dir on the host, fetch its `~/.claude.json`, and write the trust seed
-   * under the mount with `hasCompletedOnboarding` FORCED (a fresh account's
-   * file lacks it and the session stops on the onboarding dialog — Lot 0).
+   * The full host check (§4.6) — the prepare work (§4.3: shared `~/.claude`
+   * dirs, pid dir, trust seed with `hasCompletedOnboarding` FORCED) plus the
+   * health facts, in ONE ssh round trip:
+   *
+   *  1. the server writes `runtime/.health/server-<nonce>` through its mount
+   *     (async and bounded: a stalled export costs a libuv worker, never the
+   *     event loop — and only now that ssh proved the host up);
+   *  2. the script (`buildHostCheckScript`) reports what the host sees,
+   *     writes `host-<nonce>`, probes both forwards and the CLIs, prints the
+   *     seed;
+   *  3. the server reads `host-<nonce>` back through the mount, then writes
+   *     the seed — only when the mount proved sound.
    */
-  private async _prepare(host: RemoteExecHost): Promise<void> {
+  private async _check(host: RemoteExecHost): Promise<HostCheckVerdict> {
+    const started = Date.now();
+    const nonce = randomUUID();
+    const healthDir = path.join(host.remote.mount, 'runtime', HEALTH_DIR);
+    let serverWriteError: string | null = null;
+    try {
+      await withDeadline(
+        (async () => {
+          await fs.promises.mkdir(healthDir, { recursive: true, mode: 0o700 });
+          await fs.promises.writeFile(path.join(healthDir, `server-${nonce}`), nonce, {
+            mode: 0o600,
+            flag: 'wx',
+          });
+        })(),
+        MOUNT_IO_TIMEOUT_MS,
+        'server marker write',
+      );
+    } catch (err) {
+      serverWriteError = err instanceof Error ? err.message : String(err);
+    }
+
     const claudeDir = host.dirs.claude ?? path.posix.join(host.remote.home, '.claude');
-    const script = buildHostPrepareScript({
+    const script = buildHostCheckScript({
       claudeDir,
       sharedDirs: claudeSharedDirs(CLAUDE_SHARED_ENTRIES),
       hostRoot: host.remote.hostRoot,
+      geminiDir: host.dirs.gemini ?? null,
+      binaries: this._binaries(),
+      nonce,
+      ports: host.remote.remotePorts,
     });
     const res = await this._hostExec(host, {
       argv: ['bash', '-c', script],
-      timeoutMs: 15_000,
+      timeoutMs: 40_000,
       maxOutputBytes: 2 * 1024 * 1024,
     });
-    const parsed = parsePrepareOutput(res.stdout);
-    if (res.timedOut || res.code !== 0 || !parsed.ok) {
+    if (res.timedOut || (res.code !== 0 && !res.stdout.includes(CHECK_OK))) {
       const why = res.timedOut ? 'timed out' : `exit ${res.code}: ${res.stderr.trim().slice(0, 200)}`;
-      throw new ExecHostUnavailableError(host.id, `unreachable: prepare ${why}`);
+      throw new ExecHostUnavailableError(host.id, `unreachable: host check ${why}`);
     }
-    const seed = { ...(parsed.seed ?? {}), hasCompletedOnboarding: true };
-    const seedPath = host.runtime.claudeJsonSource;
-    if (seedPath) await writeSeed(host.id, seedPath, JSON.stringify(seed, null, 2));
-    log.info({ event: 'exec_host.prepared', hostId: host.id, seed: parsed.seed !== null });
+    const output = parseHostCheckOutput(res.stdout);
+
+    let hostMarker: true | string = 'not checked';
+    if (output.facts.hostWrite === 'ok' && serverWriteError === null) {
+      const marker = path.join(healthDir, `host-${nonce}`);
+      try {
+        const got = await withDeadline(fs.promises.readFile(marker, 'utf8'), MOUNT_IO_TIMEOUT_MS, 'host marker read');
+        hostMarker = got.trim() === nonce ? true : 'wrong content';
+        await withDeadline(fs.promises.rm(marker, { force: true }), MOUNT_IO_TIMEOUT_MS, 'host marker rm');
+      } catch (err) {
+        if (hostMarker !== true) hostMarker = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    const verdict = evaluateHostCheck({
+      output,
+      serverWriteError,
+      hostMarker,
+      latencyMs: Date.now() - started,
+      now: Date.now(),
+    });
+    if (verdict.state !== 'down') {
+      const seed = { ...(output.seed ?? {}), hasCompletedOnboarding: true };
+      const seedPath = host.runtime.claudeJsonSource;
+      if (seedPath) await writeSeed(host.id, seedPath, JSON.stringify(seed, null, 2));
+    }
+    log.info({
+      event: 'exec_host.checked',
+      hostId: host.id,
+      state: verdict.state,
+      reason: verdict.reason,
+      ms: verdict.details.latencyMs,
+      binaries: Object.fromEntries(
+        Object.entries(verdict.details.binaries).map(([b, v]) => [b, v.version ?? (v.path ? 'found' : null)]),
+      ),
+    });
+    return verdict;
   }
 
   /**

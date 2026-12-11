@@ -32,10 +32,12 @@ import type { PluginToolRegistry } from './mcp-registry.js';
 import type { PluginHttpRegistry } from './http-registry.js';
 import type { ConnectorRegistry } from './connector-registry.js';
 import {
+  AGENT_ASSETS_SUBDIR,
   agentAssetsBasePath,
   copyAgentAssets,
   removeAgentAssets,
 } from './agent-assets.js';
+import { BUILTIN_EXEC_HOST_ID, isRemoteExecHost } from '../exec-hosts/index.js';
 import type { Spawner } from '../spawner/index.js';
 import type { RoleStore } from '../roles/index.js';
 import type { SettingsStore } from '../settings/index.js';
@@ -417,6 +419,10 @@ export class PluginHost {
         crons: this.crons,
         scheduleTimezone: this.config?.scheduleTimezone,
         agentAssetsBasePath: assetsBasePath,
+        agentAssetsBasePathFor:
+          this.config && manifest.agentAssets
+            ? (hostId: string) => this.agentAssetsPathOnHost(name, manifest, hostId)
+            : null,
       },
       name,
       disposables,
@@ -563,6 +569,28 @@ export class PluginHost {
       out.push({ ...cfg, workspaceRoot: host.paths.workspaceRoot });
     }
     return out;
+  }
+
+  /**
+   * `api.agentAssets.basePathFor` — the path the agents of `hostId` resolve
+   * (plan_exec_hosts §4.2). A remote host that was not usable when the plugin
+   * was enabled never got its copy: it is staged here, now that the host is
+   * (the guard runs first; a host that is not usable throws instead of
+   * touching its mount).
+   */
+  private agentAssetsPathOnHost(name: string, manifest: PluginManifest, hostId: string): string {
+    const cfg = this.config;
+    if (!cfg || !manifest.agentAssets) throw new Error(`plugin '${name}' declares no agentAssets.dir`);
+    const registry = this.spawner?.execHosts;
+    const host = registry?.get(hostId) ?? (hostId === BUILTIN_EXEC_HOST_ID ? null : undefined);
+    if (host === undefined) throw new Error(`unknown exec host '${hostId}'`);
+    if (host === null || !isRemoteExecHost(host)) return agentAssetsBasePath(cfg, name);
+    registry?.assertUsable(host);
+    const hostCfg = { ...cfg, workspaceRoot: host.paths.workspaceRoot };
+    if (!fs.existsSync(path.join(host.paths.workspaceRoot, AGENT_ASSETS_SUBDIR, name))) {
+      copyAgentAssets(hostCfg, path.join(this.pluginsDir, name), name, manifest.agentAssets.dir);
+    }
+    return agentAssetsBasePath(cfg, name, host);
   }
 
   private removeAllAgentAssets(name: string): void {

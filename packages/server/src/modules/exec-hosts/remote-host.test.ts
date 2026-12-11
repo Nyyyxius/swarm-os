@@ -39,7 +39,9 @@ import { Orchestrator } from '../orchestrator/index.js';
 import { FakeAgentProcess } from '../orchestrator/agent-process.js';
 import type { Session } from '../orchestrator/session.js';
 import type { Config } from '../../config.js';
-import { ExecHostRegistry, ExecHostUnavailableError } from './index.js';
+import { ExecHostCapacityError, ExecHostRegistry, ExecHostUnavailableError } from './index.js';
+import { NoOpPersistence, sessionToRow } from '../orchestrator/persistence.js';
+import type { SessionRow } from '../db/index.js';
 import type { HostTunnels } from './tunnels.js';
 
 let tmpRoot: string;
@@ -432,5 +434,161 @@ describe('a team on a user-defined exec host', () => {
     await new Promise((r) => setImmediate(r));
     expect(w2.status).toBe('killed');
     expect(registry.health('exec-1').state).toBe('ok');
+  });
+  it('maxAgents caps NEW sessions on the host; a resumed one keeps its slot', () => {
+    const config = makeConfig();
+    const file = path.join(config.dataDir, 'exec-hosts.json');
+    const def = JSON.parse(fs.readFileSync(file, 'utf8')) as { hosts: Array<Record<string, unknown>> };
+    def.hosts[0] = { ...def.hosts[0], maxAgents: 2 };
+    fs.writeFileSync(file, JSON.stringify(def));
+    const registry = new ExecHostRegistry(config);
+    registry.setHealth('exec-1', 'ok');
+    const orch = newOrch(config, registry);
+    const lead = orch.start({ agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }) });
+    const w1 = orch.addWorker({
+      name: 'w1',
+      role: 'dev',
+      prompt: 'W',
+      agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }),
+    });
+    expect(orch.liveSessionsOnHost('exec-1')).toBe(2);
+    expect(() => orch.addWorker({ name: 'w2', role: 'dev', prompt: 'W' })).toThrow(ExecHostCapacityError);
+    // The resume of an existing id is not a new agent.
+    expect(() =>
+      orch.addWorker({
+        name: 'w1b',
+        role: 'dev',
+        prompt: 'W',
+        existingId: 'resumed-id',
+        execHost: 'exec-1',
+        agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }),
+      }),
+    ).not.toThrow();
+    // The built-in host has no cap.
+    expect(() =>
+      orch.addWorker({
+        name: 'w3',
+        role: 'dev',
+        prompt: 'W',
+        execHost: 'builtin',
+        cwd: path.join(tmpRoot, 'workspace'),
+        agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }),
+      }),
+    ).not.toThrow();
+    expect([lead.status, w1.status]).toEqual(['running', 'running']);
+  });
+
+  it('team.spawn_worker host rule: own host, else the team list, else the role list (live)', () => {
+    const config = makeConfig();
+    const registry = new ExecHostRegistry(config);
+    let roleList: string[] | null = null;
+    const orch = new Orchestrator(
+      {
+        name: 'allow',
+        role: 'tester',
+        roleId: 'r1',
+        defaultModel: 'claude-opus-4-8',
+        defaultEffort: 'high',
+        defaultPermissionMode: 'bypassPermissions',
+        leadPreamble: null,
+        workerPreamble: null,
+        lead: { cwd: path.join(mount, 'workspace', 'proj'), prompt: 'x' },
+      },
+      config,
+      { execHosts: registry, execHostAllowFor: () => roleList },
+    );
+    expect(orch.mayLeadSpawnOn('exec-1', 'exec-1')).toBe(true);
+    expect(orch.mayLeadSpawnOn('exec-1', 'builtin')).toBe(false);
+    roleList = ['builtin'];
+    expect(orch.mayLeadSpawnOn('exec-1', 'builtin')).toBe(true);
+    // A team list, even empty, wins over the role's.
+    orch.setExecHostAllow([]);
+    expect(orch.mayLeadSpawnOn('exec-1', 'builtin')).toBe(false);
+    orch.setExecHostAllow(['builtin', 'builtin']);
+    expect(orch.toView().execHostAllow).toEqual(['builtin']);
+    expect(orch.mayLeadSpawnOn('exec-1', 'builtin')).toBe(true);
+    orch.setExecHostAllow(null);
+    roleList = null;
+    expect(orch.mayLeadSpawnOn('exec-1', 'builtin')).toBe(false);
+  });
+
+  it('boot with the host down: lead row marked and the resume refused; a worker on it is marked, never moved', async () => {
+    const config = makeConfig();
+    const registry = new ExecHostRegistry(config);
+    registry.setHealth('exec-1', 'down', 'unreachable: connect refused');
+    const written: SessionRow[] = [];
+    const persistence = new NoOpPersistence();
+    (persistence.db as unknown as { upsertSession: (r: SessionRow) => void }).upsertSession = (r) => {
+      written.push(r);
+    };
+    const mk = (over: Partial<Orchestrator['init']> = {}) =>
+      new Orchestrator(
+        {
+          id: ORCH_ID,
+          name: 'boot',
+          role: 'tester',
+          defaultModel: 'claude-opus-4-8',
+          defaultEffort: 'high',
+          defaultPermissionMode: 'bypassPermissions',
+          leadPreamble: null,
+          workerPreamble: null,
+          lead: { cwd: path.join(mount, 'workspace', 'proj'), prompt: 'x' },
+          ...over,
+        },
+        config,
+        { execHosts: registry, persistence },
+      );
+    fs.mkdirSync(path.join(tmpRoot, 'workspace'), { recursive: true });
+    const base: SessionRow = {
+      ...sessionToRow(
+        {
+          id: 'lead-1',
+          orchestratorId: ORCH_ID,
+          name: 'lead',
+          role: 'tester',
+          type: 'lead',
+          cwd: path.join(mount, 'workspace', 'proj'),
+          model: 'claude-opus-4-8',
+          effort: 'high',
+          permissionMode: 'bypassPermissions',
+          provider: 'claude',
+          execHost: 'exec-1',
+          status: 'running',
+          pid: null,
+          startedAt: new Date().toISOString(),
+          endedAt: null,
+          exitCode: null,
+          lastError: null,
+          stopReason: null,
+          logPath: path.join(tmpRoot, 'lead.log'),
+          lastActivityAt: new Date().toISOString(),
+        } as never,
+        'x',
+      ),
+    };
+    const orch = mk();
+    openOrchs.push(orch);
+    await expect(orch.resume({ leadRow: base, workerRows: [], staggerMs: 0 })).rejects.toBeInstanceOf(
+      ExecHostUnavailableError,
+    );
+    expect(written[0]).toMatchObject({
+      id: 'lead-1',
+      status: 'interrupted',
+      stop_reason: 'host-unavailable',
+      exec_host: 'exec-1',
+    });
+    expect(written[0]?.last_error).toMatch(/connect refused/);
+
+    // Lead on the built-in host, a worker on the down host.
+    written.length = 0;
+    const orch2 = mk({ defaultExecHost: null, lead: { cwd: path.join(tmpRoot, 'workspace'), prompt: 'x' } });
+    openOrchs.push(orch2);
+    const leadRow = { ...base, exec_host: null, cwd: path.join(tmpRoot, 'workspace') };
+    const workerRow = { ...base, id: 'w-1', type: 'worker' as const, name: 'w', status: 'interrupted' as const, stop_reason: 'transport-lost' };
+    await orch2.resume({ leadRow, workerRows: [workerRow], staggerMs: 0 });
+    expect(orch2.status).toBe('running');
+    expect(orch2.getSession('w-1')).toBeUndefined();
+    const marked = written.find((r) => r.id === 'w-1');
+    expect(marked).toMatchObject({ status: 'interrupted', stop_reason: 'host-unavailable', exec_host: 'exec-1' });
   });
 });

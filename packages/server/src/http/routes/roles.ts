@@ -1,3 +1,4 @@
+import { parseExecHostAllowField } from '../exec-host-ingress.js';
 import { Router, type Request, type Response } from 'express';
 import type {
   RoleStore,
@@ -83,6 +84,8 @@ interface RoleBody {
   defaultProvider?: unknown;
   /** Exec host id (docs/internal/plans/plan_exec_hosts.md §6). NULL = inherit. */
   defaultExecHost?: unknown;
+  /** `team.spawn_worker` host allow-list (plan §4.5): host ids, or null. */
+  execHostAllow?: unknown;
   connectors?: unknown;
   schedule?: unknown;
   scheduleMessage?: unknown;
@@ -670,6 +673,8 @@ export function createRolesRouter(
     if (!dh.ok) return res.status(400).json({ error: dh.error });
     const dhKnown = checkExecHost(dh.value);
     if (!dhKnown.ok) return res.status(400).json(dhKnown.body);
+    const ha = parseExecHostAllowField(body.execHostAllow, 'execHostAllow', execHosts ?? { get: () => true });
+    if (!ha.ok) return res.status(ha.status).json(ha.body);
 
     let effort: EffortLevel | null = null;
     if (body.defaultEffort != null) {
@@ -772,6 +777,7 @@ export function createRolesRouter(
       defaultPermissionMode: perm,
       defaultProvider: dp.value,
       ...(dh.value ? { defaultExecHost: dh.value } : {}),
+      ...(ha.value ? { execHostAllow: ha.value } : {}),
       connectors: cn.value,
       approval: appr.value,
       skills: coerceSkills(body.skills),
@@ -844,6 +850,11 @@ export function createRolesRouter(
       const known = checkExecHost(r.value);
       if (!known.ok) return res.status(400).json(known.body);
       patch.defaultExecHost = r.value;
+    }
+    if (body.execHostAllow !== undefined) {
+      const r = parseExecHostAllowField(body.execHostAllow, 'execHostAllow', execHosts ?? { get: () => true });
+      if (!r.ok) return res.status(r.status).json(r.body);
+      patch.execHostAllow = r.value ?? null;
     }
     if (body.defaultEffort !== undefined) {
       if (body.defaultEffort === null) {

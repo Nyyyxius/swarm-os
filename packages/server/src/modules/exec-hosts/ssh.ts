@@ -164,59 +164,26 @@ export function claudeSharedDirs(entries: readonly string[]): string[] {
   return entries.filter((e) => !e.includes('.'));
 }
 
-/** Markers framing the seed in the prepare script's stdout. */
+/** Markers framing the seed in the check script's stdout. */
 export const SEED_BEGIN = '__SWARM_OS_SEED_BEGIN__';
 export const SEED_END = '__SWARM_OS_SEED_END__';
-export const PREPARE_OK = '__SWARM_OS_PREPARE_OK__';
 
-/**
- * The ONE round trip run on a host before spawning on it (§4.3), as the agent
- * account, through the master:
- *
- *  1. `mkdir -p` the shared `~/.claude` subdirs and `runtime/pids` — on the
- *     HOST, never through the mount (Lot 0: a write through a vanished soft
- *     mount blocks the event loop 15 s);
- *  2. print the host's `~/.claude.json` between markers — the trust seed must
- *     carry THAT account's userID / onboarding, not the server's;
- *  3. print `PREPARE_OK` last, so a truncated output is never mistaken for a
- *     good one.
- *
- * Returns the script body; it runs as `hostExec(host, ['bash', '-c', script])`.
- */
-export function buildHostPrepareScript(opts: {
-  claudeDir: string;
-  sharedDirs: readonly string[];
-  hostRoot: string;
-}): string {
-  const dirs = [
-    ...opts.sharedDirs.map((d) => path.posix.join(opts.claudeDir, d)),
-    path.posix.join(opts.hostRoot, 'runtime', 'pids'),
-  ];
-  const seed = `${opts.claudeDir}.json`;
-  return (
-    `mkdir -p ${dirs.map(shellQuote).join(' ')} && ` +
-    `echo ${SEED_BEGIN} && { cat ${shellQuote(seed)} 2>/dev/null || true; } && echo && ` +
-    `echo ${SEED_END} && echo ${PREPARE_OK}`
-  );
-}
-
-/** The seed JSON out of the prepare script's stdout, or `null` when absent/invalid. */
-export function parsePrepareOutput(stdout: string): { ok: boolean; seed: Record<string, unknown> | null } {
-  const ok = stdout.includes(PREPARE_OK);
+/** The seed JSON between the markers, or `null` when absent/invalid. */
+export function parseSeed(stdout: string): Record<string, unknown> | null {
   const b = stdout.indexOf(SEED_BEGIN);
   const e = stdout.indexOf(SEED_END);
-  if (b < 0 || e < 0 || e < b) return { ok, seed: null };
+  if (b < 0 || e < 0 || e < b) return null;
   const body = stdout.slice(b + SEED_BEGIN.length, e).trim();
-  if (body.length === 0) return { ok, seed: null };
+  if (body.length === 0) return null;
   try {
     const parsed: unknown = JSON.parse(body);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return { ok, seed: parsed as Record<string, unknown> };
+      return parsed as Record<string, unknown>;
     }
   } catch {
     /* fall through */
   }
-  return { ok, seed: null };
+  return null;
 }
 
 /**
@@ -265,4 +232,101 @@ export function buildOrphanKillScript(opts: {
 export function parseOrphanKillOutput(stdout: string): number | null {
   const m = /remaining=(\d+)/.exec(stdout);
   return m ? Number(m[1]) : null;
+}
+
+/** Last line of the health-check script: a truncated output never reads as a good one. */
+export const CHECK_OK = '__SWARM_OS_CHECK_OK__';
+
+/** Sub-directory of `<root>/runtime` holding the two-way mount markers (§4.6). */
+export const HEALTH_DIR = '.health';
+
+/**
+ * The FULL host check (§4.6) — still ONE round trip through the master, run as
+ * the agent account under the login shell (`hostExec` wraps it in `bash -lc`,
+ * so a CLI under `~/.local/bin` or a version manager resolves exactly as it
+ * will for the agent). It does the prepare work (§4.3: `mkdir -p` of the
+ * shared `~/.claude` subdirs and `runtime/pids` ON THE HOST, never through the
+ * mount; the account's `~/.claude.json` between markers) and reports, one tab-separated `chk`/`bin` line per fact:
+ *
+ *  - `hostWrite`   — `runtime/.health` is writable on the host;
+ *  - `serverMarker` — the marker the SERVER wrote through its mount just
+ *    before this round trip is visible here with the right content, i.e. the
+ *    mount and `hostRoot` are the same tree (the reverse direction is checked
+ *    by the server reading `host-<nonce>` back through the mount);
+ *  - `tunnel.mcp` / `tunnel.hook` — HTTP status of a request sent to each
+ *    reverse forward (`000` = nothing answered); `curl missing` otherwise;
+ *  - `geminiOAuth` — the host account holds gemini OAuth credentials (the
+ *    server cannot see that file: it picks the auth type from this);
+ *  - one `bin` line per provider binary: resolved path and first line of
+ *    `--version` (in parallel; gemini with a throwaway home so a probe never
+ *    writes the account's state or triggers its auto-update);
+ *  - the `~/.claude.json` trust seed between markers, then `CHECK_OK`.
+ */
+export function buildHostCheckScript(opts: {
+  claudeDir: string;
+  sharedDirs: readonly string[];
+  hostRoot: string;
+  geminiDir: string | null;
+  binaries: readonly string[];
+  nonce: string;
+  ports: { mcp: number; hook: number };
+}): string {
+  const rt = path.posix.join(opts.hostRoot, 'runtime');
+  const h = path.posix.join(rt, HEALTH_DIR);
+  const dirs = [
+    ...opts.sharedDirs.map((d) => path.posix.join(opts.claudeDir, d)),
+    path.posix.join(rt, 'pids'),
+    h,
+  ];
+  const nonce = opts.nonce.replace(/[^a-zA-Z0-9-]/g, '');
+  const seed = `${opts.claudeDir}.json`;
+  const bins = opts.binaries.filter((b) => /^[A-Za-z0-9._-]+$/.test(b));
+  const T = '\t';
+  return [
+    `mkdir -p ${dirs.map(shellQuote).join(' ')} 2>/dev/null`,
+    `H=${shellQuote(h)}`,
+    `if printf %s ${nonce} > "$H/host-${nonce}" 2>/dev/null; then echo "chk${T}hostWrite${T}ok"; else echo "chk${T}hostWrite${T}fail"; fi`,
+    `if [ "$(cat "$H/server-${nonce}" 2>/dev/null)" = ${nonce} ]; then echo "chk${T}serverMarker${T}ok"; else echo "chk${T}serverMarker${T}missing"; fi`,
+    `rm -f "$H/server-${nonce}"`,
+    // Markers a crashed check left behind.
+    `find "$H" -maxdepth 1 -type f -mmin +10 -delete 2>/dev/null`,
+    `if command -v curl >/dev/null 2>&1; then ` +
+      `c=$(curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:${opts.ports.mcp}/ 2>/dev/null); echo "chk${T}tunnel.mcp${T}\${c:-000}"; ` +
+      `c=$(curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:${opts.ports.hook}/ 2>/dev/null); echo "chk${T}tunnel.hook${T}\${c:-000}"; ` +
+      `else echo "chk${T}curl${T}missing"; fi`,
+    opts.geminiDir
+      ? `if [ -f ${shellQuote(path.posix.join(opts.geminiDir, 'oauth_creds.json'))} ]; then echo "chk${T}geminiOAuth${T}1"; fi`
+      : 'true',
+    `T=$(mktemp -d)`,
+    `for b in ${bins.length > 0 ? bins.join(' ') : '__none__'}; do ( ` +
+      `p=$(command -v "$b" 2>/dev/null); v=; ` +
+      `if [ -n "$p" ]; then mkdir -p "$T/home-$b"; v=$(GEMINI_CLI_HOME="$T/home-$b" timeout 15 "$b" --version </dev/null 2>&1 | head -n1 | tr -d '\\t\\r'); fi; ` +
+      `printf 'bin\\t%s\\t%s\\t%s\\n' "$b" "$p" "$v" > "$T/out-$b" ) & done; wait`,
+    `cat "$T"/out-* 2>/dev/null; rm -rf "$T"`,
+    `echo ${SEED_BEGIN}; cat ${shellQuote(seed)} 2>/dev/null; echo; echo ${SEED_END}`,
+    `echo ${CHECK_OK}`,
+  ].join('\n');
+}
+
+/** What the check script printed, parsed. Pure. */
+export interface HostCheckOutput {
+  complete: boolean;
+  facts: Record<string, string>;
+  binaries: Record<string, { path: string | null; version: string | null }>;
+  seed: Record<string, unknown> | null;
+}
+
+export function parseHostCheckOutput(stdout: string): HostCheckOutput {
+  const facts: Record<string, string> = {};
+  const binaries: HostCheckOutput['binaries'] = {};
+  for (const line of stdout.split('\n')) {
+    const f = line.split('\t');
+    if (f[0] === 'chk' && f.length >= 3) facts[f[1] as string] = (f[2] as string).trim();
+    if (f[0] === 'bin' && f.length >= 3) {
+      const p = (f[2] ?? '').trim();
+      const v = (f[3] ?? '').trim();
+      binaries[f[1] as string] = { path: p || null, version: p && v ? v.slice(0, 120) : null };
+    }
+  }
+  return { complete: stdout.includes(CHECK_OK), facts, binaries, seed: parseSeed(stdout) };
 }

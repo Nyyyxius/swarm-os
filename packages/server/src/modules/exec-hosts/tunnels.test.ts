@@ -58,6 +58,34 @@ function fakeMaster(results: Array<{ code: number; stderr?: string }>, calls: st
 
 const listener = { ensureStarted: async () => 41234 };
 
+/**
+ * A healthy host, simulated: it sees the server's marker under the test mount
+ * (the export), writes its own, answers both forwards, has claude only.
+ */
+function healthyHost(extra: { seed?: string; facts?: string[] } = {}) {
+  return async (_h: unknown, input: { argv: string[] }) => {
+    const script = input.argv[2] ?? '';
+    const nonce = /host-([a-z0-9-]+)/.exec(script)?.[1] ?? '';
+    const hd = path.join(mount, 'runtime', '.health');
+    const seen = fs.existsSync(path.join(hd, `server-${nonce}`));
+    fs.writeFileSync(path.join(hd, `host-${nonce}`), nonce);
+    const lines = [
+      'chk\thostWrite\tok',
+      `chk\tserverMarker\t${seen ? 'ok' : 'missing'}`,
+      'chk\ttunnel.mcp\t404',
+      'chk\ttunnel.hook\t404',
+      ...(extra.facts ?? []),
+      'bin\tclaude\t/home/agent/.local/bin/claude\t2.1.0 (Claude Code)',
+      'bin\tcodex\t\t',
+      '__SWARM_OS_SEED_BEGIN__',
+      extra.seed ?? '{"userID":"u"}',
+      '__SWARM_OS_SEED_END__',
+      '__SWARM_OS_CHECK_OK__',
+    ];
+    return { code: 0, timedOut: false, stderr: '', stdout: lines.join('\n') };
+  };
+}
+
 /** A mount table where the test's export is its own `nosymfollow` mount. */
 const safeMounts = (): string =>
   `22 1 0:21 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n` +
@@ -76,7 +104,7 @@ describe('classifyMasterFailure', () => {
 });
 
 describe('HostTunnels.ensureReady', () => {
-  it('starts the master with both forwards, prepares the host, writes a forced-onboarded seed, marks ok', async () => {
+  it('starts the master with both forwards, checks the host, writes a forced-onboarded seed, marks ok', async () => {
     const { reg, config } = setup();
     const calls: string[][] = [];
     const execs: string[][] = [];
@@ -85,15 +113,9 @@ describe('HostTunnels.ensureReady', () => {
       spawnMaster: fakeMaster([{ code: 0 }], calls),
       // -O exit (stale), then -O check
       runSsh: async (args) => ({ code: args.includes('check') ? 0 : 255, stderr: '' }),
-      hostExec: async (_h, input) => {
+      hostExec: async (h, input) => {
         execs.push(input.argv);
-        return {
-          code: 0,
-          timedOut: false,
-          stderr: '',
-          stdout:
-            '__SWARM_OS_SEED_BEGIN__\n{"userID":"u","hasCompletedOnboarding":false}\n__SWARM_OS_SEED_END__\n__SWARM_OS_PREPARE_OK__\n',
-        };
+        return healthyHost({ seed: '{"userID":"u","hasCompletedOnboarding":false}' })(h, input);
       },
       sleep: async () => undefined,
       mountInfo: safeMounts,
@@ -129,7 +151,7 @@ describe('HostTunnels.ensureReady', () => {
         calls,
       ),
       runSsh: async () => ({ code: 255, stderr: '' }),
-      hostExec: async () => ({ code: 0, timedOut: false, stderr: '', stdout: '__SWARM_OS_PREPARE_OK__' }),
+      hostExec: healthyHost(),
       sleep: async (ms) => {
         sleeps.push(ms);
       },
@@ -164,12 +186,14 @@ describe('HostTunnels.ensureReady', () => {
       sleep: async () => undefined,
       mountInfo: safeMounts,
     });
-    await expect(t2.ensureReady(reg.require('exec-1'))).rejects.toBeInstanceOf(ExecHostUnavailableError);
+    await expect(t2.ensureReady(reg.require('exec-1'), { retry: true })).rejects.toBeInstanceOf(
+      ExecHostUnavailableError,
+    );
     expect(calls).toHaveLength(1);
     expect(reg.health('exec-1').reason).toMatch(/^auth:/);
   });
 
-  it('a failed prepare marks the host down', async () => {
+  it('a failed check round trip marks the host down', async () => {
     const { reg, config } = setup();
     const t = new HostTunnels(reg, config, {
       hookListener: listener,
@@ -179,7 +203,7 @@ describe('HostTunnels.ensureReady', () => {
       sleep: async () => undefined,
       mountInfo: safeMounts,
     });
-    await expect(t.ensureReady(reg.require('exec-1'))).rejects.toThrow(/prepare/);
+    await expect(t.ensureReady(reg.require('exec-1'))).rejects.toThrow(/host check/);
     expect(reg.health('exec-1').state).toBe('down');
   });
 
@@ -190,7 +214,7 @@ describe('HostTunnels.ensureReady', () => {
       hookListener: listener,
       spawnMaster: fakeMaster([{ code: 0 }], []),
       runSsh: async (args) => ({ code: args.includes('check') && alive ? 0 : 255, stderr: '' }),
-      hostExec: async () => ({ code: 0, timedOut: false, stderr: '', stdout: '__SWARM_OS_PREPARE_OK__' }),
+      hostExec: healthyHost(),
       sleep: async () => undefined,
       mountInfo: safeMounts,
     });
@@ -204,6 +228,52 @@ describe('HostTunnels.ensureReady', () => {
     await t.stopAll();
   });
 
+  it('full check: a host that does not see the server marker is down; no CLI = degraded; down fails fast', async () => {
+    const { reg, config } = setup();
+    let execs = 0;
+    const blind = async (h: unknown, input: { argv: string[] }) => {
+      execs++;
+      const r = await healthyHost()(h, input);
+      return { ...r, stdout: r.stdout.replace('serverMarker\tok', 'serverMarker\tmissing') };
+    };
+    const t = new HostTunnels(reg, config, {
+      hookListener: listener,
+      spawnMaster: fakeMaster([{ code: 0 }], []),
+      runSsh: async (args) => ({ code: args.includes('check') ? 0 : 255, stderr: '' }),
+      hostExec: blind,
+      sleep: async () => undefined,
+      mountInfo: safeMounts,
+    });
+    const host = reg.require('exec-1');
+    await expect(t.ensureReady(host)).rejects.toThrow(/mount-mismatch/);
+    expect(reg.health('exec-1').details?.mount).toEqual({
+      hostWritable: true,
+      serverToHost: false,
+      hostToServer: true,
+    });
+    // Within DOWN_RETRY_MS an ordinary caller gets the cached reason, no new round trip.
+    await expect(t.ensureReady(host)).rejects.toThrow(/mount-mismatch/);
+    expect(execs).toBe(1);
+
+    const t2 = new HostTunnels(reg, config, {
+      hookListener: listener,
+      spawnMaster: fakeMaster([{ code: 0 }], []),
+      runSsh: async (args) => ({ code: args.includes('check') ? 0 : 255, stderr: '' }),
+      hostExec: async (h, input) => {
+        const r = await healthyHost()(h, input);
+        return { ...r, stdout: r.stdout.replace(/bin\tclaude\t[^\n]*/, 'bin\tclaude\t\t') };
+      },
+      sleep: async () => undefined,
+      mountInfo: safeMounts,
+    });
+    await t2.ensureReady(host, { force: true });
+    expect(reg.health('exec-1')).toMatchObject({ state: 'degraded', reason: 'no provider CLI found on the host (bash -lc)' });
+    // Degraded is usable.
+    expect(() => reg.assertUsable(host)).not.toThrow();
+    await t.stopAll();
+    await t2.stopAll();
+  });
+
   it('refuses an export mounted without nosymfollow, before any prepare (B1)', async () => {
     const { reg, config } = setup();
     const execs: string[][] = [];
@@ -211,9 +281,9 @@ describe('HostTunnels.ensureReady', () => {
       hookListener: listener,
       spawnMaster: fakeMaster([{ code: 0 }], []),
       runSsh: async () => ({ code: 255, stderr: '' }),
-      hostExec: async (_h, input) => {
+      hostExec: async (h, input) => {
         execs.push(input.argv);
-        return { code: 0, timedOut: false, stderr: '', stdout: '__SWARM_OS_PREPARE_OK__' };
+        return healthyHost()(h, input);
       },
       sleep: async () => undefined,
       mountInfo: () => safeMounts().replace('rw,nosymfollow,noatime', 'rw,noatime'),
@@ -235,7 +305,7 @@ describe('HostTunnels.ensureReady', () => {
         ctl.push(args[args.indexOf('-O') + 1] ?? '');
         return { code: args.includes('check') && alive ? 0 : 255, stderr: '' };
       },
-      hostExec: async () => ({ code: 0, timedOut: false, stderr: '', stdout: '__SWARM_OS_PREPARE_OK__' }),
+      hostExec: healthyHost(),
       sleep: async () => undefined,
       mountInfo: safeMounts,
     });
@@ -248,7 +318,9 @@ describe('HostTunnels.ensureReady', () => {
     expect(await t.confirmTransportLoss(host)).toBe(false);
     expect(reg.health('exec-1').state).toBe('ok');
     t.noteTransportLost('exec-1');
-    await t.ensureReady(host);
+    // A spawn right after the loss fails fast; the resume loop retries.
+    await expect(t.ensureReady(host)).rejects.toThrow('transport-lost');
+    await t.ensureReady(host, { retry: true });
     // The live master was kept: no second master, no `-O exit` after the first.
     expect(calls).toHaveLength(1);
     expect(ctl.filter((c) => c === 'exit')).toHaveLength(1);

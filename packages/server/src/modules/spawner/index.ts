@@ -19,7 +19,7 @@ import { CallLedger } from '../metrics/call-usage.js';
 import { NoOpNotifier } from '../notify/null.js';
 import { NoOpPersistence } from '../orchestrator/persistence.js';
 import type { RoleStore, Role, Connector } from '../roles/index.js';
-import { connectorConfig, isDiscordConnector } from '../roles/index.js';
+import { connectorConfig, isDiscordConnector, parseHostList } from '../roles/index.js';
 import type { SessionRow } from '../db/index.js';
 import type { DiscordBotPool } from '../discord/pool.js';
 import type { ConnectorRegistry } from '../plugins/connector-registry.js';
@@ -37,7 +37,13 @@ import type { SkillFragment } from '../orchestrator/preamble.js';
 import { buildApprovalReplyResolver } from '../approvals/reply.js';
 import { buildApprovalReactionResolver } from '../approvals/reaction.js';
 import { isIdle, pushToLeadInbox, emitMailboxMessage } from '../orchestrator/messaging.js';
-import { ExecHostRegistry } from '../exec-hosts/index.js';
+import {
+  BUILTIN_EXEC_HOST_ID,
+  ExecHostConfigError,
+  ExecHostRegistry,
+  ExecHostUnavailableError,
+  type ExecHost,
+} from '../exec-hosts/index.js';
 import { HostTunnels } from '../exec-hosts/tunnels.js';
 
 const log = withModule('spawner');
@@ -280,6 +286,11 @@ export class Spawner {
    * would double the SSH round-trips and could disagree with each other.
    */
   readonly providerAvailability: ProviderAvailabilityCache;
+  /** Per remote host availability caches (`providerAvailabilityFor`). */
+  private readonly _hostAvailability = new Map<
+    string,
+    { host: ExecHost; cache: ProviderAvailabilityCache }
+  >();
 
   /** See `SpawnerDeps.execHosts`. Handed to every `Orchestrator`. */
   readonly execHosts: ExecHostRegistry;
@@ -338,7 +349,17 @@ export class Spawner {
     this.connectorRegistry = deps.connectorRegistry ?? null;
     this.providerRegistry = deps.providerRegistry ?? createBuiltinProviderRegistry(config);
     this.execHosts = deps.execHosts ?? new ExecHostRegistry(config);
-    this.execHostTunnels = deps.execHostTunnels ?? new HostTunnels(this.execHosts, config);
+    this.execHostTunnels =
+      deps.execHostTunnels ??
+      new HostTunnels(this.execHosts, config, {
+        // The host check resolves every provider CLI that can run remotely —
+        // read live, a plugin may register one later. opencode cannot (§1).
+        binaries: () =>
+          this.providerRegistry
+            .list()
+            .filter((p) => p.id !== 'opencode')
+            .map((p) => p.binary),
+      });
     this.pluginTools = deps.pluginTools ?? null;
     this.features = deps.features ?? null;
     this.providerAvailability = new ProviderAvailabilityCache({
@@ -558,6 +579,8 @@ export class Spawner {
       execHosts: this.execHosts,
       execHostTunnels: this.execHostTunnels,
       execHostDefaultFor: (roleId) => this.execHostDefaultFor(roleId),
+      execHostLoad: (hostId) => this.liveSessionsOnHost(hostId),
+      execHostAllowFor: (roleId) => this.execHostAllowFor(roleId),
       // Monitoring — model context limits for the context-usage gauges.
       modelCatalogue: this.modelCatalogue,
       callLedger: this.callLedger,
@@ -693,6 +716,71 @@ export class Spawner {
   execHostDefaultFor(roleId: string | null): string | null {
     const role = roleId ? this.roleStore?.get(roleId) : null;
     return role?.defaultExecHost ?? null;
+  }
+
+  /**
+   * The role-level `team.spawn_worker` host allow-list (plan §4.5), read LIVE.
+   * `null` = no role, or the role does not say.
+   */
+  execHostAllowFor(roleId: string | null): readonly string[] | null {
+    const role = roleId ? this.roleStore?.get(roleId) : null;
+    return role?.execHostAllow ?? null;
+  }
+
+  /** Live sessions on `hostId` across every team (the host's `maxAgents` cap). */
+  liveSessionsOnHost(hostId: string): number {
+    let n = 0;
+    for (const orch of this.orchestrators.values()) n += orch.liveSessionsOnHost(hostId);
+    return n;
+  }
+
+  /**
+   * Provider availability AS SEEN FROM `hostId` (plan §4.6): the built-in
+   * host's cache, or a per-host one, built lazily and rebuilt when the host's
+   * definition changes. On a remote host every probe first needs the host
+   * usable (`ensureReady`, which also runs the full check on a cold host), a
+   * binary the last check did not find is unavailable without another round
+   * trip, and opencode is unavailable by design. Throws `ExecHostConfigError`
+   * for an unknown host.
+   */
+  providerAvailabilityFor(hostId: string | null | undefined): ProviderAvailabilityCache {
+    const id = hostId ?? BUILTIN_EXEC_HOST_ID;
+    if (id === BUILTIN_EXEC_HOST_ID) return this.providerAvailability;
+    const host = this.execHosts.get(id);
+    if (!host) throw new ExecHostConfigError(id, 'unknown exec host');
+    const cached = this._hostAvailability.get(id);
+    if (cached && cached.host === host) return cached.cache;
+    const tunnels = this.execHostTunnels;
+    const registry = this.execHosts;
+    const cache = new ProviderAvailabilityCache({
+      registry: this.providerRegistry,
+      config: this.config,
+      host,
+      gate: async (providerId) => {
+        if (providerId === 'opencode') {
+          return { available: false, reason: `opencode cannot run on a remote exec host ('${id}')` };
+        }
+        try {
+          await tunnels.ensureReady(host);
+        } catch (err) {
+          return {
+            available: false,
+            reason: `exec host '${id}' is unavailable: ${err instanceof ExecHostUnavailableError ? err.reason : String(err)}`,
+          };
+        }
+        const binary = this.providerRegistry.get(providerId)?.binary;
+        const seen = binary ? registry.health(id).details?.binaries[binary] : undefined;
+        if (seen && seen.path === null) {
+          return {
+            available: false,
+            reason: `\`${binary}\` is not on PATH on exec host '${id}' (bash -lc)`,
+          };
+        }
+        return null;
+      },
+    });
+    this._hostAvailability.set(id, { host, cache });
+    return cache;
   }
 
   /**
@@ -1210,6 +1298,7 @@ export class Spawner {
         defaultPermissionMode: row.default_permission_mode as PermissionMode,
         defaultProvider: row.default_provider,
         defaultExecHost: row.default_exec_host ?? null,
+        execHostAllow: parseHostList(row.exec_host_allow),
         leadPreamble: row.lead_preamble,
         workerPreamble: row.worker_preamble,
         lead: {
@@ -1228,6 +1317,8 @@ export class Spawner {
         execHosts: this.execHosts,
       execHostTunnels: this.execHostTunnels,
       execHostDefaultFor: (roleId) => this.execHostDefaultFor(roleId),
+      execHostLoad: (hostId) => this.liveSessionsOnHost(hostId),
+      execHostAllowFor: (roleId) => this.execHostAllowFor(roleId),
         modelCatalogue: this.modelCatalogue,
         callLedger: this.callLedger,
         onHideRequested: (id) => this.hideOrchestrator(id),
@@ -1271,6 +1362,20 @@ export class Spawner {
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
         failed.push({ id: row.id, error: errMsg });
+        if (err instanceof ExecHostUnavailableError) {
+          // The lead's exec host was down (plan §4.7): say so on the team row,
+          // which the atomic guard already left `interrupted`.
+          try {
+            this.persistence.db.upsertOrchestrator({
+              ...row,
+              status: 'interrupted',
+              stop_reason: 'host-unavailable',
+              last_error: `host-unavailable: exec host '${err.hostId}': ${err.reason}`,
+            });
+          } catch {
+            /* best-effort: the failure is logged below */
+          }
+        }
         // Drop the half-resumed orchestrator from the live map so the next
         // create() doesn't fail on cap. The DB row stays 'interrupted'
         // courtesy of the atomic guard — operator can manually retry later.
@@ -1358,6 +1463,7 @@ export class Spawner {
         defaultPermissionMode: row.default_permission_mode as PermissionMode,
         defaultProvider: row.default_provider,
         defaultExecHost: row.default_exec_host ?? null,
+        execHostAllow: parseHostList(row.exec_host_allow),
         leadPreamble: row.lead_preamble,
         workerPreamble: row.worker_preamble,
         lead: {

@@ -107,8 +107,9 @@ describe('upsertOrchestrator + getOrchestrator', () => {
   it('round-trips a fresh row', () => {
     const row = makeOrchRow();
     db.upsertOrchestrator(row);
-    // `default_exec_host` (exec hosts, migrations-only column) reads back NULL.
-    expect(db.getOrchestrator('orch-1')).toEqual({ ...row, default_exec_host: null });
+    // `default_exec_host` / `exec_host_allow` (exec hosts, migrations-only
+    // columns) read back NULL.
+    expect(db.getOrchestrator('orch-1')).toEqual({ ...row, default_exec_host: null, exec_host_allow: null });
   });
 
   it('upsert overwrites mutable fields on conflict', () => {

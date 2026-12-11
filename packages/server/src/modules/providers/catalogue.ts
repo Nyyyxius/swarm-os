@@ -51,7 +51,7 @@ import * as path from 'node:path';
 import { withModule } from '../../logger.js';
 import type { AgentTransport, Config } from '../../config.js';
 import { hostExec as nodeHostExec } from '../orchestrator/ssh-exec.js';
-import { builtinExecHost, type ExecHost } from '../exec-hosts/index.js';
+import { builtinExecHost, isRemoteExecHost, type ExecHost } from '../exec-hosts/index.js';
 import { raceDeadline } from './availability.js';
 import { BUILTIN_PROVIDER_DEFAULT_FAMILIES, type BuiltinProviderId } from './ids.js';
 import type { ProviderModel } from './types.js';
@@ -798,6 +798,16 @@ function urlFromEnv(env: NodeJS.ProcessEnv): string {
   return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : MODEL_CATALOGUE_URL;
 }
 
+/** Retry delay of a per-host codex cache read that found nothing (§4.6). */
+export const HOST_CODEX_RETRY_MS = 60_000;
+
+interface HostCodexEntry {
+  host: ExecHost;
+  view: ProviderCatalogueView | null;
+  checkedAtMs: number | null;
+  inflight: Promise<void> | null;
+}
+
 export class ModelCatalogue {
   /** Per-provider derived views. Empty until the first successful refresh. */
   readonly #views = new Map<BuiltinProviderId, ProviderCatalogueView>();
@@ -805,6 +815,8 @@ export class ModelCatalogue {
   #checkedAtMs: number | null = null;
   /** Single-flight guard: at most one refresh in flight, ever. */
   #inflight: Promise<void> | null = null;
+  /** Per user-defined host codex views (`modelsOnHost`). */
+  readonly #hostCodex = new Map<string, HostCodexEntry>();
 
   readonly #config: Config | null;
   readonly #transport: AgentTransport | null;
@@ -934,6 +946,76 @@ export class ModelCatalogue {
     const live = this.#views.get(providerId as BuiltinProviderId)?.costs[modelId];
     if (live) return live;
     return pinnedCostRates(providerId, modelId);
+  }
+
+  /**
+   * `models()` as seen from a USER-DEFINED exec host (plan_exec_hosts §4.6).
+   * Only codex differs by machine — its list is that host CLI's own cache,
+   * read over the host's master; everything else comes from models.dev,
+   * which is the same wherever the agent runs. A host whose cache cannot be
+   * read gets the pins, never another host's list. Never blocks.
+   */
+  modelsOnHost(
+    provider: BuiltinProviderId,
+    host: ExecHost,
+    pinned: readonly ProviderModel[],
+  ): readonly ProviderModel[] {
+    if (provider !== 'codex' || !isRemoteExecHost(host)) return this.models(provider, pinned);
+    const live = this.#hostEntry(host).view?.models;
+    void this.#maybeRefreshHost(host);
+    if (!live || live.length === 0) return pinned;
+    const seen = new Set(live.map((m) => m.value));
+    const extra = pinned.filter((m) => !seen.has(m.value));
+    return extra.length === 0 ? live : [...live, ...extra];
+  }
+
+  /** `defaultModel()` as seen from a user-defined exec host. */
+  defaultModelOnHost(provider: BuiltinProviderId, host: ExecHost, pinnedDefault: string): string {
+    if (provider !== 'codex' || !isRemoteExecHost(host)) return this.defaultModel(provider, pinnedDefault);
+    void this.#maybeRefreshHost(host);
+    return this.#hostEntry(host).view?.familyDefault ?? pinnedDefault;
+  }
+
+  /** Cold wait for one host's codex cache, like `resolve()`. */
+  async resolveHost(host: ExecHost, timeoutMs: number = MODEL_CATALOGUE_COLD_WAIT_MS): Promise<void> {
+    if (!isRemoteExecHost(host)) return this.resolve(timeoutMs);
+    const pending = this.#maybeRefreshHost(host);
+    if (pending && this.#hostEntry(host).checkedAtMs === null) await raceDeadline(pending, timeoutMs);
+  }
+
+  #hostEntry(host: ExecHost): HostCodexEntry {
+    let e = this.#hostCodex.get(host.id);
+    if (!e || e.host !== host) {
+      e = { host, view: null, checkedAtMs: null, inflight: null };
+      this.#hostCodex.set(host.id, e);
+    }
+    return e;
+  }
+
+  /**
+   * Same TTL as the shared catalogue once a list was read; a FAILED read (host
+   * down, no codex there) is retried after `HOST_CODEX_RETRY_MS` instead, so a
+   * host that comes back does not keep the pins for six hours.
+   */
+  #maybeRefreshHost(host: ExecHost): Promise<void> | null {
+    if (!this.enabled) return null;
+    const e = this.#hostEntry(host);
+    if (e.inflight !== null) return e.inflight;
+    const ttl = e.view ? this.#ttlMs : Math.min(this.#ttlMs, HOST_CODEX_RETRY_MS);
+    if (e.checkedAtMs !== null && this.#now() - e.checkedAtMs < ttl) return null;
+    e.inflight = (async () => {
+      try {
+        const raw = await this.#readCodexCacheFrom(host, 'ssh');
+        const view = raw === null ? null : deriveCodexCatalogue(raw);
+        if (view) e.view = view;
+      } catch {
+        /* keep the previous view */
+      } finally {
+        e.checkedAtMs = this.#now();
+        e.inflight = null;
+      }
+    })();
+    return e.inflight;
   }
 
   /**
@@ -1070,19 +1152,26 @@ export class ModelCatalogue {
    * `os.homedir()` — the namespace the agent shares with us.
    */
   async #readCodexCache(): Promise<unknown | null> {
+    return this.#readCodexCacheFrom(this.#host, this.#transport);
+  }
+
+  async #readCodexCacheFrom(
+    hostArg: ExecHost | null,
+    transport: AgentTransport | null,
+  ): Promise<unknown | null> {
     const config = this.#config;
-    const codexDir = this.#host ? this.#host.dirs.codex : config?.hostCodexDir;
-    if (!codexDir || this.#transport === null) return null;
+    const codexDir = hostArg ? hostArg.dirs.codex : config?.hostCodexDir;
+    if (!codexDir || transport === null) return null;
     const file = path.join(codexDir, CODEX_MODELS_CACHE_FILE);
     let text: string;
     try {
-      if (this.#transport === 'ssh') {
+      if (transport === 'ssh') {
         // The container cannot stat a host path, so the read has to happen over
         // there. `hostExec` THROWS when the host is not ssh — hence the branch
         // rather than a uniform call. Building the built-in host throws on an
         // incomplete ssh config; the catch below turns that into "no cache",
         // which is what the old `hostExec(config)` throw became too.
-        const host = this.#host ?? builtinExecHost(config as Config);
+        const host = hostArg ?? builtinExecHost(config as Config);
         const res = await this.#hostExec(host, {
           argv: ['cat', file],
           timeoutMs: CODEX_CACHE_READ_TIMEOUT_MS,

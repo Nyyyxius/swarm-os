@@ -9,6 +9,7 @@
 
 import * as path from 'node:path';
 import {
+  ExecHostCapacityError,
   ExecHostConfigError,
   ExecHostUnavailableError,
   isRemoteExecHost,
@@ -34,6 +35,12 @@ export function execHostHttpError(err: unknown): { status: number; body: object 
     return {
       status: 503,
       body: { error: err.message, code: 'HOST_UNAVAILABLE', hostId: err.hostId, reason: err.reason },
+    };
+  }
+  if (err instanceof ExecHostCapacityError) {
+    return {
+      status: 409,
+      body: { error: err.message, code: 'HOST_AT_CAPACITY', hostId: err.hostId, maxAgents: err.maxAgents },
     };
   }
   if (err instanceof ExecHostConfigError) {
@@ -70,4 +77,31 @@ export async function resolveCwdForHost(
   }
   registry.assertUsable(host);
   return resolveUnderRoots(p, [ws], { label: 'cwd', rootLabel: `workspace of exec host '${host.id}'` });
+}
+
+/**
+ * An `execHostAllow` body field: absent ⇒ `undefined`, `null` ⇒ `null` (clear),
+ * else an array of KNOWN host ids (deduplicated). Ids are checked against the
+ * registry so a typo is a 400 now, not a silent deny at the lead's first try.
+ */
+export function parseExecHostAllowField(
+  x: unknown,
+  field: string,
+  registry: { get(id: string): unknown },
+): { ok: true; value: string[] | null | undefined } | { ok: false; status: number; body: object } {
+  if (x === undefined) return { ok: true, value: undefined };
+  if (x === null) return { ok: true, value: null };
+  if (!Array.isArray(x) || !x.every((v) => typeof v === 'string' && v.length > 0)) {
+    return { ok: false, status: 400, body: { error: `${field} must be an array of exec host ids or null` } };
+  }
+  const ids = [...new Set(x as string[])];
+  const unknown = ids.filter((id) => registry.get(id) === undefined);
+  if (unknown.length > 0) {
+    return {
+      ok: false,
+      status: 400,
+      body: { error: `${field}: unknown exec host(s) ${unknown.join(', ')}`, code: 'UNKNOWN_EXEC_HOST' },
+    };
+  }
+  return { ok: true, value: ids };
 }

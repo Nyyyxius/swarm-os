@@ -267,6 +267,12 @@ export interface Role {
    * Absent/NULL = inherit (the built-in host). Optional: additive field.
    */
   defaultExecHost?: string | null;
+  /**
+   * Extra exec hosts a lead of this role may target with `team.spawn_worker`
+   * (plan §4.5), beyond its own host. Absent/NULL = own host only. A team's
+   * own list, when set, wins.
+   */
+  execHostAllow?: string[] | null;
   connectors: Connector[];
   /**
    * @deprecated Cadence moved to the `crons` entity (docs/crons-agents.md).
@@ -416,6 +422,7 @@ export interface RoleInit {
   defaultPermissionMode?: PermissionMode | null;
   defaultProvider?: string | null;
   defaultExecHost?: string | null;
+  execHostAllow?: string[] | null;
   connectors?: Connector[];
   /** @deprecated Ignored — forced to NULL by the store (docs/crons-agents.md §2.1.1). */
   schedule?: string | null;
@@ -470,6 +477,7 @@ function rowToRole(row: RoleRow): Role {
     defaultPermissionMode: row.default_permission_mode as PermissionMode | null,
     defaultProvider: row.default_provider,
     ...(row.default_exec_host ? { defaultExecHost: row.default_exec_host } : {}),
+    ...(parseHostList(row.exec_host_allow) ? { execHostAllow: parseHostList(row.exec_host_allow) } : {}),
     connectors,
     schedule: row.schedule,
     scheduleMessage: row.schedule_message,
@@ -521,6 +529,7 @@ function roleToRow(r: Role): RoleRow {
     default_permission_mode: r.defaultPermissionMode,
     default_provider: r.defaultProvider,
     default_exec_host: r.defaultExecHost ?? null,
+    exec_host_allow: r.execHostAllow ? JSON.stringify(r.execHostAllow) : null,
     connectors_json: r.connectors.length ? JSON.stringify(r.connectors) : null,
     schedule: r.schedule,
     schedule_message: r.scheduleMessage,
@@ -558,6 +567,7 @@ export class RoleStore {
       defaultPermissionMode: init.defaultPermissionMode ?? null,
       defaultProvider: init.defaultProvider ?? null,
       ...(init.defaultExecHost ? { defaultExecHost: init.defaultExecHost } : {}),
+      ...(init.execHostAllow ? { execHostAllow: init.execHostAllow } : {}),
       connectors: init.connectors ?? [],
       // NEUTRALISED (docs/crons-agents.md §2.1.1). The 400 on the roles route
       // is not enough: the plugin façade hands its `RoleInit` straight to this
@@ -618,6 +628,8 @@ export class RoleStore {
         patch.defaultProvider !== undefined ? patch.defaultProvider : existing.defaultProvider,
       defaultExecHost:
         patch.defaultExecHost !== undefined ? patch.defaultExecHost : (existing.defaultExecHost ?? null),
+      execHostAllow:
+        patch.execHostAllow !== undefined ? patch.execHostAllow : (existing.execHostAllow ?? null),
       connectors: patch.connectors !== undefined ? patch.connectors : existing.connectors,
       // NEUTRALISED — see `create`. A patch can never set a cadence back on a
       // role, whichever door it came through (route, plugin façade, test).
@@ -679,4 +691,16 @@ export class RoleStore {
   clearApprovalSettings(): number {
     return this.db.clearAllRoleApprovalSettings();
   }
+}
+
+/** A stored host-id list (JSON array of strings), or `null` when absent/invalid. */
+export function parseHostList(raw: string | null | undefined): string[] | null {
+  if (!raw) return null;
+  try {
+    const v: unknown = JSON.parse(raw);
+    if (Array.isArray(v) && v.every((x) => typeof x === 'string')) return v as string[];
+  } catch {
+    /* invalid */
+  }
+  return null;
 }

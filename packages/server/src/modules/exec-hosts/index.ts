@@ -411,8 +411,50 @@ export function resolveExecHostId(layers: {
   return pick(layers.session) ?? pick(layers.team) ?? pick(layers.role) ?? BUILTIN_EXEC_HOST_ID;
 }
 
-/** Health of a host as far as THIS process knows (in memory, no I/O to read). */
-export type ExecHostHealthState = 'unknown' | 'ok' | 'down';
+/**
+ * Health of a host as far as THIS process knows (in memory, no I/O to read).
+ *
+ *  - `ok`: the last full check passed;
+ *  - `degraded`: usable — agents can be spawned and the mount touched — but
+ *    something an operator should fix was seen (no provider CLI at all, no
+ *    `curl` for the hooks, no `~/.claude.json`); `reason` says what;
+ *  - `down`: not usable; every spawn and every server-side access to the
+ *    mount fails fast with `reason`;
+ *  - `unknown`: never checked by this process.
+ */
+export type ExecHostHealthState = 'unknown' | 'ok' | 'degraded' | 'down';
+
+/** One provider binary as the host's login shell resolves it. */
+export interface ExecHostBinary {
+  path: string | null;
+  version: string | null;
+}
+
+/** What the last full check (§4.6) saw. Shown by `GET /exec-hosts`. */
+export interface ExecHostCheckDetails {
+  /** Epoch ms the check completed. */
+  checkedAt: number;
+  /** Wall time of the whole check (ssh round trip + mount markers). */
+  latencyMs: number;
+  /** Provider binaries, keyed by binary name. */
+  binaries: Record<string, ExecHostBinary>;
+  mount: {
+    /** `runtime/.health` writable on the host. */
+    hostWritable: boolean;
+    /** The server's marker, written through the mount, seen by the host. */
+    serverToHost: boolean;
+    /** The host's marker seen by the server through the mount. */
+    hostToServer: boolean;
+  };
+  /** HTTP status each reverse forward answered with; `null` = not proven (no curl). */
+  tunnel: { mcp: string | null; hook: string | null };
+  /** The host account has a `~/.claude.json` (trust seed source). */
+  seed: boolean;
+  /** The host account holds gemini OAuth credentials. */
+  geminiOAuth: boolean;
+  /** Every problem seen, most severe first. Empty when `ok`. */
+  issues: string[];
+}
 
 export interface ExecHostHealth {
   state: ExecHostHealthState;
@@ -420,6 +462,25 @@ export interface ExecHostHealth {
   reason: string | null;
   /** Epoch ms of the last transition / check. */
   at: number;
+  /** The last full check, kept across later transitions; `null` = never checked. */
+  details?: ExecHostCheckDetails | null;
+}
+
+/** The states in which agents may be spawned and the mount touched. */
+export function isUsableHealth(state: ExecHostHealthState): boolean {
+  return state === 'ok' || state === 'degraded';
+}
+
+/** Thrown when a host already runs `maxAgents` live sessions. */
+export class ExecHostCapacityError extends Error {
+  readonly code = 'HOST_AT_CAPACITY';
+  constructor(
+    readonly hostId: string,
+    readonly maxAgents: number,
+  ) {
+    super(`exec host '${hostId}' is at capacity (maxAgents=${maxAgents})`);
+    this.name = 'ExecHostCapacityError';
+  }
 }
 
 /** A host is not usable right now: fail fast instead of touching its mount (§4.2). */
@@ -543,28 +604,41 @@ export class ExecHostRegistry {
   // ---- health (in memory) ------------------------------------------------
 
   health(id: string): ExecHostHealth {
-    if (id === BUILTIN_EXEC_HOST_ID) return { state: 'ok', reason: null, at: 0 };
-    return this._health.get(id) ?? { state: 'unknown', reason: null, at: 0 };
+    if (id === BUILTIN_EXEC_HOST_ID) return { state: 'ok', reason: null, at: 0, details: null };
+    return this._health.get(id) ?? { state: 'unknown', reason: null, at: 0, details: null };
   }
 
-  setHealth(id: string, state: ExecHostHealthState, reason: string | null = null): void {
+  /**
+   * Record a transition. `details` replaces the last check's when given;
+   * otherwise the previous details are kept (a `transport-lost` does not erase
+   * what the last check saw).
+   */
+  setHealth(
+    id: string,
+    state: ExecHostHealthState,
+    reason: string | null = null,
+    details?: ExecHostCheckDetails,
+  ): void {
     const prev = this._health.get(id);
+    const keep = details ?? prev?.details ?? null;
     if (prev && prev.state === state && prev.reason === reason) {
       prev.at = Date.now();
+      prev.details = keep;
       return;
     }
-    this._health.set(id, { state, reason, at: Date.now() });
+    this._health.set(id, { state, reason, at: Date.now(), details: keep });
   }
 
   /**
    * The fail-fast gate before anything that touches a remote host's mount or
    * spawns on it. Throws `ExecHostUnavailableError` unless its cached health is
-   * `ok`. The built-in host is always usable here (its health is Lot 3).
+   * `ok` or `degraded`. The built-in host is always usable here: it is this
+   * machine (or its own host OS), checked by the probes, never by a mount.
    */
   assertUsable(host: ExecHost): void {
     if (!isRemoteExecHost(host)) return;
     const h = this.health(host.id);
-    if (h.state !== 'ok') {
+    if (!isUsableHealth(h.state)) {
       throw new ExecHostUnavailableError(host.id, h.reason ?? `health is ${h.state}`);
     }
   }

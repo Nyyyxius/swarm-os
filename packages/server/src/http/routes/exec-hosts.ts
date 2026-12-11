@@ -4,38 +4,81 @@
  * `<dataDir>/exec-hosts.json`, never through the API (§4.1): there is no write
  * route on purpose. The key path is not echoed back.
  *
- * `POST /exec-hosts/:id/check` forces the prepare round trip (master + light
- * check) and answers the resulting health — the on-demand half of the health
- * check; the full check (binaries, mount marker) is Lot 3.
+ * `POST /exec-hosts/:id/check` forces the full host check (§4.6: master,
+ * mount safety, two-way mount markers, tunnels, provider CLIs, trust seed) and
+ * answers the resulting view; a down host is a 200 with `health.state: down`
+ * (the check itself worked). Spawns run the same check lazily (TTL 60 s).
  */
 
 import { Router, type Request, type Response } from 'express';
 import type { Spawner } from '../../modules/spawner/index.js';
-import { isRemoteExecHost, type ExecHost } from '../../modules/exec-hosts/index.js';
+import { execFile } from 'node:child_process';
+import {
+  BUILTIN_EXEC_HOST_ID,
+  isRemoteExecHost,
+  type ExecHost,
+} from '../../modules/exec-hosts/index.js';
+import { CHECK_TTL_MS } from '../../modules/exec-hosts/tunnels.js';
 import { execHostHttpError } from '../exec-host-ingress.js';
 
-function view(spawner: Spawner, h: ExecHost): object {
+/**
+ * SHA256 fingerprints of the host keys pinned in a host's `known_hosts`
+ * (`accept-new` on first connect, §4.1), for the operator to compare with the
+ * host's own. `[]` before the first connection. Local file, never the mount.
+ */
+async function fingerprints(knownHostsPath: string): Promise<string[]> {
+  return new Promise((resolve) => {
+    execFile('ssh-keygen', ['-l', '-E', 'sha256', '-f', knownHostsPath], { timeout: 5_000 }, (err, stdout) => {
+      if (err) return resolve([]);
+      resolve(
+        stdout
+          .split('\n')
+          .map((l) => l.trim())
+          .filter((l) => l.length > 0)
+          .map((l) => {
+            const f = l.split(/\s+/);
+            // `<bits> SHA256:<b64> <host> (<type>)`
+            return `${f[f.length - 1]?.replace(/[()]/g, '') ?? ''} ${f[1] ?? ''}`.trim();
+          }),
+      );
+    });
+  });
+}
+
+async function view(spawner: Spawner, h: ExecHost): Promise<object> {
+  const health = spawner.execHosts.health(h.id);
+  const checkedAt = health.details?.checkedAt ?? null;
   return {
     id: h.id,
     kind: h.kind,
+    builtin: h.id === BUILTIN_EXEC_HOST_ID,
     enabled: h.enabled,
     target: h.ssh?.target ?? null,
     maxAgents: h.maxAgents,
+    liveAgents: spawner.liveSessionsOnHost(h.id),
     ...(isRemoteExecHost(h)
       ? {
           mount: h.remote.mount,
           hostRoot: h.remote.hostRoot,
           remotePorts: h.remote.remotePorts,
+          hostKeyFingerprints: await fingerprints(h.remote.knownHostsPath),
         }
       : {}),
-    health: spawner.execHosts.health(h.id),
+    health: {
+      state: health.state,
+      reason: health.reason,
+      at: health.at,
+      /** The last full check is older than its TTL: the next spawn redoes it. */
+      stale: checkedAt === null || Date.now() - checkedAt > CHECK_TTL_MS,
+      details: health.details ?? null,
+    },
   };
 }
 
 export function createExecHostsRouter(spawner: Spawner): Router {
   const router = Router();
 
-  router.get('/exec-hosts', (_req: Request, res: Response) => {
+  router.get('/exec-hosts', async (_req: Request, res: Response) => {
     let hosts: ExecHost[];
     try {
       hosts = spawner.execHosts.list();
@@ -44,7 +87,7 @@ export function createExecHostsRouter(spawner: Spawner): Router {
       hosts = spawner.execHosts.listRemote();
     }
     res.json({
-      hosts: hosts.map((h) => view(spawner, h)),
+      hosts: await Promise.all(hosts.map((h) => view(spawner, h))),
       fileError: spawner.execHosts.fileError(),
     });
   });
@@ -61,7 +104,7 @@ export function createExecHostsRouter(spawner: Spawner): Router {
       const mapped = execHostHttpError(err);
       if (!mapped) throw err;
     }
-    res.json(view(spawner, host));
+    res.json(await view(spawner, host));
   });
 
   return router;

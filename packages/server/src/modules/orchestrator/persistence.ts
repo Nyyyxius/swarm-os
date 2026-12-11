@@ -17,6 +17,7 @@
  *   ...
  */
 
+import { parseHostList } from '../roles/index.js';
 import type { SwarmDb, OrchestratorRow, SessionRow } from '../db/index.js';
 import { estimateTokenCostUsd, type TokenCostRates } from '../providers/catalogue.js';
 import type { Orchestrator, OrchestratorView } from './index.js';
@@ -151,9 +152,12 @@ export class DbPersistence implements Persistence {
       // Load sessions first (in their pre-flip state) so the spawner knows
       // which ones to rebuild. Filter to non-terminal — terminal sessions
       // stay in history as-is and are not respawned.
+      // …plus the sessions a lost link to their exec host left `interrupted`
+      // while the team kept running (plan §4.7): the server restarted before
+      // their in-place resume could bring them back, and nothing else will.
       const sessions = this.db
         .listSessions(row.id)
-        .filter((s) => !isTerminalSessionStatus(s.status));
+        .filter((s) => !isTerminalSessionStatus(s.status) || isHostInterrupted(s));
       // Now atomic-flip the orch + its sessions so the next boot can tell
       // "this team is being resumed by an in-flight process" from "this
       // team is genuinely live".
@@ -166,6 +170,18 @@ export class DbPersistence implements Persistence {
 }
 
 const TERMINAL_SESSION_SET = new Set(['exited', 'killed', 'interrupted', 'failed']);
+
+/**
+ * Stop reasons of a session interrupted by its exec host, not by its agent or
+ * an operator: boot-resumable (`transport-lost` = the link dropped;
+ * `host-unavailable` = its host was down at the previous boot). Their
+ * `-abandoned` variants (the in-place resume gave up) are not.
+ */
+export const HOST_INTERRUPT_REASONS: ReadonlySet<string> = new Set(['transport-lost', 'host-unavailable']);
+
+function isHostInterrupted(s: { status: string; stop_reason: string | null }): boolean {
+  return s.status === 'interrupted' && s.stop_reason !== null && HOST_INTERRUPT_REASONS.has(s.stop_reason);
+}
 function isTerminalSessionStatus(s: string): boolean {
   return TERMINAL_SESSION_SET.has(s);
 }
@@ -236,6 +252,7 @@ export function orchToRow(
     last_resumed_at: view.lastResumedAt,
     resume_count: view.resumeCount,
     default_exec_host: view.defaultExecHost ?? null,
+    exec_host_allow: view.execHostAllow ? JSON.stringify(view.execHostAllow) : null,
   };
 }
 
@@ -312,6 +329,7 @@ export function rowToOrchView(
     // them 'claude', the `??` only covers a hand-written row.
     defaultProvider: row.default_provider ?? 'claude',
     ...(row.default_exec_host ? { defaultExecHost: row.default_exec_host } : {}),
+    ...(parseHostList(row.exec_host_allow) ? { execHostAllow: parseHostList(row.exec_host_allow) as string[] } : {}),
     leadPreamble: row.lead_preamble,
     workerPreamble: row.worker_preamble,
     createdAt: row.created_at,

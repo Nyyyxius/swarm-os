@@ -303,15 +303,19 @@ describe('shutdownForRestart vs loadResumableState', () => {
     expect(row?.stop_reason).toBeNull();
     expect(row?.ended_at).toBeNull();
 
-    // Session was actually killed (PTY went down).
+    // The PTY went down, but its exit was NOT persisted: a `killed` row written
+    // while the shutdown awaits other teardown used to drop the session from
+    // the next boot's resume (the shutdown race, any transport).
+    expect(lead.status).toBe('killed');
     const sessRow = db.listSessions(orch.id)[0]!;
-    expect(['killed', 'exited']).toContain(sessRow.status);
+    expect(sessRow.status).toBe('running');
 
-    // Boot path: the orch should be classified as resumable, not reaped.
+    // Boot path: the orch should be classified as resumable, not reaped — with its lead.
     const state = persistence.loadResumableState();
     expect(state.reaped.orchestrators).toBe(0);
     expect(state.resumable).toHaveLength(1);
     expect(state.resumable[0]!.orch.id).toBe(orch.id);
+    expect(state.resumable[0]!.sessions.map((s) => s.id)).toEqual([lead.id]);
   });
 
   it('reaps orchs in operator-initiated "stopping" state — operator intent is preserved', async () => {
@@ -347,6 +351,42 @@ describe('shutdownForRestart vs loadResumableState', () => {
     expect(state.reaped.orchestrators).toBe(1);
     expect(state.resumable).toHaveLength(0);
     expect(db.getOrchestrator(orch.id)?.stop_reason).toBe('server-restart-during-stop');
+  });
+});
+
+describe('loadResumableState and exec-host interruptions (plan §4.7)', () => {
+  it('brings back sessions a lost link (or a down host) interrupted, not abandoned or killed ones', () => {
+    const config = makeConfig();
+    const persistence = new DbPersistence(db);
+    const orch = new Orchestrator(
+      {
+        name: 'remote-team',
+        role: 'co',
+        defaultModel: config.defaultModel,
+        defaultEffort: config.defaultEffort,
+        defaultPermissionMode: config.defaultPermissionMode,
+        leadPreamble: null,
+        workerPreamble: null,
+        lead: { cwd: tmpRoot, prompt: 'hi', preamble: null },
+      },
+      config,
+      { persistence },
+    );
+    const lead = orch.start({ agentProcessOverride: new FakeAgentProcess({ command: 'f', args: [], cwd: tmpRoot }) });
+    persistence.writeSession(lead, { force: true });
+    persistence.writeOrchestrator(orch);
+    const base = sessionToRow(lead.toView(), null);
+    const mk = (id: string, status: string, stop: string | null) =>
+      db.upsertSession({ ...base, id, type: 'worker', name: id, status: status as never, stop_reason: stop, exec_host: 'exec-1' });
+    mk('w-lost', 'interrupted', 'transport-lost');
+    mk('w-down', 'interrupted', 'host-unavailable');
+    mk('w-gave-up', 'interrupted', 'transport-lost-abandoned');
+    mk('w-killed', 'killed', 'user');
+    mk('w-restart', 'interrupted', 'server-restart');
+    const state = persistence.loadResumableState();
+    const ids = state.resumable[0]!.sessions.map((s) => s.id).sort();
+    expect(ids).toEqual([lead.id, 'w-down', 'w-lost'].sort());
+    orch.shutdownForRestart('test');
   });
 });
 
