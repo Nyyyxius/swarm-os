@@ -209,7 +209,7 @@ async function freeze(transport: 'local' | 'ssh'): Promise<string> {
       // Only the keys the adapters set — the rest is inherited `process.env`.
       const env = sp.env as Record<string, string>;
       const own = Object.keys(env)
-        .filter((k) => /^(CLAUDE|CODEX|GEMINI|OPENCODE|SWARM|DISABLE|NO_|CI$|TERM$)/.test(k))
+        .filter((k) => DUMPED_ENV.test(k))
         .sort();
       for (const k of own) parts.push(`env: ${k}=${env[k]}`);
     }
@@ -227,9 +227,25 @@ async function freeze(transport: 'local' | 'ssh'): Promise<string> {
 
 const KEY_ENV = 'SWARM_OS_OPENROUTER_API_KEY';
 let savedKey: string | undefined;
+/**
+ * Env keys the dump shows. The test process's own values for them are moved
+ * aside while it runs: inherited ones (a developer's exported
+ * `CLAUDE_CODE_OAUTH_TOKEN`, a CI's `CI`) would otherwise reach the dump —
+ * failing the comparison on that machine, and writing a real secret into the
+ * snapshot on `-u`.
+ */
+const DUMPED_ENV = /^(CLAUDE|CODEX|GEMINI|OPENCODE|SWARM|DISABLE|NO_|CI$|TERM$)/;
+let savedEnv: Record<string, string> = {};
 
 beforeEach(() => {
   spawned.length = 0;
+  savedEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (DUMPED_ENV.test(k) && v !== undefined) {
+      savedEnv[k] = v;
+      delete process.env[k];
+    }
+  }
   // opencode refuses to spawn without a key; the value is a placeholder.
   savedKey = process.env[KEY_ENV];
   process.env[KEY_ENV] = 'sk-or-freeze-placeholder';
@@ -247,6 +263,7 @@ afterEach(async () => {
   openOrchs.length = 0;
   if (savedKey === undefined) delete process.env[KEY_ENV];
   else process.env[KEY_ENV] = savedKey;
+  Object.assign(process.env, savedEnv);
   await new Promise((r) => setTimeout(r, 20));
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });

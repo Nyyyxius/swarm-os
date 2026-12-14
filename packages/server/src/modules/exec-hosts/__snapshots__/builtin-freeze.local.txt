@@ -20,22 +20,8 @@ argv: --mcp-config=<TMP>/tmp-swarm-os/orch-00000000-0000-4000-8000-000000000001/
 argv: --strict-mcp-config
 argv: --
 argv: LEAD TASK
-env: CLAUDECODE=1
-env: CLAUDE_CODE_CHILD_SESSION=1
-env: CLAUDE_CODE_ENTRYPOINT=cli
-env: CLAUDE_CODE_EXECPATH=/home/ubuntu/.local/share/claude/versions/2.1.322
-env: CLAUDE_CODE_MESSAGING_SOCKET=/run/user/1000/cc-socks/2006659.sock
-env: CLAUDE_CODE_MESSAGING_TOKEN=<HEX32>
-env: CLAUDE_CODE_SESSION_ATTENDED=1
-env: CLAUDE_CODE_SESSION_ID=6007d50f-8834-4ee3-a84f-0ef383b95302
-env: CLAUDE_CODE_TMPDIR=/home/ubuntu/.agtmp
 env: CLAUDE_CONFIG_DIR=<TMP>/data/.claude-runtime/sessions/<S0>
-env: CLAUDE_EFFORT=medium
-env: CLAUDE_PID=2006659
-env: SWARM_OS_LOG_LEVEL=fatal
-env: SWARM_OS_LOG_PRETTY=0
 env: SWARM_OS_OPENROUTER_API_KEY=sk-or-freeze-placeholder
-env: TERM=tmux-256color
 ## spawn #1 file=codex cwd=<TMP>/workspace/proj
 argv: --no-alt-screen
 argv: -C
@@ -47,44 +33,16 @@ argv: model_reasoning_effort=xhigh
 argv: --dangerously-bypass-approvals-and-sandbox
 argv: --
 argv: CODEX TASK
-env: CLAUDECODE=1
-env: CLAUDE_CODE_CHILD_SESSION=1
-env: CLAUDE_CODE_ENTRYPOINT=cli
-env: CLAUDE_CODE_EXECPATH=/home/ubuntu/.local/share/claude/versions/2.1.322
-env: CLAUDE_CODE_MESSAGING_SOCKET=/run/user/1000/cc-socks/2006659.sock
-env: CLAUDE_CODE_MESSAGING_TOKEN=<HEX32>
-env: CLAUDE_CODE_SESSION_ATTENDED=1
-env: CLAUDE_CODE_SESSION_ID=6007d50f-8834-4ee3-a84f-0ef383b95302
-env: CLAUDE_CODE_TMPDIR=/home/ubuntu/.agtmp
-env: CLAUDE_EFFORT=medium
-env: CLAUDE_PID=2006659
 env: CODEX_HOME=<TMP>/data/.codex-runtime/sessions/<S1>
-env: SWARM_OS_LOG_LEVEL=fatal
-env: SWARM_OS_LOG_PRETTY=0
 env: SWARM_OS_OPENROUTER_API_KEY=sk-or-freeze-placeholder
-env: TERM=tmux-256color
 ## spawn #2 file=gemini cwd=<TMP>/workspace/proj
 argv: -m
 argv: gemini-2.5-pro
 argv: --yolo
 argv: --
 argv: GEMINI TASK
-env: CLAUDECODE=1
-env: CLAUDE_CODE_CHILD_SESSION=1
-env: CLAUDE_CODE_ENTRYPOINT=cli
-env: CLAUDE_CODE_EXECPATH=/home/ubuntu/.local/share/claude/versions/2.1.322
-env: CLAUDE_CODE_MESSAGING_SOCKET=/run/user/1000/cc-socks/2006659.sock
-env: CLAUDE_CODE_MESSAGING_TOKEN=<HEX32>
-env: CLAUDE_CODE_SESSION_ATTENDED=1
-env: CLAUDE_CODE_SESSION_ID=6007d50f-8834-4ee3-a84f-0ef383b95302
-env: CLAUDE_CODE_TMPDIR=/home/ubuntu/.agtmp
-env: CLAUDE_EFFORT=medium
-env: CLAUDE_PID=2006659
 env: GEMINI_CLI_HOME=<TMP>/data/.claude-runtime/gemini-sessions/<S2>
-env: SWARM_OS_LOG_LEVEL=fatal
-env: SWARM_OS_LOG_PRETTY=0
 env: SWARM_OS_OPENROUTER_API_KEY=sk-or-freeze-placeholder
-env: TERM=tmux-256color
 ## spawn #3 file=opencode cwd=<TMP>/workspace/proj
 argv: --auto
 argv: --port
@@ -95,23 +53,10 @@ argv: --model
 argv: openrouter/qwen/qwen3-coder
 argv: --prompt
 argv: OPENCODE TASK
-env: CLAUDECODE=1
-env: CLAUDE_CODE_CHILD_SESSION=1
-env: CLAUDE_CODE_ENTRYPOINT=cli
-env: CLAUDE_CODE_EXECPATH=/home/ubuntu/.local/share/claude/versions/2.1.322
-env: CLAUDE_CODE_MESSAGING_SOCKET=/run/user/1000/cc-socks/2006659.sock
-env: CLAUDE_CODE_MESSAGING_TOKEN=<HEX32>
-env: CLAUDE_CODE_SESSION_ATTENDED=1
-env: CLAUDE_CODE_SESSION_ID=6007d50f-8834-4ee3-a84f-0ef383b95302
-env: CLAUDE_CODE_TMPDIR=/home/ubuntu/.agtmp
-env: CLAUDE_EFFORT=medium
-env: CLAUDE_PID=2006659
 env: OPENCODE_CONFIG_CONTENT={"$schema":"https://opencode.ai/config.json","model":"openrouter/qwen/qwen3-coder","instructions":["<TMP>/data/.claude-runtime/opencode/<S3>/SWARM_ROLE.md"],"permission":"allow","mcp":{"team":{"type":"remote","url":"http://127.0.0.1:8788/mcp/00000000-0000-4000-8000-000000000001/<SECRET3>","enabled":true,"timeout":8000}}}
 env: OPENCODE_DISABLE_AUTOUPDATE=1
 env: OPENCODE_SERVER_PASSWORD=<HEX32>
 env: OPENCODE_SERVER_USERNAME=swarm
-env: SWARM_OS_LOG_LEVEL=fatal
-env: SWARM_OS_LOG_PRETTY=0
 env: SWARM_OS_OPENROUTER_API_KEY=sk-or-freeze-placeholder
 env: TERM=xterm-256color
 ## config dir S0
