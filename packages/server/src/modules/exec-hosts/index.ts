@@ -31,6 +31,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import * as path from 'node:path';
 import type { AgentTransport, Config } from '../../config.js';
+import type { HostOs } from '../orchestrator/host-shell.js';
 import { withModule } from '../../logger.js';
 import { ExecHostsFile, EXEC_HOSTS_FILENAME, type ExecHostDefinition } from './file.js';
 import {
@@ -118,6 +119,12 @@ export interface ExecHostRuntime {
 export interface ExecHost {
   readonly id: string;
   readonly kind: ExecHostKind;
+  /**
+   * The host's shell family. `windows` only for the BUILT-IN host under the
+   * `ssh` transport with `SWARM_OS_HOST_OS=windows` (a PowerShell launcher
+   * instead of `bash -lc`); user-defined hosts are always `posix`.
+   */
+  readonly os: HostOs;
   /** Non-null iff `kind === 'ssh'`. */
   readonly ssh: ExecHostSsh | null;
   /** Non-null iff `kind === 'ssh'`; a `local` host sees our paths unchanged. */
@@ -227,6 +234,7 @@ export function userExecHost(def: ExecHostDefinition, config: Config): RemoteExe
   const host: RemoteExecHost = {
     id: def.id,
     kind: 'ssh',
+    os: 'posix',
     ssh: { target: def.ssh.target, keyPath: def.ssh.keyPath, port: def.ssh.port ?? 22 },
     paths: {
       dataDir: runtime,
@@ -358,6 +366,8 @@ export function builtinExecHost(config: Config): ExecHost {
   return {
     id: BUILTIN_EXEC_HOST_ID,
     kind: isSsh ? 'ssh' : 'local',
+    // A partial `Config` (tests, embedders) may not carry it: POSIX.
+    os: isSsh && config.hostOs === 'windows' ? 'windows' : 'posix',
     ssh,
     paths,
     // Copied AS IS, `undefined` included: see `ExecHostDirs` for why a partial

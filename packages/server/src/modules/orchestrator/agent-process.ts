@@ -123,6 +123,15 @@ export interface SshAgentOptions {
    * Absent ⇒ no such clause (built-in host).
    */
   settlePaths?: readonly string[];
+  /**
+   * The remote command string, verbatim, instead of the `bash -lc` one built
+   * from `remoteCwd` / `remoteEnv` / `remoteCommand` / `args`. A Windows host
+   * has no bash: `Session` writes a PowerShell launcher file and passes the
+   * short `powershell.exe … -File <launcher>` line here
+   * (`host-shell.ts#buildWindowsAgentLauncher`). Absent ⇒ the POSIX command,
+   * byte for byte as before.
+   */
+  remoteCommandLine?: string;
 }
 
 /**
@@ -248,15 +257,16 @@ export class SshAgentProcess implements AgentProcess {
     // The remote command — see `buildRemoteCommand` for the shape and why each
     // piece is there.
     sshArgs.push(
-      buildRemoteCommand({
-        remoteCwd: opts.remoteCwd,
-        remoteEnv: opts.remoteEnv,
-        remoteEnvFile: opts.remoteEnvFile,
-        remoteCommand: opts.remoteCommand,
-        args: opts.args,
-        pidFile: opts.pidFile,
-        settlePaths: opts.settlePaths,
-      }),
+      opts.remoteCommandLine ??
+        buildRemoteCommand({
+          remoteCwd: opts.remoteCwd,
+          remoteEnv: opts.remoteEnv,
+          remoteEnvFile: opts.remoteEnvFile,
+          remoteCommand: opts.remoteCommand,
+          args: opts.args,
+          pidFile: opts.pidFile,
+          settlePaths: opts.settlePaths,
+        }),
     );
 
     this.proc = pty.spawn('ssh', sshArgs, {

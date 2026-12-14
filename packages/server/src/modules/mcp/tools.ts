@@ -751,7 +751,7 @@ export function registerTeamCommsTools(
       let host;
       try {
         host = ctx.spawner.execHosts.require(workerHost);
-        await ctx.spawner.execHostTunnels.ensureReady(host);
+        await ctx.spawner.prepareExecHost(workerHost);
       } catch (err) {
         throw (
           execHostMcpError(err) ??

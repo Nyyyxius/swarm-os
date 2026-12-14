@@ -18,6 +18,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-14
+
+### Added
+
+- Execution hosts: run chosen teams, roles or workers on other machines over
+  SSH while the server stays put. Hosts are declared in
+  `<dataDir>/exec-hosts.json` (reloaded without restart), each exporting one
+  directory over NFS to the server and reached through one supervised SSH
+  master carrying the MCP and hook tunnels. Per-host hook token, mandatory
+  `nosymfollow,nodev,nosuid` mount, lead spawn allow-list (a lead sees its
+  options in `team.whoami` and passes `exec_host` to `team.spawn_worker`), per-host provider
+  availability and health check (`GET /exec-hosts`,
+  `POST /exec-hosts/:id/check`, `GET /providers?execHost=`), `maxAgents` cap,
+  in-place resume after a link loss with orphan cleanup. opencode is not
+  supported on remote hosts. Guide: `docs/deploy/exec-hosts.en.md`.
+- codex family aliases `astra`, `sol`, `luna` and `terra`: like claude's
+  `opus` / `sonnet`, each runs the newest version of that line the account
+  offers on the agent's machine (`docs/model-aliases.md`).
+- Remote exec hosts and the `ssh` transport to a Windows host share one host
+  model: the built-in host carries `SWARM_OS_HOST_OS`; user-defined hosts are
+  always POSIX.
+
+### Fixed
+
+- codex: the default model no longer falls back to `gpt-5.5` once the
+  logged-in ChatGPT account stops listing the `gpt-5.x` line (the worker
+  died on "model is not supported"); it takes the CLI's own first listed
+  model instead.
+
+## [0.12.0] - 2026-12-09
+
+### Added
+
+- `ssh` transport to a Windows host: agents run on the host's own
+  `claude.exe` and profile through Win32-OpenSSH, started by a PowerShell
+  launcher instead of `bash -lc`. Host paths are drive paths
+  (`C:/Users/...`). Claude only for now; codex, gemini and opencode report
+  themselves unavailable on a Windows host.
+- `SWARM_OS_HOST_OS` (`posix` or `windows`, inferred from the host paths when
+  unset) and `SWARM_OS_HOOK_URL` (where the agents' hooks post back; defaults
+  to the host-mapped UI port).
+- `install.ps1` offers the `ssh` transport: it generates a dedicated key and
+  sets up sshd (loopback only) through `scripts/windows-host-sshd.ps1`, behind
+  a UAC prompt.
+
+### Changed
+
+- One-click updates report `HOST IS WINDOWS` on a Windows ssh host (the
+  updater is a bash script); update with `install.ps1` instead.
+
+### Fixed
+
+- Vitest configs resolve their root with `fileURLToPath`, so the test suites
+  run on Windows too.
+
+## [0.11.0] - 2026-11-13
+
 ### Added
 
 - Public container image: `ghcr.io/nyyyxius/swarm-os` can be pulled
@@ -31,17 +88,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Continuous integration: lint, typecheck, tests and build on every pull
   request.
 - Security policy (`SECURITY.md`) with private vulnerability reporting.
-- Execution hosts: run chosen teams, roles or workers on other machines over
-  SSH while the server stays put. Hosts are declared in
-  `<dataDir>/exec-hosts.json` (reloaded without restart), each exporting one
-  directory over NFS to the server and reached through one supervised SSH
-  master carrying the MCP and hook tunnels. Per-host hook token, mandatory
-  `nosymfollow,nodev,nosuid` mount, lead spawn allow-list (a lead sees its
-  options in `team.whoami` and passes `exec_host` to `team.spawn_worker`), per-host provider
-  availability and health check (`GET /exec-hosts`,
-  `POST /exec-hosts/:id/check`, `GET /providers?execHost=`), `maxAgents` cap,
-  in-place resume after a link loss with orphan cleanup. opencode is not
-  supported on remote hosts. Guide: `docs/deploy/exec-hosts.en.md`.
 - Contributor documentation: `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, this
   changelog, issue and pull request templates, and a documentation index
   (`docs/README.md`).
@@ -54,16 +100,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of `npm`.
 - The deploy kit is fetched from the public repository without a token.
 - Internal plans, phase reports and design history moved to `docs/internal/`.
-- codex family aliases `astra`, `sol`, `luna` and `terra`: like claude's
-  `opus` / `sonnet`, each runs the newest version of that line the account
-  offers on the agent's machine (`docs/model-aliases.md`).
-
-### Fixed
-
-- codex: the default model no longer falls back to `gpt-5.5` once the
-  logged-in ChatGPT account stops listing the `gpt-5.x` line (the worker
-  died on "model is not supported"); it takes the CLI's own first listed
-  model instead.
 
 ## [0.10.4] - 2026-11-09
 
@@ -252,7 +288,10 @@ First versioned release: the MVP plus everything built on it until then.
 - Third-party deployment kit: `install.sh`, `.env`-driven compose file,
   bilingual install and usage guides, and image publishing to GHCR.
 
-[Unreleased]: https://github.com/Nyyyxius/swarm-os/compare/v0.10.4...HEAD
+[Unreleased]: https://github.com/Nyyyxius/swarm-os/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/Nyyyxius/swarm-os/compare/v0.12.0...v0.13.0
+[0.12.0]: https://github.com/Nyyyxius/swarm-os/compare/v0.11.0...v0.12.0
+[0.11.0]: https://github.com/Nyyyxius/swarm-os/compare/v0.10.4...v0.11.0
 [0.10.4]: https://github.com/Nyyyxius/swarm-os/compare/v0.10.3...v0.10.4
 [0.10.3]: https://github.com/Nyyyxius/swarm-os/compare/7a3440e...v0.10.3
 [0.10.1]: https://github.com/Nyyyxius/swarm-os/compare/87b63cc...7a3440e

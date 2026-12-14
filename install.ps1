@@ -14,10 +14,12 @@ The Windows twin of install.sh. Same two modes, chosen by what it finds:
 What differs from install.sh, and why:
   * Docker means Docker Desktop (WSL 2 backend, Linux containers). There is
     no uid to fix: Desktop bind mounts are writable by the container as-is.
-  * The agent transport is always `local` (agents run inside the container,
-    claude only). The `ssh` transport runs every agent as `bash -lc ...` on the
-    host, which needs a POSIX host: for it -- and for codex / gemini / opencode
-    and one-click updates -- run ./install.sh from a WSL 2 distribution instead.
+  * The agent transport is `local` (agents run inside the container, on the
+    image's claude) or `ssh` to THIS Windows host (agents run on the host's own
+    claude.exe and profile, through Win32-OpenSSH -- set up once, elevated, by
+    scripts/windows-host-sshd.ps1). On a Windows host the ssh transport runs
+    claude only, and one-click updates stay off: update with .\install.ps1.
+    For codex / gemini / opencode, run ./install.sh from WSL 2 instead.
   * Paths in `.env` are written as C:/Users/... (forward slashes), and the file
     is written as UTF-8 without BOM, LF line endings.
 
@@ -71,7 +73,7 @@ $script:Kit = @(
   'docs/plugins.md', 'docs/builtin-features.md', 'docs/providers.md',
   '.env.example', 'LICENSE',
   'examples/.env.example', 'examples/docker-compose.dist.yml', 'examples/docker-compose.ssh.yml',
-  'examples/docker-compose.multi.yml',
+  'examples/docker-compose.multi.yml', 'scripts/windows-host-sshd.ps1',
   'docs/deploy/README.md', 'docs/deploy/install.en.md', 'docs/deploy/install.fr.md',
   'docs/deploy/usage.en.md', 'docs/deploy/usage.fr.md'
 )
@@ -660,20 +662,119 @@ function Wiz-Image {
 }
 
 # =============================================================================
-# STEP 4 -- agent transport (informational on Windows)
+# STEP 4 -- agent transport
 # =============================================================================
+$script:SshdScript = 'scripts/windows-host-sshd.ps1'
+$script:SshKeyDir  = (Join-Path $HOME '.swarm-os\ssh').Replace('\', '/')
+$script:SshKeyName = 'swarm-os-spawner'
+
+# Claude Code on Windows runs its hooks -- and swarm-os's status hooks are
+# `curl` one-liners -- through Git Bash.
+function Find-GitBash {
+  if ($env:CLAUDE_CODE_GIT_BASH_PATH -and (Test-Path -LiteralPath $env:CLAUDE_CODE_GIT_BASH_PATH)) { return $env:CLAUDE_CODE_GIT_BASH_PATH }
+  foreach ($p in @("$env:ProgramFiles\Git\bin\bash.exe", "${env:ProgramFiles(x86)}\Git\bin\bash.exe", "$env:LOCALAPPDATA\Programs\Git\bin\bash.exe")) {
+    if ($p -and (Test-Path -LiteralPath $p)) { return $p }
+  }
+  $git = Get-Command git -ErrorAction SilentlyContinue
+  if ($git) {
+    $p = Join-Path (Split-Path (Split-Path $git.Source)) 'bin\bash.exe'
+    if (Test-Path -LiteralPath $p) { return $p }
+  }
+  return $null
+}
+
+# One ssh round trip, exactly as the container makes it, minus the network.
+function Test-HostSsh([string]$Key, [string]$User) {
+  if (-not (Have 'ssh')) { return $false }
+  $out = (& ssh -i $Key -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 `
+      "$User@127.0.0.1" 'claude --version' 2>&1 | Out-String).Trim()
+  if ($LASTEXITCODE -eq 0) { Ok "ssh $User@127.0.0.1 runs: claude $out"; return $true }
+  Warn "ssh $User@127.0.0.1 failed: $out"
+  return $false
+}
+
+function Wiz-TransportSsh {
+  $user = $env:USERNAME
+  $script:C['SWARM_OS_AGENT_TRANSPORT'] = 'ssh'
+  $script:C['SWARM_OS_HOST_OS'] = 'windows'
+  $script:C['SWARM_OS_DEFAULT_PROVIDER'] = 'claude'
+
+  # 1. Git Bash, for the hooks.
+  $bash = Find-GitBash
+  if ($bash) { Ok "Git Bash: $bash" }
+  else {
+    Warn 'Git for Windows is not installed -- Claude Code needs its bash to run hooks, and swarm-os status hooks are hooks.'
+    if (Have 'winget') {
+      Run-Confirmed 'install Git for Windows with winget' 'winget install -e --id Git.Git' `
+        { winget install -e --id Git.Git --accept-package-agreements --accept-source-agreements } | Out-Null
+    } else { Note 'install it from https://git-scm.com/download/win, then re-run' }
+  }
+
+  # 2. A key used for nothing else, in a directory holding nothing else: the
+  #    container can read every file of the directory it mounts.
+  $key = "$($script:SshKeyDir)/$($script:SshKeyName)"
+  if (Test-Path -LiteralPath $key) { Ok "spawner key: $key" }
+  else {
+    if (-not (Have 'ssh-keygen')) { Die 'ssh-keygen is missing -- add the "OpenSSH Client" optional feature of Windows, then re-run.' }
+    New-Item -ItemType Directory -Force -Path $script:SshKeyDir | Out-Null
+    # Windows PowerShell 5.1 drops an empty-string argument to a native
+    # program, so the empty passphrase goes through cmd.
+    & cmd.exe /d /c "ssh-keygen -q -t ed25519 -N `"`" -C swarm-os-windows-host -f `"$key`"" | Out-Null
+    if (-not (Test-Path -LiteralPath $key)) { Die "could not generate $key" }
+    Ok "generated $key"
+  }
+
+  # 3. sshd itself -- the one step that needs an administrator.
+  $script:C['HOST_SSH_DIR'] = $script:SshKeyDir
+  $script:C['SWARM_OS_SSH_KEY'] = "/host-ssh/$($script:SshKeyName)"
+  $script:C['SWARM_OS_SSH_TARGET'] = "$user@host.docker.internal"
+  if (-not (Test-HostSsh $key $user)) {
+    $sshd = Join-Path $script:RepoRoot $script:SshdScript
+    if (-not (Test-Path -LiteralPath $sshd)) { Die "$($script:SshdScript) is missing from this kit." }
+    $log = Join-Path $env:TEMP "swarm-os-sshd-$PID.log"
+    $cmd = "& '$sshd' -PublicKeyPath '$key.pub' -User '$user' *> '$log'; exit `$LASTEXITCODE"
+    Note 'This installs/starts the OpenSSH Server (loopback only) and authorises the key above.'
+    Note "A Windows UAC prompt asks for the administrator's consent; its output lands in $log"
+    $ran = Run-Confirmed 'set up sshd for the ssh transport (elevated, behind a UAC prompt)' `
+      "powershell -ExecutionPolicy Bypass -File $($script:SshdScript) -PublicKeyPath $key.pub -User $user" `
+      { $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru `
+          -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $cmd)
+        # No process: the UAC prompt was declined.
+        $global:LASTEXITCODE = if ($p) { $p.ExitCode } else { 1 } }
+    if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log | ForEach-Object { Note $_ }; Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue }
+    if (-not $ran -or -not (Test-HostSsh $key $user)) {
+      Warn 'the ssh round trip still fails -- agents will not start until it works.'
+      Note "fix it, then check with: ssh -i $key $user@127.0.0.1 claude --version"
+    }
+  }
+
+  # 4. Host-side twins of the bind mounts, in the host's own (drive) form.
+  $script:C['SWARM_OS_HOST_DATA_DIR'] = Cfg 'DATA_PATH'
+  $script:C['SWARM_OS_HOST_WORKSPACE_ROOT'] = Cfg 'WORKSPACE_PATH'
+  $script:C['SWARM_OS_HOST_CLAUDE_DIR'] = Cfg 'CLAUDE_DIR'
+  Ok "agents run on this host as $user, with $(Cfg 'CLAUDE_DIR') as their claude profile"
+  Warn "an administrator's ssh login is ELEVATED on Windows: agents (which skip permission prompts) run as administrator."
+  Note 'to avoid it, create a standard (non-admin) account, log claude in as it, and use it as the ssh user'
+  Note 'codex / gemini / opencode are not supported on a Windows host yet: claude only'
+}
+
 function Wiz-Transport {
   Step 'Agent transport' 'where the agent CLI processes actually run'
-  # The ssh transport runs each agent as `bash -lc '...'` on the host and
-  # translates container paths into POSIX host paths: neither exists on a
-  # Windows host. So: local, and say what the alternative is.
+  $cur = Cfg 'SWARM_OS_AGENT_TRANSPORT' 'local'
+  $def = if ($cur -eq 'ssh') { 2 } else { 1 }
+  $t = Choose $def @(
+    @('local', 'Inside the container', 'simplest -- the image''s own claude CLI, no admin step'),
+    @('ssh', 'On this Windows host, over ssh', 'your own claude CLI and profile, always your version; needs sshd (admin, once)')
+  )
+  if ($t -eq 'ssh') { Wiz-TransportSsh; return }
+
   $script:C['SWARM_OS_AGENT_TRANSPORT'] = 'local'
   $script:C['SWARM_OS_DEFAULT_PROVIDER'] = 'claude'
+  foreach ($k in 'SWARM_OS_HOST_OS', 'SWARM_OS_SSH_TARGET', 'HOST_SSH_DIR', 'SWARM_OS_SSH_KEY',
+                 'SWARM_OS_HOST_DATA_DIR', 'SWARM_OS_HOST_WORKSPACE_ROOT', 'SWARM_OS_HOST_CLAUDE_DIR') { $script:C.Remove($k) }
   Ok 'local -- agents run inside the container, on the image''s own claude CLI'
   Note 'codex / gemini / opencode will report themselves unavailable -- correct, not a misconfiguration'
-  Note 'one-click updates need the ssh transport: update with .\install.ps1 instead'
-  Note 'want the ssh transport (all four providers, one-click updates)? run ./install.sh'
-  Note 'from a WSL 2 distribution, with Docker Desktop''s WSL integration enabled for it'
+  Note 'one-click updates need a POSIX ssh host: update with .\install.ps1 instead'
 }
 
 # =============================================================================
@@ -815,7 +916,9 @@ function Wiz-Review {
   Row 'state (/data)' (Cfg 'DATA_PATH')
   Row 'claude login' (Cfg 'CLAUDE_DIR')
   Row 'image' $img
-  Row 'transport' 'local'
+  $tr = Cfg 'SWARM_OS_AGENT_TRANSPORT' 'local'
+  if ($tr -eq 'ssh') { $tr = "ssh -> $(Cfg 'SWARM_OS_SSH_TARGET') (Windows host)" }
+  Row 'transport' $tr
   Row 'default model' (Cfg 'SWARM_OS_DEFAULT_MODEL' '(provider default)')
   Row 'public url' (Cfg 'SWARM_OS_PUBLIC_URL' '(none -- loopback/tunnel)')
   Row 'discord webhook' (Mask (Cfg 'SWARM_OS_DISCORD_WEBHOOK_URL'))
@@ -854,8 +957,16 @@ function Write-Env {
   $L.Add('')
   $L.Add('# -- Agent transport --')
   $L.Add('# local = agents run inside the container (claude only, no one-click update).')
-  $L.Add('# The ssh transport needs a POSIX host: use ./install.sh from WSL 2 for it.')
+  $L.Add('# ssh   = agents run on this Windows host, on its own claude CLI and profile.')
   kv 'SWARM_OS_AGENT_TRANSPORT' 'local'
+  if ((Cfg 'SWARM_OS_AGENT_TRANSPORT' 'local') -eq 'ssh') {
+    $L.Add('# The host is Windows: every host path below is a drive path.')
+    kv 'SWARM_OS_HOST_OS' 'windows'
+    $L.Add('# user@host as seen from the container; the key directory is mounted at /host-ssh.')
+    kv 'SWARM_OS_SSH_TARGET'; kv 'SWARM_OS_SSH_PORT' '22'; kv 'HOST_SSH_DIR'; kv 'SWARM_OS_SSH_KEY'
+    $L.Add('# Host-side twins of the bind mounts (what the agents see).')
+    kv 'SWARM_OS_HOST_DATA_DIR'; kv 'SWARM_OS_HOST_WORKSPACE_ROOT'; kv 'SWARM_OS_HOST_CLAUDE_DIR'
+  }
   $L.Add('')
   $L.Add('# -- Providers --')
   kv 'SWARM_OS_DEFAULT_PROVIDER' 'claude'
@@ -923,8 +1034,12 @@ function Load-Env {
 
   $script:ComposeArgs = @($script:ComposeBase) + @('--env-file', $path, '-f', $script:ComposeDist)
   if ((Cfg 'SWARM_OS_AGENT_TRANSPORT' 'local') -eq 'ssh') {
-    Warn 'this env file asks for the ssh transport, which needs a POSIX host -- expect agents to fail on Windows.'
-    Note 'deploy it with ./install.sh from WSL 2, or set SWARM_OS_AGENT_TRANSPORT=local'
+    $hostOs = Cfg 'SWARM_OS_HOST_OS' ''
+    if ($hostOs -eq 'posix') {
+      Warn 'this env file targets a POSIX ssh host -- from Windows, that only works if SWARM_OS_SSH_TARGET is one.'
+    } elseif (-not (Cfg 'SWARM_OS_HOST_CLAUDE_DIR')) {
+      Die "ssh to a Windows host needs SWARM_OS_HOST_CLAUDE_DIR in $path (e.g. C:/Users/me/.claude) -- re-run with -Reconfigure."
+    }
     if (-not (Test-Path -LiteralPath $script:ComposeSsh)) { Die "transport is ssh but $($script:ComposeSsh) is missing from this kit." }
     $script:ComposeArgs += @('-f', $script:ComposeSsh)
   }

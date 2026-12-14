@@ -60,6 +60,9 @@ import type {
 
 const log = withModule('session');
 
+/** Windows host: the per-session file `--append-system-prompt-file` reads. */
+export const PREAMBLE_FILENAME = 'append-system-prompt.md';
+
 /**
  * Cap of a remote host's trust seed read: `~/.claude.json` grows with the
  * account's project history (a few MB on a busy account), far below this.
@@ -133,6 +136,12 @@ export function buildClaudeArgs(opts: {
   permissionMode: PermissionMode;
   initialPrompt: string | null;
   preamble: string | null;
+  /**
+   * Agent-visible path of a file holding the preamble. When set it replaces
+   * `preamble` (`--append-system-prompt-file`). Written in phase A for
+   * Windows hosts only.
+   */
+  preambleFile?: string | null;
   /** One-shot prefix for the positional prompt (e.g. the resume notice). */
   resumeNotice?: string | null;
   /** Absolute path to the per-session mcp.json. Optional in test paths. */
@@ -160,7 +169,13 @@ export function buildClaudeArgs(opts: {
   // its role. `--append-system-prompt` is non-variadic (single value), so the
   // two-token form is safe and won't swallow the positional prompt the way a
   // bare `--mcp-config <path>` would.
-  if (opts.preamble) {
+  //
+  // `preambleFile` (Windows hosts) carries the same text by path: a Windows
+  // command line stops at 32 767 characters (`CreateProcess`), which a role
+  // preamble plus the team-comms instructions can reach on their own.
+  if (opts.preambleFile) {
+    args.push('--append-system-prompt-file', opts.preambleFile);
+  } else if (opts.preamble) {
     args.push('--append-system-prompt', opts.preamble);
   }
   if (opts.tools && opts.tools.length > 0) {
@@ -529,6 +544,15 @@ export class ClaudeProvider implements AgentProvider {
       // into the shared `~/.claude`, and a link at `settings.json` would carry
       // this session's hook token into the operator's own file.
       writeSessionFile(settingsPath, JSON.stringify(settings, null, 2));
+      // Windows host: the preamble travels as a file (`buildSpawn`). Removed
+      // when absent so a preamble dropped between two runs of the same
+      // session id is not resurrected from the previous file.
+      const preambleFile = path.join(cfgDir, PREAMBLE_FILENAME);
+      if (req.hostOs === 'windows' && req.preamble) {
+        writeSessionFile(preambleFile, req.preamble);
+      } else {
+        fs.rmSync(preambleFile, { force: true });
+      }
       return cfgDir;
     } catch (err) {
       log.warn({
@@ -739,12 +763,17 @@ export class ClaudeProvider implements AgentProvider {
    */
   buildSpawn(req: SpawnRequest): PreparedSpawn {
     const toolSearch = toolSearchEnabled(req.model, process.env.SWARM_OS_CLAUDE_TOOL_SEARCH);
+    const preambleFile =
+      req.hostOs === 'windows' && req.preamble && req.configDir
+        ? req.paths.data(path.join(req.configDir, PREAMBLE_FILENAME))
+        : null;
     const args = buildClaudeArgs({
       model: req.model,
       effort: req.effort,
       permissionMode: req.permissionMode,
       initialPrompt: req.initialPrompt,
       preamble: req.preamble,
+      preambleFile,
       resumeNotice: req.resumeNotice,
       mcpConfigPath: req.mcpConfigPath ? req.paths.data(req.mcpConfigPath) : null,
       tools: withToolSearch(req.builtinTools ?? null, toolSearch),

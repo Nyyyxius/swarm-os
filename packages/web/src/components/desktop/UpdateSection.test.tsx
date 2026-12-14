@@ -389,7 +389,7 @@ describe('UpdateSection — self-update eligibility', () => {
 
   it('has copy for every reason the server can return', async () => {
     const reasons = [
-      'ok', 'unknown', 'transport_not_ssh', 'image_not_registry',
+      'ok', 'unknown', 'transport_not_ssh', 'host_not_posix', 'image_not_registry',
       'image_not_interpolated', 'env_file_not_found', 'env_file_not_writable',
       'registry_auth_missing',
     ] as const;

@@ -42,6 +42,7 @@ import {
   ExecHostConfigError,
   ExecHostRegistry,
   ExecHostUnavailableError,
+  isRemoteExecHost,
   type ExecHost,
 } from '../exec-hosts/index.js';
 import { HostTunnels } from '../exec-hosts/tunnels.js';
@@ -792,12 +793,23 @@ export class Spawner {
 
   /**
    * Await a user-defined host's readiness (master + prepare) before a
-   * synchronous spawn on it. No-op for the built-in host. Throws
-   * `ExecHostConfigError` (unknown / disabled) or `ExecHostUnavailableError`.
+   * synchronous spawn on it, then its model list: the spawn resolves codex's
+   * default model and family aliases against THAT host's account, and a cold
+   * list (first spawn after boot) would fall back to a model the account may
+   * refuse. The list wait is capped (`MODEL_CATALOGUE_COLD_WAIT_MS`) and never
+   * throws. No-op for the built-in host. Throws `ExecHostConfigError`
+   * (unknown / disabled) or `ExecHostUnavailableError`.
    */
   async prepareExecHost(hostId: string | null | undefined): Promise<void> {
     const host = this.execHosts.require(hostId);
     await this.execHostTunnels.ensureReady(host);
+    if (isRemoteExecHost(host)) {
+      try {
+        await this.modelCatalogue?.resolveHost(host);
+      } catch {
+        /* the spawn falls back to the pins, as before */
+      }
+    }
   }
 
   builtinToolsFor(roleId: string | null, sessionType: SessionType): string[] | null {

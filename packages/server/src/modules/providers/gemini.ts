@@ -1193,6 +1193,14 @@ export class GeminiProvider implements AgentProvider {
         reason: 'ssh transport requested but SWARM_OS_SSH_TARGET is not configured',
       };
     }
+    // The probe is a bash script, and on a Windows host `bash` can resolve to
+    // WSL's — which would answer for a different machine. Say so instead.
+    if (host.os === 'windows') {
+      return {
+        available: false,
+        reason: 'gemini is not supported on a Windows ssh host yet (SWARM_OS_HOST_OS=windows)',
+      };
+    }
     const where = host.ssh.target;
     const res = await this._hostExec(host, {
       argv: ['bash', '-c', buildGeminiProbeScript(this.binary)],

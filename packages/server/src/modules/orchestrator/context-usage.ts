@@ -72,6 +72,7 @@ import { withModule } from '../../logger.js';
 import type { ExecHost } from '../exec-hosts/index.js';
 import { shellQuote } from './agent-process.js';
 import { hostExec as nodeHostExec } from './ssh-exec.js';
+import { buildWindowsReadFileScript } from './host-shell.js';
 import { estimateTokenCostUsd, type TokenCostRates } from '../providers/catalogue.js';
 import type { ContextUsageView, ProviderQuotaView } from './session.js';
 
@@ -641,7 +642,7 @@ export function createLocalTailReader(
 /** Narrow shape of `ssh-exec.hostExec` this module needs (mirrors `CatalogueHostExec`). */
 export type TailHostExec = (
   host: ExecHost,
-  input: { argv: string[]; timeoutMs?: number; maxOutputBytes?: number },
+  input: { argv: string[]; windowsScript?: string; timeoutMs?: number; maxOutputBytes?: number },
 ) => Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }>;
 
 /**
@@ -671,6 +672,9 @@ export function createSshTailReader(
     try {
       const res = await exec(host, {
         argv: ['tail', '-c', String(maxBytes), filePath],
+        ...(host.os === 'windows'
+          ? { windowsScript: buildWindowsReadFileScript(filePath, { tailBytes: maxBytes }) }
+          : {}),
         timeoutMs: TRANSCRIPT_READ_TIMEOUT_MS,
         maxOutputBytes: maxBytes + 4096,
       });
@@ -798,6 +802,15 @@ export function createSshRangeReader(
     try {
       const res = await exec(host, {
         argv: ['sh', '-c', script],
+        ...(host.os === 'windows'
+          ? {
+              windowsScript: buildWindowsReadFileScript(filePath, {
+                offset: Math.max(0, Math.floor(offset)),
+                maxBytes: Math.floor(maxBytes),
+                withSize: true,
+              }),
+            }
+          : {}),
         timeoutMs: TRANSCRIPT_READ_TIMEOUT_MS,
         // Above what `head -c` can return: the capture sink appends a
         // truncation marker when it hits its cap, and that marker would land

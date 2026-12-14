@@ -328,7 +328,7 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
           });
           return;
         }
-        await spawner.execHostTunnels.ensureReady(execHost);
+        await spawner.prepareExecHost(execHostId);
       }
     } catch (err) {
       const mapped = execHostHttpError(err);

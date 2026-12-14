@@ -56,6 +56,7 @@ describe('builtinExecHost', () => {
     expect(h).toEqual({
       id: BUILTIN_EXEC_HOST_ID,
       kind: 'local',
+      os: 'posix',
       ssh: null,
       paths: null,
       dirs: {
@@ -80,6 +81,14 @@ describe('builtinExecHost', () => {
     expect(hookUrlFor(h)).toBe('http://127.0.0.1:8787');
     expect(mcpEndpointFor(h)).toEqual({ host: '127.0.0.1', port: 8788 });
     expect(sessionRuntimeFor(h).mcpRuntimeDir).toBe('/tmp/swarm-os');
+  });
+
+  it('os: windows only for the ssh built-in host of a Windows host; user hosts are posix', () => {
+    expect(builtinExecHost(cfg({ hostOs: 'windows' } as never)).os).toBe('posix');
+    expect(
+      builtinExecHost(cfg({ agentTransport: 'ssh', sshTarget: 'me@h', hostOs: 'windows' } as never)).os,
+    ).toBe('windows');
+    expect(builtinExecHost(cfg({ agentTransport: 'ssh', sshTarget: 'me@h' } as never)).os).toBe('posix');
   });
 
   it('ssh: endpoint + both path roots, mapped exactly like the old bundle', () => {
