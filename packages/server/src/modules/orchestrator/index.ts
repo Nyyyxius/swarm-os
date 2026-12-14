@@ -1058,7 +1058,8 @@ export class Orchestrator {
     });
     // The team stores an alias (`opus`); the lead EXECS its newest member, and
     // the session row records the concrete id (docs/model-aliases.md).
-    const leadModel = provider.resolveModel?.(resolved.model) ?? resolved.model;
+    const leadModel =
+      provider.resolveModel?.(resolved.model, this._execHosts.get(leadHostId) ?? null) ?? resolved.model;
     // Pre-build the preamble so the agent has the team-comms instructions
     // baked into its initial prompt. We use the orchestrator-level
     // `leadPreamble` as the optional override layered atop the default.
@@ -1579,6 +1580,12 @@ export class Orchestrator {
     // model used to run `gemini -m claude-opus-…`, a spawn that fails inside
     // the agent's own PTY with a vendor error message while the UI reports
     // `running`. Same rule, same helper, as `POST /orchestrators`.
+    // The host the worker will run on (resolved again, identically, below):
+    // its provider's default model and alias resolution may depend on it.
+    const workerDefaultsHost =
+      this._execHosts.get(
+        spec.existingId != null ? (spec.execHost ?? BUILTIN_EXEC_HOST_ID) : this.resolveExecHostId(spec.execHost),
+      ) ?? null;
     const resolved = resolveAgentDefaults({
       provider,
       layers: [
@@ -1600,10 +1607,7 @@ export class Orchestrator {
       fallbackProvider: this.defaultProvider,
       context: { channel: 'addWorker', orchId: this.id, worker: spec.name },
       // The worker's OWN host — its provider's default model may depend on it.
-      host:
-        this._execHosts.get(
-          spec.existingId != null ? (spec.execHost ?? BUILTIN_EXEC_HOST_ID) : this.resolveExecHostId(spec.execHost),
-        ) ?? null,
+      host: workerDefaultsHost,
     });
     // A NEW worker execs the newest member of its alias' family; a resumed one
     // (`existingId`) keeps the model its row recorded — same agent, same model,
@@ -1611,7 +1615,7 @@ export class Orchestrator {
     const model =
       spec.existingId != null
         ? resolved.model
-        : (provider.resolveModel?.(resolved.model) ?? resolved.model);
+        : (provider.resolveModel?.(resolved.model, workerDefaultsHost) ?? resolved.model);
     const effort = resolved.effort;
     const permissionMode = resolved.permissionMode;
     // Phase 8: reuse the persisted id when resuming so the row + log path

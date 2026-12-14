@@ -54,6 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of `npm`.
 - The deploy kit is fetched from the public repository without a token.
 - Internal plans, phase reports and design history moved to `docs/internal/`.
+- codex family aliases `astra`, `sol`, `luna` and `terra`: like claude's
+  `opus` / `sonnet`, each runs the newest version of that line the account
+  offers on the agent's machine (`docs/model-aliases.md`).
 
 ### Fixed
 

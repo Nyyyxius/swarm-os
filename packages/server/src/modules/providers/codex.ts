@@ -67,7 +67,12 @@ import {
   SESSION_EXEC_MODE,
 } from './session-config.js';
 import type { ModelCatalogue } from './catalogue.js';
-import { BUILTIN_PROVIDER_DEFAULT_MODELS } from './ids.js';
+import {
+  BUILTIN_PROVIDER_DEFAULT_MODELS,
+  CODEX_MODEL_FAMILIES,
+  newestCodexMember,
+  parseCodexModelAlias,
+} from './ids.js';
 import { probeCliBinary } from './probe.js';
 import type {
   AgentProvider,
@@ -339,12 +344,61 @@ export class CodexProvider implements AgentProvider {
   }
 
   models(): readonly ProviderModel[] {
-    return this._catalogue?.models('codex', CODEX_MODELS) ?? CODEX_MODELS;
+    const concrete = this._catalogue?.models('codex', CODEX_MODELS) ?? CODEX_MODELS;
+    return [...this._aliasEntries(this._liveIds(null)), ...concrete];
   }
 
   /** The codex list of THAT host's CLI cache (exec hosts §4.6), pins as the fallback. */
   modelsOn(host: ExecHost): readonly ProviderModel[] {
-    return this._catalogue?.modelsOnHost('codex', host, CODEX_MODELS) ?? CODEX_MODELS;
+    const concrete = this._catalogue?.modelsOnHost('codex', host, CODEX_MODELS) ?? CODEX_MODELS;
+    return [...this._aliasEntries(this._liveIds(host)), ...concrete];
+  }
+
+  /**
+   * Family alias → newest member the account on the agent's host lists
+   * (docs/model-aliases.md, "codex"): `astra` → `gpt-6.3-astra` today, the
+   * next astra the day the account offers it. A concrete id comes back
+   * unchanged. The codex CLI does not know these aliases, so an alias with no
+   * listed member (cold or missing cache) falls back to the provider default
+   * on that host rather than being exec'd as-is.
+   */
+  resolveModel(model: string, host?: ExecHost | null): string {
+    const family = parseCodexModelAlias(model);
+    if (!family) return model;
+    const target = newestCodexMember(this._liveIds(host ?? null), family);
+    const resolved = target ?? (host ? this.defaultModelOn(host) : this.defaults().model);
+    log.info({
+      event: 'model.alias_resolved',
+      provider: 'codex',
+      alias: model,
+      model: resolved,
+      host: host?.id ?? null,
+      source: target ? 'catalogue' : 'default',
+    });
+    return resolved;
+  }
+
+  /**
+   * The ids the account LISTS (its CLI cache), never the pins: an alias must
+   * resolve to something the account accepts.
+   */
+  private _liveIds(host: ExecHost | null): string[] {
+    const live = host
+      ? this._catalogue?.modelsOnHost('codex', host, [])
+      : this._catalogue?.models('codex', []);
+    return (live ?? []).map((m) => m.value);
+  }
+
+  /** One entry per family the account lists, labelled with what it resolves to now. */
+  private _aliasEntries(ids: readonly string[]): ProviderModel[] {
+    const out: ProviderModel[] = [];
+    for (const family of CODEX_MODEL_FAMILIES) {
+      const target = newestCodexMember(ids, family);
+      if (!target) continue;
+      const name = family.charAt(0).toUpperCase() + family.slice(1);
+      out.push({ value: family, label: `${name} — latest (${target})` });
+    }
+    return out;
   }
 
   defaultModelOn(host: ExecHost): string {

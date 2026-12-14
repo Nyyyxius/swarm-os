@@ -450,8 +450,11 @@ export interface AgentProvider {
    * (docs/model-aliases.md). A family alias (`opus`, `sonnet[1m]`, …) becomes
    * the newest concrete member; anything else comes back unchanged. Optional:
    * an adapter without aliases is the identity. Must not throw.
+   *
+   * `host` is the exec host the agent will run on, for an adapter whose list
+   * depends on the machine (codex resolves against that host's CLI cache).
    */
-  resolveModel?(model: string): string;
+  resolveModel?(model: string, host?: ExecHost | null): string;
 
   /** PHASE A — see `SessionConfigRequest`. Must not throw. */
   prepareSessionConfig(req: SessionConfigRequest): SessionConfigResult;

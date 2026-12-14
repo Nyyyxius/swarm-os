@@ -24,7 +24,7 @@ import type { TaskboardStore } from '../taskboard/store.js';
 import type { GraphStore } from '../codegraph/store.js';
 import type { SkillsSubsystem } from '../skills/index.js';
 import { withModule } from '../../logger.js';
-import { claudeFamilyOf } from '../providers/ids.js';
+import { claudeFamilyOf, codexFamilyOf } from '../providers/ids.js';
 
 const log = withModule('mcp.tool');
 
@@ -606,7 +606,7 @@ export function registerTeamCommsTools(
     {
       title: 'Spawn a new worker session (lead-only)',
       description:
-        "Lead-only. Spawns a new PTY worker agent with its own team-comms MCP. Returns the new session metadata. cwd defaults to the lead's cwd; provider/model/effort/permissionMode default to the team's defaults. For claude, prefer the family aliases `opus` / `sonnet` / `fable` / `haiku` (optionally `opus[1m]`): they always run the newest release of that family, and a concrete id such as `claude-sonnet-4-6` is upgraded to its family's newest anyway. `provider` selects which CLI the worker runs (see GET /providers) — that is how a mixed team is built, e.g. a claude lead with gemini workers. `exec_host` names the machine the worker runs on: omitted = your own machine; otherwise one of the ids `team.whoami` returns in `spawnable_exec_hosts` (hosts the operator allow-listed for this team or its role) — any other is refused with PERMISSION_DENIED. Use it to send heavy work to a less loaded machine; a `cwd` is resolved on that machine's workspace.",
+        "Lead-only. Spawns a new PTY worker agent with its own team-comms MCP. Returns the new session metadata. cwd defaults to the lead's cwd; provider/model/effort/permissionMode default to the team's defaults. For claude, prefer the family aliases `opus` / `sonnet` / `fable` / `haiku` (optionally `opus[1m]`): they always run the newest release of that family, and a concrete id such as `claude-sonnet-4-6` is upgraded to its family's newest anyway. For codex, the same with `astra` / `sol` / `luna` / `terra` (newest `gpt-<version>-<family>` the account on the worker's machine offers; `gpt-6-astra` is upgraded too). `provider` selects which CLI the worker runs (see GET /providers) — that is how a mixed team is built, e.g. a claude lead with gemini workers. `exec_host` names the machine the worker runs on: omitted = your own machine; otherwise one of the ids `team.whoami` returns in `spawnable_exec_hosts` (hosts the operator allow-listed for this team or its role) — any other is refused with PERMISSION_DENIED. Use it to send heavy work to a less loaded machine; a `cwd` is resolved on that machine's workspace.",
       inputSchema: {
         name: z.string(),
         role: z.string(),
@@ -798,10 +798,10 @@ export function registerTeamCommsTools(
       // are upgraded; variants, other vendors and aliases pass through.
       let model = a.model;
       const workerProvider = a.provider ?? ctx.orchestrator.defaultProvider;
-      if (model != null && workerProvider === 'claude') {
-        const alias = claudeFamilyOf(model);
+      if (model != null && (workerProvider === 'claude' || workerProvider === 'codex')) {
+        const alias = workerProvider === 'claude' ? claudeFamilyOf(model) : codexFamilyOf(model);
         if (alias !== null) {
-          log.info({ event: 'model.alias_normalized', requested: model, alias });
+          log.info({ event: 'model.alias_normalized', provider: workerProvider, requested: model, alias });
           model = alias;
         }
       }
