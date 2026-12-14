@@ -20,6 +20,7 @@ import { FakeAgentProcess } from './agent-process.js';
 import { FakeProvider } from '../providers/fake.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import type { Config } from '../../config.js';
+import type { ExecHost } from '../exec-hosts/index.js';
 
 /**
  * Monitoring, Lot 6 (docs/monitoring-agents.md) — context usage of a codex
@@ -259,7 +260,7 @@ describe('rollout listers', () => {
 
   it('shells out to a bounded find over ssh and parses `%T@\\t<path>`', async () => {
     const calls: string[][] = [];
-    const lister = createSshRolloutLister({ agentTransport: 'ssh' } as Config, {
+    const lister = createSshRolloutLister({ id: 'builtin', kind: 'ssh' } as unknown as ExecHost, {
       hostExec: async (_c, input) => {
         calls.push(input.argv);
         return {
@@ -290,7 +291,7 @@ describe('rollout listers', () => {
     // Losing the mtimes costs nothing once a thread-id is known: an exact
     // filename match needs no ordering at all.
     let call = 0;
-    const lister = createSshRolloutLister({ agentTransport: 'ssh' } as Config, {
+    const lister = createSshRolloutLister({ id: 'builtin', kind: 'ssh' } as unknown as ExecHost, {
       hostExec: async () => {
         call++;
         return call === 1
@@ -304,7 +305,7 @@ describe('rollout listers', () => {
   });
 
   it('answers an empty list — never throws — when the host is unreachable', async () => {
-    const lister = createSshRolloutLister({ agentTransport: 'ssh' } as Config, {
+    const lister = createSshRolloutLister({ id: 'builtin', kind: 'ssh' } as unknown as ExecHost, {
       hostExec: async () => {
         throw new Error('host-exec requires the ssh agent transport');
       },

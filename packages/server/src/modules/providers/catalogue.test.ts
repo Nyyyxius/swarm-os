@@ -476,6 +476,21 @@ describe('deriveCodexCatalogue', () => {
     expect(deriveCodexCatalogue(CODEX_CACHE_FIXTURE)!.familyDefault).toBe('gpt-5.5');
   });
 
+  it('falls back to the CLI\'s first listed model once the account no longer lists the pinned family', () => {
+    // A ChatGPT account whose lineup moved past gpt-5.x: the floor `gpt-5.5`
+    // would be refused ("model is not supported"), so the account's own top
+    // entry wins — never a hidden one.
+    const raw = {
+      models: [
+        { slug: 'gpt-reserve', visibility: 'hide', priority: 0 },
+        { slug: 'gpt-6-sol', display_name: 'GPT-6 Sol', visibility: 'list', priority: 8 },
+        { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3 Astra', visibility: 'list', priority: 1 },
+        { slug: 'gpt-5.6-luna', display_name: 'GPT-5.6 Luna', visibility: 'list', priority: 12 },
+      ],
+    };
+    expect(deriveCodexCatalogue(raw)!.familyDefault).toBe('gpt-6.3-astra');
+  });
+
   it('answers null on junk rather than throwing', () => {
     for (const junk of [null, 42, {}, { models: 'nope' }, { models: [] }]) {
       expect(deriveCodexCatalogue(junk)).toBeNull();
@@ -517,7 +532,13 @@ describe('deriveCodexCatalogue', () => {
       readFileImpl,
       hostExec,
       env: {},
-      config: { agentTransport: 'ssh', hostCodexDir: '/home/host/.codex' } as Config,
+      // With a target: the read goes through the built-in exec host, which
+      // refuses to exist without one (exec hosts Lot 1).
+      config: {
+        agentTransport: 'ssh',
+        sshTarget: 'ubuntu@host',
+        hostCodexDir: '/home/host/.codex',
+      } as Config,
     });
     await cat.resolve(1_000);
     expect(hostExec).toHaveBeenCalledTimes(1);

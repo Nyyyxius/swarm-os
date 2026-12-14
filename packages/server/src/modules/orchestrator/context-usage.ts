@@ -69,7 +69,7 @@
 
 import * as fs from 'node:fs';
 import { withModule } from '../../logger.js';
-import type { Config } from '../../config.js';
+import type { ExecHost } from '../exec-hosts/index.js';
 import { shellQuote } from './agent-process.js';
 import { hostExec as nodeHostExec } from './ssh-exec.js';
 import { buildWindowsReadFileScript } from './host-shell.js';
@@ -641,13 +641,20 @@ export function createLocalTailReader(
 
 /** Narrow shape of `ssh-exec.hostExec` this module needs (mirrors `CatalogueHostExec`). */
 export type TailHostExec = (
-  config: Config,
+  host: ExecHost,
   input: { argv: string[]; windowsScript?: string; timeoutMs?: number; maxOutputBytes?: number },
 ) => Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }>;
 
 /**
  * SSH transport: the transcript lives in the HOST's namespace, so the read has
  * to happen over there — same pattern as `providers/catalogue.ts#readCodexCache`.
+ *
+ * Bound to ONE exec host — the host the session runs on (the orchestrator picks
+ * the reader per session, docs/internal/plans/plan_exec_hosts.md §4.6). It must
+ * stay an SSH read even for a remote host whose runtime dirs are on a mounted
+ * export: claude's `projects/` in the per-session config dir is a SYMLINK into
+ * the host's own `~/.claude`, so the transcript lives in the host's home, not on
+ * the export.
  *
  * `maxOutputBytes` is deliberately larger than what `tail -c` can return: the
  * capture sink appends a `[output truncated at N bytes]` marker when it hits the
@@ -657,15 +664,15 @@ export type TailHostExec = (
  * reader must be a value-returning function under every configuration.
  */
 export function createSshTailReader(
-  config: Config,
+  host: ExecHost,
   deps: { hostExec?: TailHostExec } = {},
 ): TranscriptTailReader {
   const exec = deps.hostExec ?? nodeHostExec;
   return async (filePath, maxBytes) => {
     try {
-      const res = await exec(config, {
+      const res = await exec(host, {
         argv: ['tail', '-c', String(maxBytes), filePath],
-        ...(config.hostOs === 'windows'
+        ...(host.os === 'windows'
           ? { windowsScript: buildWindowsReadFileScript(filePath, { tailBytes: maxBytes }) }
           : {}),
         timeoutMs: TRANSCRIPT_READ_TIMEOUT_MS,
@@ -782,7 +789,7 @@ export function createLocalRangeReader(
  *     inference from a short read.
  */
 export function createSshRangeReader(
-  config: Config,
+  host: ExecHost,
   deps: { hostExec?: TailHostExec } = {},
 ): TranscriptRangeReader {
   const exec = deps.hostExec ?? nodeHostExec;
@@ -793,9 +800,9 @@ export function createSshRangeReader(
       `test -f ${quoted} || exit 3; wc -c < ${quoted}; ` +
       `tail -c +${from} ${quoted} | head -c ${Math.floor(maxBytes)}`;
     try {
-      const res = await exec(config, {
+      const res = await exec(host, {
         argv: ['sh', '-c', script],
-        ...(config.hostOs === 'windows'
+        ...(host.os === 'windows'
           ? {
               windowsScript: buildWindowsReadFileScript(filePath, {
                 offset: Math.max(0, Math.floor(offset)),

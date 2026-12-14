@@ -31,6 +31,7 @@ import { useNow } from '../../lib/useNow';
 import { formatUptime, formatClockShort } from '../../lib/format';
 import { AppearanceSection } from './AppearanceSection';
 import { MaintenanceSection } from './MaintenanceSection';
+import { ExecHostsSection } from './ExecHostsSection';
 import { OpenRouterKeySection } from './OpenRouterKeySection';
 import { UpdateSection } from './UpdateSection';
 import { type ShellMode } from '../../hooks/useShellMode';
@@ -249,6 +250,10 @@ export default function SettingsDrawer({
 
           {/* ── MAINTENANCE ─────────────────────────────── */}
           <MaintenanceSection />
+
+          {/* ── HOSTS ───────────────────────────────────── */}
+          {/* Exec hosts, read-only — hidden when only the built-in host exists. */}
+          <ExecHostsSection />
 
           {/* ── EVENTS ──────────────────────────────────── */}
           <div className="drawer-section">

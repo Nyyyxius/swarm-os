@@ -8,6 +8,7 @@ import {
   projectScopeId,
   pluginScopeId,
   WORKSPACE_ROOT_SCOPE_ID,
+  touchesExcludedRoot,
 } from './discovery.js';
 import { hasCodeFiles, sourceFingerprint } from './scan.js';
 
@@ -85,6 +86,29 @@ describe('scan (C3 gate + fingerprint)', () => {
 });
 
 describe('discoverScopes', () => {
+  it('gives no scope to a tree that is, is under, or contains an exec host mount (plan §4.2)', () => {
+    write(path.join(workspaceRoot, 'app', 'index.ts'), 'export const a = 1;');
+    write(path.join(workspaceRoot, 'hosts', 'exec-1', 'workspace', 'repo', 'main.ts'), 'x');
+    const scopes = discoverScopes({
+      workspaceRoot,
+      dataDir,
+      pluginStore: null,
+      excludedRoots: [path.join(workspaceRoot, 'hosts', 'exec-1')],
+    });
+    const ids = scopes.map((s) => s.id);
+    expect(ids).toContain(projectScopeId('app'));
+    expect(ids).not.toContain(projectScopeId('hosts'));
+    // The root scope still excludes every top-level dir by name.
+    expect(scopes.find((s) => s.id === WORKSPACE_ROOT_SCOPE_ID)?.extraExcludes).toContain('hosts');
+    // A workspace root itself under a mount: nothing at all.
+    expect(
+      discoverScopes({ workspaceRoot, dataDir, pluginStore: null, excludedRoots: [workspaceRoot] }),
+    ).toEqual([]);
+    expect(touchesExcludedRoot('/a/b', ['/a/b/c'])).toBe(true);
+    expect(touchesExcludedRoot('/a/b/c/d', ['/a/b/c'])).toBe(true);
+    expect(touchesExcludedRoot('/a/bc', ['/a/b'])).toBe(false);
+  });
+
   it('discovers the workspace root + code subdirs, gates docs-only', () => {
     write(path.join(workspaceRoot, 'app', 'index.ts'), 'export const a = 1;');
     write(path.join(workspaceRoot, 'storyforge', 'main.py'), 'def x(): pass');

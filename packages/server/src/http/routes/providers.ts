@@ -23,6 +23,7 @@ import type { Spawner } from '../../modules/spawner/index.js';
 import type { Config } from '../../config.js';
 import { AVAILABILITY_COLD_WAIT_MS } from '../../modules/providers/availability.js';
 import { MODEL_CATALOGUE_COLD_WAIT_MS } from '../../modules/providers/catalogue.js';
+import { BUILTIN_EXEC_HOST_ID, isRemoteExecHost } from '../../modules/exec-hosts/index.js';
 
 /** One entry of the `providers` array. Mirrored by the web client in Lot 3. */
 export interface ProviderInfoPayload {
@@ -65,7 +66,19 @@ export interface ProviderInfoPayload {
 export function createProvidersRouter(spawner: Spawner, config: Config): Router {
   const router = Router();
 
-  router.get('/providers', async (_req: Request, res: Response) => {
+  router.get('/providers', async (req: Request, res: Response) => {
+    // `?execHost=<id>` — availability and catalogue AS SEEN FROM that exec
+    // host (plan_exec_hosts §4.6): a CLI installed here says nothing about
+    // another machine. Absent ⇒ the built-in host, i.e. the historical answer.
+    const rawHost = req.query.execHost;
+    const execHostId =
+      typeof rawHost === 'string' && rawHost.length > 0 ? rawHost : BUILTIN_EXEC_HOST_ID;
+    const host = spawner.execHosts.get(execHostId);
+    if (!host) {
+      res.status(404).json({ error: `unknown exec host '${execHostId}'`, code: 'UNKNOWN_EXEC_HOST' });
+      return;
+    }
+    const remote = isRemoteExecHost(host) ? host : null;
     // One shared deadline for the whole set: a cold call costs at most
     // AVAILABILITY_COLD_WAIT_MS regardless of how many adapters are
     // registered. Anything still probing comes back as "not available yet"
@@ -79,8 +92,11 @@ export function createProvidersRouter(spawner: Spawner, config: Config): Router 
     // has not landed — this await only decides whether the FIRST caller after a
     // boot sees live data or waits one poll for it.
     const [availability] = await Promise.all([
-      spawner.providerAvailability.resolveAll(AVAILABILITY_COLD_WAIT_MS),
+      spawner.providerAvailabilityFor(execHostId).resolveAll(AVAILABILITY_COLD_WAIT_MS),
       spawner.modelCatalogue?.resolve(MODEL_CATALOGUE_COLD_WAIT_MS) ?? Promise.resolve(),
+      remote
+        ? (spawner.modelCatalogue?.resolveHost(remote, MODEL_CATALOGUE_COLD_WAIT_MS) ?? Promise.resolve())
+        : Promise.resolve(),
     ]);
     const types = new Map(spawner.providerRegistry.types().map((t) => [t.id, t]));
 
@@ -95,7 +111,10 @@ export function createProvidersRouter(spawner: Spawner, config: Config): Router 
           binary: p.binary,
           builtin: types.get(p.id)?.builtin ?? false,
           available: state?.available ?? false,
-          models: p.models().map((m) => ({ value: m.value, label: m.label })),
+          models: (remote && p.modelsOn ? p.modelsOn(remote) : p.models()).map((m) => ({
+            value: m.value,
+            label: m.label,
+          })),
           capabilities: {
             effort: p.capabilities.effort,
             permissionModes: [...p.capabilities.permissionModes],
@@ -112,7 +131,7 @@ export function createProvidersRouter(spawner: Spawner, config: Config): Router 
             httpMcp: p.capabilities.httpMcp,
           },
           defaults: {
-            model: defaults.model,
+            model: remote && p.defaultModelOn ? p.defaultModelOn(remote) : defaults.model,
             effort: defaults.effort,
             permissionMode: defaults.permissionMode,
           },
@@ -149,6 +168,8 @@ export function createProvidersRouter(spawner: Spawner, config: Config): Router 
        * (and vice-versa).
        */
       transport: config.agentTransport,
+      /** The exec host this answer is about (`?execHost=`, default `builtin`). */
+      execHost: execHostId,
       providers,
     });
   });

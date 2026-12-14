@@ -331,6 +331,11 @@ n'as pas à t'en souvenir. L'overlay monte le répertoire de la clé
 sur un répertoire qui ne contient que la clé swarm-os : s'il n'est pas défini,
 l'overlay retombe sur ton `~/.ssh` entier.
 
+Le transport vaut pour toute l'instance. Pour ne faire tourner que
+**certaines** équipes, certains rôles ou certains workers sur une autre machine
+— plus de CPU ou de RAM — et garder le reste ici, déclare-la comme hôte
+d'exécution : [exec-hosts.fr.md](exec-hosts.fr.md).
+
 ---
 
 ## 4. Installer — l'assistant guidé
@@ -635,6 +640,9 @@ tourné. La procédure est dans
 - **Tout répond 503 juste après une mise à jour** — c'est le boot gate :
   l'auto-resume rejoue les équipes et les routes métier l'attendent. `/health` et
   `/info` restent verts ; le panneau propose CHECK AGAIN.
+- **Un hôte de `exec-hosts.json` apparaît `down` / un spawn dessus reçoit
+  `HOST_UNAVAILABLE`** — voir le tableau de dépannage de
+  [exec-hosts.fr.md](exec-hosts.fr.md#8-dépannage).
 - **Logs** — `docker compose -f examples/docker-compose.dist.yml logs -f`.
 
-Voir aussi : [usage.fr.md](usage.fr.md).
+Voir aussi : [usage.fr.md](usage.fr.md) · [exec-hosts.fr.md](exec-hosts.fr.md).

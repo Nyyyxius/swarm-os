@@ -68,7 +68,8 @@ vi.mock('../orchestrator/agent-process.js', async (importOriginal) => {
   };
 });
 
-import { Session, type SessionSshTransport } from '../orchestrator/session.js';
+import { Session } from '../orchestrator/session.js';
+import { builtinExecHost, type ExecHost } from '../exec-hosts/index.js';
 import {
   CodexProvider,
   CODEX_EFFORT_MAP,
@@ -130,8 +131,11 @@ function codexProvider(opts: { hostCodexDir?: string | null } = {}): CodexProvid
   return new CodexProvider(host ? ({ hostCodexDir: host } as Config) : undefined);
 }
 
-function sshBundle(): SessionSshTransport {
-  return {
+function sshBundle(): ExecHost {
+  // The pre-exec-hosts `SessionSshTransport` bundle, field for field, as the
+  // built-in ssh exec host it became (same names: they were Config's).
+  return builtinExecHost({
+    agentTransport: 'ssh',
     sshTarget: 'ubuntu@host.docker.internal',
     sshKey: '/keys/id_ed25519',
     sshPort: 2222,
@@ -142,7 +146,7 @@ function sshBundle(): SessionSshTransport {
     hostClaudeDir: HOST_CLAUDE_DIR,
     workspaceRoot,
     hostWorkspaceRoot: HOST_WORKSPACE_ROOT,
-  };
+  } as unknown as Config);
 }
 
 beforeEach(() => {
@@ -216,7 +220,7 @@ function makeSession(opts: MakeOpts = {}): Session {
     hookToken: opts.hooks === false ? undefined : 'hook-token-xyz',
     mainHttpPort: opts.hooks === false ? undefined : 8787,
     runtimeRoot: 'runtimeRoot' in opts ? opts.runtimeRoot : claudeRuntimeDir,
-    sshTransport: opts.ssh ? sshBundle() : null,
+    execHost: opts.ssh ? sshBundle() : null,
   });
   openSessions.push(s);
   return s;

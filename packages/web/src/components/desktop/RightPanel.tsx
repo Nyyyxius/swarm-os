@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { ICON } from './icons';
 import ConfigTab, { type ConfigTabCron, type ConfigTabTeam } from './ConfigTab';
+import { HostBadge } from '../ExecHostFields';
 import Composer, { type ComposerAudience, type ComposerMode } from './Composer';
 import ConfirmModal, { type ConfirmModalVariant } from './ConfirmModal';
 import ConsoleOverlay from './ConsoleOverlay';
@@ -63,6 +64,8 @@ export interface RightPanelAgent {
    * CLI you are looking at changes how you read the console.
    */
   provider?: string;
+  /** Exec host of THIS agent (`SessionView.execHost`), absent on `builtin`. */
+  execHost?: string;
 }
 
 /** Forme partielle d'un team (orchestrator) attendue. */
@@ -391,6 +394,8 @@ export default function RightPanel({
               {team.provider && team.provider !== selected.provider ? ' ·MIXED' : ''}
             </span>
           )}
+          {/* Exec host chip — only for an agent that is not on `builtin`. */}
+          <HostBadge execHost={selected.execHost} />
           {hasDiscord && (
             <span className="discord-chip" title={team.discordWebhook ?? ''}>◇ DISCORD</span>
           )}

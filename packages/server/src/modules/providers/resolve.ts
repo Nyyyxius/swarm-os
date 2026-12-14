@@ -43,6 +43,7 @@
 import { withModule } from '../../logger.js';
 import type { EffortLevel, PermissionMode } from '../../config.js';
 import type { AgentProvider } from './types.js';
+import type { ExecHost } from '../exec-hosts/index.js';
 
 const log = withModule('providers');
 
@@ -90,6 +91,13 @@ export interface ResolveAgentDefaultsRequest {
   fallbackProvider: string;
   /** Extra fields merged into the coercion log line (orch id, session id, …). */
   context?: Record<string, unknown>;
+  /**
+   * The exec host the session will run on. Only the provider's OWN default
+   * model depends on it (`AgentProvider.defaultModelOn`: codex lists what the
+   * account logged in THERE accepts); a model named by a layer is kept as is.
+   * Omitted ⇒ the built-in host's default.
+   */
+  host?: ExecHost | null;
 }
 
 /** A value counts as "named" only when it is a non-empty string. */
@@ -188,7 +196,9 @@ export function resolveAgentDefaults(req: ResolveAgentDefaultsRequest): Resolved
   }
 
   return {
-    model: model?.value ?? own.model,
+    model:
+      model?.value ??
+      (req.host && provider.defaultModelOn ? provider.defaultModelOn(req.host) : own.model),
     effort: effort?.value ?? own.effort,
     permissionMode,
     modelFrom: model?.source ?? PROVIDER_DEFAULT_SOURCE,

@@ -32,10 +32,12 @@ import type { PluginToolRegistry } from './mcp-registry.js';
 import type { PluginHttpRegistry } from './http-registry.js';
 import type { ConnectorRegistry } from './connector-registry.js';
 import {
+  AGENT_ASSETS_SUBDIR,
   agentAssetsBasePath,
   copyAgentAssets,
   removeAgentAssets,
 } from './agent-assets.js';
+import { BUILTIN_EXEC_HOST_ID, isRemoteExecHost } from '../exec-hosts/index.js';
 import type { Spawner } from '../spawner/index.js';
 import type { RoleStore } from '../roles/index.js';
 import type { SettingsStore } from '../settings/index.js';
@@ -417,6 +419,10 @@ export class PluginHost {
         crons: this.crons,
         scheduleTimezone: this.config?.scheduleTimezone,
         agentAssetsBasePath: assetsBasePath,
+        agentAssetsBasePathFor:
+          this.config && manifest.agentAssets
+            ? (hostId: string) => this.agentAssetsPathOnHost(name, manifest, hostId)
+            : null,
       },
       name,
       disposables,
@@ -534,15 +540,62 @@ export class PluginHost {
     if (!this.config) return;
     if (!manifest.agentAssets || !grantedCaps.includes('agent-assets')) {
       // No (longer any) assets — clean up a prior copy.
-      removeAgentAssets(this.config, name);
+      this.removeAllAgentAssets(name);
       return;
     }
-    copyAgentAssets(
-      this.config,
-      path.join(this.pluginsDir, name),
-      name,
-      manifest.agentAssets.dir,
-    );
+    for (const cfg of [this.config, ...this.remoteAssetConfigs()]) {
+      copyAgentAssets(cfg, path.join(this.pluginsDir, name), name, manifest.agentAssets.dir);
+    }
+  }
+
+  /**
+   * The asset configs of the user-defined exec hosts that are usable RIGHT NOW
+   * (docs/internal/plans/plan_exec_hosts.md §4.2): their agents cannot see the
+   * server's workspace, so they get their own copy under `<mount>/workspace`.
+   * A host that is not `ok` is skipped — the fail-fast guard, never a write
+   * blocking on a dead mount. Best-effort like the rest of the asset sync.
+   */
+  private remoteAssetConfigs(): Array<NonNullable<typeof this.config>> {
+    const cfg = this.config;
+    const registry = this.spawner?.execHosts;
+    if (!cfg || !registry) return [];
+    const out: Array<NonNullable<typeof this.config>> = [];
+    for (const host of registry.listRemote()) {
+      try {
+        registry.assertUsable(host);
+      } catch {
+        continue;
+      }
+      out.push({ ...cfg, workspaceRoot: host.paths.workspaceRoot });
+    }
+    return out;
+  }
+
+  /**
+   * `api.agentAssets.basePathFor` — the path the agents of `hostId` resolve
+   * (plan_exec_hosts §4.2). A remote host that was not usable when the plugin
+   * was enabled never got its copy: it is staged here, now that the host is
+   * (the guard runs first; a host that is not usable throws instead of
+   * touching its mount).
+   */
+  private agentAssetsPathOnHost(name: string, manifest: PluginManifest, hostId: string): string {
+    const cfg = this.config;
+    if (!cfg || !manifest.agentAssets) throw new Error(`plugin '${name}' declares no agentAssets.dir`);
+    const registry = this.spawner?.execHosts;
+    const host = registry?.get(hostId) ?? (hostId === BUILTIN_EXEC_HOST_ID ? null : undefined);
+    if (host === undefined) throw new Error(`unknown exec host '${hostId}'`);
+    if (host === null || !isRemoteExecHost(host)) return agentAssetsBasePath(cfg, name);
+    registry?.assertUsable(host);
+    const hostCfg = { ...cfg, workspaceRoot: host.paths.workspaceRoot };
+    if (!fs.existsSync(path.join(host.paths.workspaceRoot, AGENT_ASSETS_SUBDIR, name))) {
+      copyAgentAssets(hostCfg, path.join(this.pluginsDir, name), name, manifest.agentAssets.dir);
+    }
+    return agentAssetsBasePath(cfg, name, host);
+  }
+
+  private removeAllAgentAssets(name: string): void {
+    if (!this.config) return;
+    for (const cfg of [this.config, ...this.remoteAssetConfigs()]) removeAgentAssets(cfg, name);
   }
 
   /**
@@ -609,7 +662,7 @@ export class PluginHost {
       const inst = this.active.get(name);
       if (inst) await this.deactivateInstance(name, inst);
       // Remove copied agentAssets from the workspace.
-      if (this.config) removeAgentAssets(this.config, name);
+      this.removeAllAgentAssets(name);
       this.store.patch(name, { enabled: 0, quarantined_until: null, last_error: null });
       this.crashedNames.delete(name);
       this.crashWindows.delete(name);
@@ -697,7 +750,7 @@ export class PluginHost {
     return this.locks.run(name, async () => {
       const inst = this.active.get(name);
       if (inst) await this.deactivateInstance(name, inst);
-      if (this.config) removeAgentAssets(this.config, name);
+      this.removeAllAgentAssets(name);
       const dir = path.join(this.pluginsDir, name);
       try {
         fs.rmSync(dir, { recursive: true, force: true });
@@ -743,7 +796,7 @@ export class PluginHost {
       if (wasActive) {
         const inst = this.active.get(name);
         if (inst) await this.deactivateInstance(name, inst);
-        if (this.config) removeAgentAssets(this.config, name);
+        this.removeAllAgentAssets(name);
       }
 
       // 2. Swap the code into place (same-device rename, EXDEV → copy fallback).

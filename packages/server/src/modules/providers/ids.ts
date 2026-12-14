@@ -141,3 +141,57 @@ export function claudeFamilyOf(model: string): string | null {
   if (!m?.[1]) return null;
   return `${m[1].toLowerCase()}${m[4] ? '[1m]' : ''}`;
 }
+
+// ---------------------------------------------------------------------------
+// codex family aliases (docs/model-aliases.md, "codex")
+// ---------------------------------------------------------------------------
+
+/**
+ * The OpenAI lines a codex model value may name instead of a concrete id:
+ * `astra` → the newest `gpt-<version>-astra` the account lists, and so on.
+ * Unlike claude's, these are NOT understood by the codex CLI — an alias is
+ * always resolved server-side, against the codex cache of the host the agent
+ * runs on (`CodexProvider.resolveModel`).
+ */
+export const CODEX_MODEL_FAMILIES = ['astra', 'sol', 'luna', 'terra'] as const;
+
+export type CodexModelFamily = (typeof CODEX_MODEL_FAMILIES)[number];
+
+const CODEX_ALIAS_RE = /^(astra|sol|luna|terra)$/i;
+
+/** `astra`, `Sol`, … → the family; anything else (a concrete id) → `null`. */
+export function parseCodexModelAlias(model: string): CodexModelFamily | null {
+  const m = CODEX_ALIAS_RE.exec(model.trim());
+  return m?.[1] ? (m[1].toLowerCase() as CodexModelFamily) : null;
+}
+
+const CONCRETE_CODEX_RE = /^gpt-(\d+)(?:\.(\d+))?-(astra|sol|luna|terra)$/i;
+
+/**
+ * The family of a concrete codex id — `gpt-6-astra` → `astra`,
+ * `gpt-6.1-terra` → `terra` — or `null` for anything else (an alias, a plain
+ * `gpt-5.5`, another suffix such as `-codex` or `-mini`). Anchored at both ends.
+ */
+export function codexFamilyOf(model: string): CodexModelFamily | null {
+  const m = CONCRETE_CODEX_RE.exec(model.trim());
+  return m?.[3] ? (m[3].toLowerCase() as CodexModelFamily) : null;
+}
+
+/**
+ * Newest member of `family` among `ids` by VERSION (`gpt-6.3-astra` beats
+ * `gpt-6-astra` and `gpt-5.6-astra`): the codex cache carries no dates, and its
+ * `priority` ranks products, not releases. `null` when no id belongs to it.
+ */
+export function newestCodexMember(ids: readonly string[], family: CodexModelFamily): string | null {
+  let best: { id: string; major: number; minor: number } | null = null;
+  for (const id of ids) {
+    const m = CONCRETE_CODEX_RE.exec(id);
+    if (!m || m[3]?.toLowerCase() !== family) continue;
+    const major = Number(m[1]);
+    const minor = m[2] !== undefined ? Number(m[2]) : 0;
+    if (!best || major > best.major || (major === best.major && minor > best.minor)) {
+      best = { id, major, minor };
+    }
+  }
+  return best?.id ?? null;
+}

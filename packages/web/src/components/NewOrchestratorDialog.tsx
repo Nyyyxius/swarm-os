@@ -2,6 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiErrorMessage, type OrchestratorView, type RoleView } from '../api/client';
 import { useRoles } from '../hooks/useRoles';
 import { useProviders } from '../hooks/useProviders';
+import { useExecHosts } from '../hooks/useExecHosts';
+import { hasRemoteHosts, resolveHostId } from '../lib/execHosts';
+import { ExecHostAllowPicker, ExecHostSelect } from './ExecHostFields';
 import { RoleDialog } from './RoleDialog';
 import {
   ModelSelect,
@@ -53,6 +56,8 @@ interface Props {
       model?: string;
       effort?: string;
       permissionMode?: string;
+      execHost?: string;
+      execHostAllow?: string[];
     };
   }) => Promise<OrchestratorView>;
 }
@@ -61,14 +66,30 @@ const CREATE_ROLE_SENTINEL = '__create_new__';
 
 export function NewOrchestratorDialog({ open, onClose, onCreate }: Props) {
   const { roles, create: createRole } = useRoles();
+  const { hosts, refresh: refreshHosts } = useExecHosts();
+  // Exec host of the team: `''` = the role's default (else builtin), the
+  // server's own body > role > builtin rule. `null` allow-list = the role's.
+  const [execHost, setExecHost] = useState('');
+  const [execHostAllow, setExecHostAllow] = useState<string[] | null>(null);
+  const [selectedRoleId, setSelectedRoleId] = useState<string>('');
+  const selectedRole: RoleView | null = useMemo(
+    () => (selectedRoleId ? roles.find((r) => r.id === selectedRoleId) ?? null : null),
+    [selectedRoleId, roles],
+  );
+  // Provider availability is asked of the host the lead will ACTUALLY run on.
+  const effectiveHost = resolveHostId(execHost, selectedRole?.defaultExecHost);
+  // A team on a remote host works in THAT host's workspace: `/workspace/…` here
+  // would be read as `<its workspace>/workspace/…` and refused.
+  const remoteHost = effectiveHost !== 'builtin' ? hosts.find((h) => h.id === effectiveHost) : undefined;
+  const remoteCwdRoot = remoteHost?.hostRoot ? `${remoteHost.hostRoot}/workspace` : null;
+  const showHosts = hasRemoteHosts(hosts);
   const {
     providers,
     defaultProvider: serverDefaultProvider,
     transport,
     refresh: refreshProviders,
-  } = useProviders();
+  } = useProviders(effectiveHost);
   const [name, setName] = useState('');
-  const [selectedRoleId, setSelectedRoleId] = useState<string>('');
   const [role, setRole] = useState('');
   // Default to `/` — a valid value so the form isn't disabled at boot when
   // name + prompt are filled. Spec §3 / §10.
@@ -102,11 +123,6 @@ export function NewOrchestratorDialog({ open, onClose, onCreate }: Props) {
     const first = roles[0];
     if (first) setSelectedRoleId(first.id);
   }, [roles, selectedRoleId]);
-
-  const selectedRole: RoleView | null = useMemo(
-    () => (selectedRoleId ? roles.find((r) => r.id === selectedRoleId) ?? null : null),
-    [selectedRoleId, roles],
-  );
 
   // Auto-fill from role: always overwrite the technical defaults
   // (model/effort/permission) AND the prompt/preamble — so switching role
@@ -180,6 +196,11 @@ export function NewOrchestratorDialog({ open, onClose, onCreate }: Props) {
   }, [open, refreshProviders]);
 
   useEffect(() => {
+    if (!open) return;
+    void refreshHosts();
+  }, [open, refreshHosts]);
+
+  useEffect(() => {
     if (!open || provider || !serverDefaultProvider) return;
     setProvider(serverDefaultProvider);
   }, [open, provider, serverDefaultProvider]);
@@ -216,6 +237,8 @@ export function NewOrchestratorDialog({ open, onClose, onCreate }: Props) {
     setModel('');
     setEffort('xhigh');
     setPerm('bypassPermissions');
+    setExecHost('');
+    setExecHostAllow(null);
     setError(null);
     setSubmitting(false);
     promptEditedRef.current = false;
@@ -265,6 +288,9 @@ export function NewOrchestratorDialog({ open, onClose, onCreate }: Props) {
           ...(effectiveModel ? { model: effectiveModel } : {}),
           effort: effectiveEffort,
           permissionMode: effectivePerm,
+          // Omitted when untouched, so the role's host and list still apply.
+          ...(execHost ? { execHost } : {}),
+          ...(execHostAllow ? { execHostAllow } : {}),
         },
       });
       onClose();
@@ -334,10 +360,12 @@ export function NewOrchestratorDialog({ open, onClose, onCreate }: Props) {
               id="orch-cwd"
               value={cwd}
               onChange={(e) => setCwd(e.target.value)}
-              placeholder="/workspace/path"
+              placeholder={remoteCwdRoot ? 'my-repo' : '/workspace/path'}
             />
             <div className="field-help">
-              workspace-relative path the lead will operate from
+              {remoteCwdRoot
+                ? `on host ${effectiveHost}: relative to its workspace (${remoteCwdRoot}); the directory must exist there`
+                : 'workspace-relative path the lead will operate from'}
             </div>
           </div>
 
@@ -369,6 +397,41 @@ export function NewOrchestratorDialog({ open, onClose, onCreate }: Props) {
             />
           </div>
 
+          {/* HOST — only on an instance that declares remote exec hosts.
+              Picking one re-asks GET /providers about THAT machine, so the
+              provider list below shows what is installed where the lead runs. */}
+          {showHosts && (
+            <div className="field-row">
+              <div className="field">
+                <label htmlFor="orch-host">HOST</label>
+                <ExecHostSelect
+                  id="orch-host"
+                  value={execHost}
+                  hosts={hosts}
+                  onChange={setExecHost}
+                  inheritLabel={
+                    selectedRole?.defaultExecHost
+                      ? `(role default · ${selectedRole.defaultExecHost})`
+                      : '(role default · builtin)'
+                  }
+                />
+                <div className="field-help">where the lead and its workers run</div>
+              </div>
+              <div className="field">
+                <label>
+                  SPAWN HOSTS{' '}
+                  <span style={{ color: 'var(--text-mute)' }}>{'// lead may also spawn on'}</span>
+                </label>
+                <ExecHostAllowPicker
+                  value={execHostAllow}
+                  hosts={hosts}
+                  onChange={setExecHostAllow}
+                  inheritLabel="role's"
+                />
+              </div>
+            </div>
+          )}
+
           {/* PROVIDER first: MODEL, EFFORT and PERMISSION are all derived
               from it. Unavailable adapters stay listed and disabled with their
               reason, so the operator learns WHY codex or gemini cannot be
@@ -386,7 +449,13 @@ export function NewOrchestratorDialog({ open, onClose, onCreate }: Props) {
                 {selectedProvider
                   ? `${selectedProvider.binary}${
                       selectedProvider.version ? ` · ${selectedProvider.version}` : ''
-                    }${transport ? ` · transport ${transport}` : ''}`
+                    }${
+                      effectiveHost !== 'builtin'
+                        ? ` · host ${effectiveHost}`
+                        : transport
+                          ? ` · transport ${transport}`
+                          : ''
+                    }`
                   : 'agent CLI driving this team'}
               </div>
             </div>
@@ -404,8 +473,10 @@ export function NewOrchestratorDialog({ open, onClose, onCreate }: Props) {
             </div>
           </div>
 
-          {unavailableNote(selectedProvider, transport) && (
-            <div className="field-warn">⚠ {unavailableNote(selectedProvider, transport)}</div>
+          {unavailableNote(selectedProvider, transport, effectiveHost) && (
+            <div className="field-warn">
+              ⚠ {unavailableNote(selectedProvider, transport, effectiveHost)}
+            </div>
           )}
           {notificationNote(selectedProvider) && (
             <div className="field-help">{notificationNote(selectedProvider)}</div>

@@ -18,6 +18,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-14
+
+### Added
+
+- Execution hosts: run chosen teams, roles or workers on other machines over
+  SSH while the server stays put. Hosts are declared in
+  `<dataDir>/exec-hosts.json` (reloaded without restart), each exporting one
+  directory over NFS to the server and reached through one supervised SSH
+  master carrying the MCP and hook tunnels. Per-host hook token, mandatory
+  `nosymfollow,nodev,nosuid` mount, lead spawn allow-list (a lead sees its
+  options in `team.whoami` and passes `exec_host` to `team.spawn_worker`), per-host provider
+  availability and health check (`GET /exec-hosts`,
+  `POST /exec-hosts/:id/check`, `GET /providers?execHost=`), `maxAgents` cap,
+  in-place resume after a link loss with orphan cleanup. opencode is not
+  supported on remote hosts. Guide: `docs/deploy/exec-hosts.en.md`.
+- codex family aliases `astra`, `sol`, `luna` and `terra`: like claude's
+  `opus` / `sonnet`, each runs the newest version of that line the account
+  offers on the agent's machine (`docs/model-aliases.md`).
+- Remote exec hosts and the `ssh` transport to a Windows host share one host
+  model: the built-in host carries `SWARM_OS_HOST_OS`; user-defined hosts are
+  always POSIX.
+
+### Fixed
+
+- codex: the default model no longer falls back to `gpt-5.5` once the
+  logged-in ChatGPT account stops listing the `gpt-5.x` line (the worker
+  died on "model is not supported"); it takes the CLI's own first listed
+  model instead.
+
 ## [0.12.0] - 2026-12-09
 
 ### Added
@@ -259,7 +288,8 @@ First versioned release: the MVP plus everything built on it until then.
 - Third-party deployment kit: `install.sh`, `.env`-driven compose file,
   bilingual install and usage guides, and image publishing to GHCR.
 
-[Unreleased]: https://github.com/Nyyyxius/swarm-os/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/Nyyyxius/swarm-os/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/Nyyyxius/swarm-os/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/Nyyyxius/swarm-os/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/Nyyyxius/swarm-os/compare/v0.10.4...v0.11.0
 [0.10.4]: https://github.com/Nyyyxius/swarm-os/compare/v0.10.3...v0.10.4

@@ -1,0 +1,246 @@
+# transport=local
+## session S0 status=running error=
+configDir=<TMP>/data/.claude-runtime/sessions/<S0>
+## session S1 status=running error=
+configDir=<TMP>/data/.codex-runtime/sessions/<S1>
+## session S2 status=running error=
+configDir=<TMP>/data/.claude-runtime/gemini-sessions/<S2>
+## session S3 status=running error=
+configDir=<TMP>/data/.claude-runtime/opencode/<S3>
+## spawn #0 file=claude cwd=<TMP>/workspace/proj
+argv: --model
+argv: claude-opus-4-8
+argv: --effort
+argv: high
+argv: --permission-mode
+argv: bypassPermissions
+argv: --append-system-prompt
+argv: <PREAMBLE>
+argv: --mcp-config=<TMP>/tmp-swarm-os/orch-00000000-0000-4000-8000-000000000001/session-<S0>/mcp.json
+argv: --strict-mcp-config
+argv: --
+argv: LEAD TASK
+env: CLAUDE_CONFIG_DIR=<TMP>/data/.claude-runtime/sessions/<S0>
+env: SWARM_OS_OPENROUTER_API_KEY=sk-or-freeze-placeholder
+## spawn #1 file=codex cwd=<TMP>/workspace/proj
+argv: --no-alt-screen
+argv: -C
+argv: <TMP>/workspace/proj
+argv: -m
+argv: gpt-5.5
+argv: -c
+argv: model_reasoning_effort=xhigh
+argv: --dangerously-bypass-approvals-and-sandbox
+argv: --
+argv: CODEX TASK
+env: CODEX_HOME=<TMP>/data/.codex-runtime/sessions/<S1>
+env: SWARM_OS_OPENROUTER_API_KEY=sk-or-freeze-placeholder
+## spawn #2 file=gemini cwd=<TMP>/workspace/proj
+argv: -m
+argv: gemini-2.5-pro
+argv: --yolo
+argv: --
+argv: GEMINI TASK
+env: GEMINI_CLI_HOME=<TMP>/data/.claude-runtime/gemini-sessions/<S2>
+env: SWARM_OS_OPENROUTER_API_KEY=sk-or-freeze-placeholder
+## spawn #3 file=opencode cwd=<TMP>/workspace/proj
+argv: --auto
+argv: --port
+argv: 47100
+argv: --hostname
+argv: 127.0.0.1
+argv: --model
+argv: openrouter/qwen/qwen3-coder
+argv: --prompt
+argv: OPENCODE TASK
+env: OPENCODE_CONFIG_CONTENT={"$schema":"https://opencode.ai/config.json","model":"openrouter/qwen/qwen3-coder","instructions":["<TMP>/data/.claude-runtime/opencode/<S3>/SWARM_ROLE.md"],"permission":"allow","mcp":{"team":{"type":"remote","url":"http://127.0.0.1:8788/mcp/00000000-0000-4000-8000-000000000001/<SECRET3>","enabled":true,"timeout":8000}}}
+env: OPENCODE_DISABLE_AUTOUPDATE=1
+env: OPENCODE_SERVER_PASSWORD=<HEX32>
+env: OPENCODE_SERVER_USERNAME=swarm
+env: SWARM_OS_OPENROUTER_API_KEY=sk-or-freeze-placeholder
+env: TERM=xterm-256color
+## config dir S0
+.claude.json (600)
+{
+  "hasCompletedOnboarding": true,
+  "bypassPermissionsModeAccepted": true,
+  "projects": {
+    "<TMP>/workspace/proj": {
+      "hasTrustDialogAccepted": true,
+      "hasCompletedProjectOnboarding": true,
+      "hasClaudeMdExternalIncludesApproved": true,
+      "allowedTools": [],
+      "mcpContextUris": [],
+      "mcpServers": {},
+      "enabledMcpjsonServers": [],
+      "disabledMcpjsonServers": []
+    }
+  }
+}
+<<EOF
+settings.json (600)
+{
+  "skipDangerousModePermissionPrompt": true,
+  "tui": "default",
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "payload=$(cat); msg=$(printf '%s' \"$payload\" | python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.stdin.read()))' 2>/dev/null) || msg=$(printf '\"%s\"' \"$(printf '%s' \"$payload\" | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g; s/\\n/\\\\n/g')\"); body=$(printf '{\"orch_id\":\"%s\",\"session_id\":\"%s\",\"kind\":\"session.waiting\",\"message\":%s}' '00000000-0000-4000-8000-000000000001' '<S0>' \"$msg\"); curl -s -X POST -H 'Content-Type: application/json' -H 'Authorization: Bearer hook-token-xyz' -d \"$body\" 'http://127.0.0.1:8787/hooks/notification' >/dev/null 2>&1 || true"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "payload=$(cat); msg=$(printf '%s' \"$payload\" | python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.stdin.read()))' 2>/dev/null) || msg=$(printf '\"%s\"' \"$(printf '%s' \"$payload\" | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g; s/\\n/\\\\n/g')\"); body=$(printf '{\"orch_id\":\"%s\",\"session_id\":\"%s\",\"kind\":\"session.transcript\",\"message\":%s}' '00000000-0000-4000-8000-000000000001' '<S0>' \"$msg\"); curl -sS -m 5 -o /dev/null -X POST -H 'Content-Type: application/json' -H 'Authorization: Bearer hook-token-xyz' -d \"$body\" 'http://127.0.0.1:8787/hooks/notification' >/dev/null 2>&1 || true"
+          }
+        ]
+      }
+    ]
+  }
+}
+<<EOF
+## config dir S1
+AGENTS.md (600)
+<PREAMBLE>
+
+<<EOF
+config.toml (600)
+# swarm-os — per-session codex config (CODEX_HOME=<TMP>/data/.codex-runtime/sessions/<S1>).
+#
+# Generated at session start and deleted with the session: codex keeps
+# per-session SQLite state in CODEX_HOME, and sharing it between sessions
+# would corrupt it. Only the entries in CODEX_SHARED_ENTRIES are
+# symlinked back to the operator's real ~/.codex.
+#
+# Deliberately absent:
+#   [hooks]                 — codex has no `Notification` event, and
+#                             config-declared hooks never run unattended
+#                             (they wait for an interactive review and
+#                             make the TUI print a warning banner).
+#   model / model_reasoning_effort
+#                           — they travel on the argv (`-m`, and
+#                             `-c model_reasoning_effort=…`): phase A is
+#                             not given either of them.
+#   model_instructions_file — it REPLACES the base Codex instructions, so
+#                             the agent loses its tool protocol. The role
+#                             preamble lives in AGENTS.md instead.
+
+# Fires once per completed turn with the JSON payload as argv[1].
+notify = ["<TMP>/data/.codex-runtime/sessions/<S1>/notify.sh"]
+
+# Pre-accept the trust dialog for the agent's cwd. Without this entry the
+# TUI blocks on "Do you trust the contents of this directory?" and emits
+# nothing further — the PTY looks busy forever. The key must be the exact
+# absolute path passed to `-C`, as the AGENT resolves it.
+[projects."<TMP>/workspace/proj"]
+trust_level = "trusted"
+
+# ---- swarm-os: team-comms MCP (written at spawn, removed at exit) ----
+[mcp_servers.team-comms]
+url = "http://127.0.0.1:8788/mcp/00000000-0000-4000-8000-000000000001/<SECRET1>"
+startup_timeout_sec = 30
+
+<<EOF
+notify.sh (700)
+#!/bin/sh
+# swarm-os per-session codex `notify` program — generated, do not edit.
+#
+# codex invokes:  notify.sh '{"type":"agent-turn-complete",…}'
+# i.e. the payload is argv[1] and stdin is EMPTY (spike S1 check 5). The
+# shared POST pipeline below reads the payload from stdin (that is how
+# Claude Code and gemini deliver it), so we pipe argv[1] into it unchanged.
+#
+# The only payload type codex emits is `agent-turn-complete` — "the turn
+# ended, the agent is now waiting" — which is exactly the edge
+# /hooks/notification records as `kind: session.waiting`.
+printf '%s' "${1-}" | {
+payload=$(cat); msg=$(printf '%s' "$payload" | python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.stdin.read()))' 2>/dev/null) || msg=$(printf '"%s"' "$(printf '%s' "$payload" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\n/\\n/g')"); body=$(printf '{"orch_id":"%s","session_id":"%s","kind":"session.waiting","message":%s}' '00000000-0000-4000-8000-000000000001' '<S1>' "$msg"); curl -s -X POST -H 'Content-Type: application/json' -H 'Authorization: Bearer hook-token-xyz' -d "$body" 'http://127.0.0.1:8787/hooks/notification' >/dev/null 2>&1 || true
+}
+
+<<EOF
+## config dir S2
+.gemini/
+.gemini/GEMINI.md (600)
+<PREAMBLE>
+
+<<EOF
+.gemini/projects.json (600)
+{
+  "projects": {}
+}
+
+<<EOF
+.gemini/settings.json (600)
+{
+  "security": {
+    "auth": {
+      "selectedType": "gemini-api-key"
+    }
+  },
+  "general": {
+    "enableAutoUpdate": false,
+    "enableAutoUpdateNotification": false
+  },
+  "ui": {
+    "showHomeDirectoryWarning": false
+  },
+  "hooks": {
+    "AfterAgent": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "payload=$(cat); msg=$(printf '%s' \"$payload\" | python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.stdin.read()))' 2>/dev/null) || msg=$(printf '\"%s\"' \"$(printf '%s' \"$payload\" | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g; s/\\n/\\\\n/g')\"); body=$(printf '{\"orch_id\":\"%s\",\"session_id\":\"%s\",\"kind\":\"session.waiting\",\"message\":%s}' '00000000-0000-4000-8000-000000000001' '<S2>' \"$msg\"); curl -s -X POST -H 'Content-Type: application/json' -H 'Authorization: Bearer hook-token-xyz' -d \"$body\" 'http://127.0.0.1:8787/hooks/notification' >/dev/null 2>&1 || true"
+          }
+        ]
+      }
+    ]
+  },
+  "mcpServers": {
+    "team-comms": {
+      "httpUrl": "http://127.0.0.1:8788/mcp/00000000-0000-4000-8000-000000000001/<SECRET2>",
+      "trust": true,
+      "timeout": 30000
+    }
+  }
+}
+
+<<EOF
+.gemini/trustedFolders.json (600)
+{
+  "<TMP>/workspace/proj": "TRUST_FOLDER"
+}
+
+<<EOF
+## config dir S3
+cache/
+config/
+data/
+state/
+SWARM_ROLE.md (600)
+<PREAMBLE>
+<<EOF
+## mcp runtime dir
+orch-00000000-0000-4000-8000-000000000001/
+orch-00000000-0000-4000-8000-000000000001/session-<S0>/
+orch-00000000-0000-4000-8000-000000000001/session-<S0>/mcp.json (600)
+{
+  "mcpServers": {
+    "team-comms": {
+      "type": "http",
+      "url": "http://127.0.0.1:8788/mcp/00000000-0000-4000-8000-000000000001/<SECRET0>"
+    }
+  }
+}
+
+<<EOF

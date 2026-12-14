@@ -13,13 +13,25 @@ import {
 import { eventBus } from '../../events.js';
 import { withModule } from '../../logger.js';
 import type { EffortLevel, PermissionMode } from '../../config.js';
-import { toHostPath as toHostPathHelper } from './path-translate.js';
+import {
+  BUILTIN_EXEC_HOST_ID,
+  isRemoteExecHost,
+  isSshExecHost,
+  pathMapperFor,
+  sshEndpointOf,
+  type ExecHost,
+} from '../exec-hosts/index.js';
+import {
+  buildMuxClientArgs,
+  remotePidFile,
+  SESSION_MARKER_ENV,
+} from '../exec-hosts/ssh.js';
 import { sessionDirFor } from './mcp-config.js';
+import { replaceRegularFileSync } from '../exec-hosts/safe-fs.js';
 import {
   buildWindowsAgentLauncher,
   powershellFileCommand,
   WINDOWS_LINK_MANIFEST,
-  type HostOs,
 } from './host-shell.js';
 import {
   ContextUsageTracker,
@@ -42,7 +54,6 @@ import { CodexRolloutSource, createLocalRolloutLister } from './context-usage-co
 import { OpencodeControlPlaneSource } from './context-usage-opencode.js';
 import { CLAUDE_PROVIDER } from '../providers/claude.js';
 import {
-  IDENTITY_PATH_MAPPER,
   type AgentPathMapper,
   type AgentProvider,
   type ContextResetCommand,
@@ -56,38 +67,6 @@ import {
  * module's historical public surface.
  */
 export { buildClaudeArgs } from '../providers/claude.js';
-
-/**
- * SSH transport bundle passed to a Session. When set, the session opens
- * `ssh -tt <sshTarget>` and runs the host's claude binary instead of the
- * container's. See `SshAgentProcess` for the runtime semantics.
- *
- * `hostDataDir` is needed for two things: (1) translating
- * `<claudeRuntimeDir>/sessions/<id>/` (a container path) into a host path for
- * `CLAUDE_CONFIG_DIR`; (2) same for the per-session `--mcp-config=<path>`.
- * `hostClaudeDir` is where the per-session symlinks point (the host's real
- * `~/.claude/.credentials.json`, etc.).
- */
-export interface SessionSshTransport {
-  sshTarget: string;
-  sshKey: string;
-  sshPort: number;
-  /** Container's `dataDir` (e.g. `/data`) — used for the path-translate. */
-  dataDir: string;
-  /** Host-side path matching `dataDir`. */
-  hostDataDir: string;
-  /** Host-side `~/.claude` path the symlinks point at. */
-  hostClaudeDir: string;
-  /** Container's `workspaceRoot` (e.g. `/workspace`). */
-  workspaceRoot: string;
-  /** Host-side path matching `workspaceRoot`. */
-  hostWorkspaceRoot: string;
-  /**
-   * What parses the remote command on the host (`host-shell.ts`). Absent ⇒
-   * `posix`, the historical `bash -lc` transport.
-   */
-  hostOs?: HostOs;
-}
 
 const log = withModule('session');
 
@@ -103,6 +82,13 @@ const RING_BUFFER_LINES = 200;
 const SECRET_ENV_FILENAME = '.swarm-agent-env';
 /** Windows host: the PowerShell launcher the remote command runs (`host-shell.ts`). */
 const WINDOWS_LAUNCHER_FILENAME = 'launch.ps1';
+
+/**
+ * ssh's own failure exit code (connection lost, master gone, auth failure) —
+ * a remote command's code is passed through, so 255 from `ssh` means "the
+ * transport failed", not "the agent exited 255" (plan §4.7).
+ */
+const SSH_TRANSPORT_EXIT_CODE = 255;
 
 /**
  * update_system D.5 — backoff used when one PTY injector finds the other one
@@ -469,13 +455,50 @@ export interface SessionInit {
    */
   siblingSource?: string | null;
   /**
-   * SSH transport bundle. When provided, the session spawns `claude` on the
-   * remote host via `ssh -tt` instead of locally via `node-pty`. Required
-   * paths inside the session (CLAUDE_CONFIG_DIR, --mcp-config, symlink
-   * targets) are translated to host paths via this bundle. When omitted,
-   * the session uses the local `PtyAgentProcess` (default).
+   * The exec host this agent runs on (docs/internal/plans/plan_exec_hosts.md).
+   * Replaces the old `sshTransport` bundle: everything per-session that used to
+   * come from the GLOBAL transport now comes from here —
+   *
+   *   - `kind: 'ssh'` ⇒ the agent is spawned with `ssh -tt` on `host.ssh`
+   *     (`SshAgentProcess`); `local` (or absent) ⇒ `PtyAgentProcess`;
+   *   - the container → agent path mapper (`pathMapperFor`);
+   *   - the host-side state dirs and gemini auth type handed to the adapter.
+   *
+   * The runtime roots (`runtimeRoot`, `mcpRuntimeDir`, `sourceDir`,
+   * `siblingSource`) and the callback endpoints (`hookUrl`, `mcpHost`,
+   * `mcpPort`) stay separate fields: the Orchestrator fills them FROM this host
+   * (`Orchestrator._transportFor`), and unit tests set them directly.
+   *
+   * Absent / `null` = a local agent with the adapters' construction-time host
+   * dirs — exactly what a Session built without a transport always was.
    */
-  sshTransport?: SessionSshTransport | null;
+  execHost?: ExecHost | null;
+  /**
+   * User-defined exec hosts only (plan §4.2, §4.7) — the host-health hooks a
+   * remote session needs and a built-in one never calls:
+   *
+   *  - `mayTouchMount()`: the fail-fast guard, consulted before the exit path
+   *    deletes files under the host's mount (env file, mcp.json). `false` ⇒ the
+   *    files are left for the next spawn of the same id to overwrite, rather
+   *    than blocking the event loop ~15 s on a dead soft-NFS export;
+   *  - `onTransportLost()`: called synchronously when the agent's ssh exits 255
+   *    without a stop request — BEFORE that cleanup — so the host is marked
+   *    `down` first and the guard above already says no;
+   *  - `masterGeneration`: the generation of the host's ssh master when this
+   *    session was spawned (`HostTunnels.masterGeneration`), so an exit 255
+   *    can be told apart from a crash even if the master was replaced since;
+   *  - `onStoppedExit(sessionId)`: called once the agent's ssh client exited
+   *    on a REQUESTED stop (status `killed`). The ssh client dying only hangs
+   *    up the remote PTY: an agent that ignores SIGHUP/SIGTERM survives it on
+   *    the host, so the Orchestrator schedules the orphan kill (§4.7). Must
+   *    not block — the exit path calls it synchronously.
+   */
+  hostHooks?: {
+    mayTouchMount(): boolean;
+    onTransportLost(): void;
+    masterGeneration?: number;
+    onStoppedExit?(sessionId: string): void;
+  } | null;
   /**
    * Monitoring (docs/monitoring-agents.md, Lot 2) — TTL, model limit resolver
    * and bounded tail reader for the context-usage tracker. Built by
@@ -599,6 +622,12 @@ export interface SessionView {
   stopReason: string | null;
   logPath: string;
   lastActivityAt: string;
+  /**
+   * Exec host this agent runs on (docs/internal/plans/plan_exec_hosts.md).
+   * ABSENT for the built-in host — additive to the letter, and persisted as
+   * NULL, which is what every pre-existing row means.
+   */
+  execHost?: string;
   // sessionSecret intentionally NOT included
 
   // --- Monitoring (docs/monitoring-agents.md) ----------------------------
@@ -718,14 +747,19 @@ export class Session extends EventEmitter {
    * url and a control-plane password.
    */
   private _remoteEnvFile: string | null = null;
-  private readonly sshTransport: SessionSshTransport | null;
+  /** See `SessionInit.execHost`. `null` = local, with the adapters' own host dirs. */
+  private readonly execHost: ExecHost | null;
+  /** See `SessionInit.hostHooks`. `null` for every built-in / local session. */
+  private readonly _hostHooks: NonNullable<SessionInit['hostHooks']> | null;
+  /** Set by `prepareForProcessShutdown`. */
+  private _processShutdown = false;
   /**
    * Adapter that knows how to configure, launch and talk to this agent's CLI.
    * Everything claude-specific used to be inlined here; it now lives behind
    * this object (`modules/providers/`).
    */
   private readonly provider: AgentProvider;
-  /** Container → agent path translation, built once from `sshTransport`. */
+  /** Container → agent path translation, built once from `execHost`. */
   private readonly _paths: AgentPathMapper;
   /**
    * Monitoring — context-usage wiring and the ONE tracker it builds.
@@ -963,11 +997,12 @@ export class Session extends EventEmitter {
     this._reportedCostUsd =
       typeof costSeed === 'number' && Number.isFinite(costSeed) && costSeed > 0 ? costSeed : 0;
     this.mcpRuntimeDir = init.mcpRuntimeDir;
-    this.sshTransport = init.sshTransport ?? null;
+    this.execHost = init.execHost ?? null;
+    this._hostHooks = isRemoteExecHost(this.execHost) ? (init.hostHooks ?? null) : null;
     // Pre-multi-provider callsites pass nothing and get the built-in claude
     // adapter — the exact code path that used to be hard-wired here.
     this.provider = init.provider ?? CLAUDE_PROVIDER;
-    this._paths = this._buildPathMapper();
+    this._paths = pathMapperFor(this.execHost);
     this._contextUsageWiring = init.contextUsage ?? null;
     this._onStateChange = init.onStateChange ?? null;
     this._onContextReset = init.onContextReset ?? null;
@@ -989,8 +1024,8 @@ export class Session extends EventEmitter {
       sessionId: this.id,
       orchestratorId: this.orchestratorId,
       cwd: this.cwd,
-      transport: this.sshTransport ? 'ssh' : 'local',
-      hostOs: this.sshTransport?.hostOs ?? 'posix',
+      transport: isSshExecHost(this.execHost) ? 'ssh' : 'local',
+      hostOs: this.execHost?.os ?? 'posix',
       paths: this._paths,
       preamble: init.preamble,
       hookToken: init.hookToken,
@@ -999,7 +1034,18 @@ export class Session extends EventEmitter {
       runtimeRoot: init.runtimeRoot,
       sourceDir: init.sourceDir,
       siblingSource: init.siblingSource,
-      hostSharedDir: this.sshTransport?.hostClaudeDir ?? null,
+      // claude's root travels only under ssh, as it always has: locally the
+      // adapter links from the runtime root, never from a host dir.
+      hostSharedDir: isSshExecHost(this.execHost) ? (this.execHost.dirs.claude ?? null) : null,
+      // The OTHER adapters' roots and gemini's auth type, from the session's
+      // host. Absent host ⇒ `undefined` ⇒ each adapter keeps the value it was
+      // constructed with (see `SessionConfigRequest.hostStateDirs`).
+      hostStateDirs: this.execHost?.dirs,
+      geminiAuthType: this.execHost ? this.execHost.geminiAuthType : undefined,
+      // User-defined hosts only, so the built-in host's files stay frozen:
+      // every hook curl gets `-m 5` (Lot 0: one hung for ever inside a dead
+      // tunnel), and the trust seed fetched from the host is forced onboarded.
+      ...(isRemoteExecHost(this.execHost) ? { hookMaxTimeSec: 5, forceOnboarded: true } : {}),
     });
     this._sessionConfigDir = prepared.configDir;
     this._sessionCleanupPaths = prepared.cleanupPaths;
@@ -1044,27 +1090,6 @@ export class Session extends EventEmitter {
    */
   get providerCapabilities(): ProviderCapabilities {
     return this.provider.capabilities;
-  }
-
-  /**
-   * Container path → agent-visible path. Identity in local transport; under
-   * SSH the agent runs in the host's namespace, so anything we hand it must
-   * already be translated. Two roots because `dataDir` and `workspaceRoot`
-   * are independent bind mounts.
-   */
-  private _buildPathMapper(): AgentPathMapper {
-    const t = this.sshTransport;
-    if (!t) return IDENTITY_PATH_MAPPER;
-    return {
-      data: (containerPath) =>
-        toHostPathHelper({ containerPath, dataDir: t.dataDir, hostDataDir: t.hostDataDir }),
-      workspace: (containerPath) =>
-        toHostPathHelper({
-          containerPath,
-          dataDir: t.workspaceRoot,
-          hostDataDir: t.hostWorkspaceRoot,
-        }),
-    };
   }
 
   // --- Public API --------------------------------------------------------
@@ -1214,7 +1239,7 @@ export class Session extends EventEmitter {
         // `SshAgentProcess` only sets up a REVERSE forward (`-R`, for MCP).
         // Reaching it needs `ssh -L` — the same gap as the `/event` consumer
         // (opencode.ts:868-871). No source, no tracker, `—`. Never an error.
-        if (this.sshTransport !== null) return null;
+        if (isSshExecHost(this.execHost)) return null;
         const provider = this.provider;
         if (typeof provider.controlPlane !== 'function') return null;
         const configDir = this._sessionConfigDir;
@@ -1262,6 +1287,20 @@ export class Session extends EventEmitter {
   setTranscriptPath(filePath: string): void {
     if (typeof filePath !== 'string' || filePath.trim().length === 0) return;
     if (this.provider.id !== 'claude') return;
+    // plan §4.5 — the server READS this path (locally, or over ssh on the
+    // session's host): a path outside this session's own transcript tree is
+    // refused, on every host. Otherwise an agent — or anything that holds the
+    // hook token — could make the server tail `/dev/zero` or another session's
+    // transcript.
+    if (!this.isExpectedTranscriptPath(filePath)) {
+      log.warn({
+        event: 'session.transcript_path_rejected',
+        sessionId: this.id,
+        // The path is agent-supplied: bounded in the log.
+        path: filePath.slice(0, 300),
+      });
+      return;
+    }
     const wiring = this._contextUsageWiring;
     if (wiring === null) return;
     if (this._contextUsage === null) {
@@ -1274,6 +1313,32 @@ export class Session extends EventEmitter {
       });
     }
     this._contextUsage.setTranscriptPath(filePath);
+  }
+
+  /**
+   * Is `filePath` inside this session's own claude transcript tree —
+   * `<agent-side CLAUDE_CONFIG_DIR>/projects/…` (plan §4.5)?
+   *
+   * Agent-side: the hook reports the path as the CLI sees it, i.e. through
+   * the path mapper (host-side under ssh). Lexical check on a normalised path
+   * with no `..` left: the transcript dir itself is a symlink into the host's
+   * shared `~/.claude/projects` (§4.3), so resolving links would make every
+   * legitimate path fail the test.
+   */
+  isExpectedTranscriptPath(filePath: string): boolean {
+    if (!path.posix.isAbsolute(filePath)) return false;
+    const configDir = this._sessionConfigDir;
+    // No per-session config dir = a session built without a hook token (unit
+    // tests, embedders): claude then writes under the account's own
+    // `~/.claude`, there is no session-specific tree to bound the path to,
+    // and no hook command of ours that could report it. Only on a REMOTE host
+    // is that refused outright: there every session has its dir by
+    // construction, and the account is not trusted.
+    if (configDir === null) return this._hostHooks === null;
+    const normalised = path.posix.normalize(filePath);
+    if (normalised.split('/').includes('..')) return false;
+    const root = path.posix.join(this._paths.data(configDir), 'projects') + '/';
+    return normalised.startsWith(root);
   }
 
   /**
@@ -1458,6 +1523,9 @@ export class Session extends EventEmitter {
       stopReason: this._stopReason,
       logPath: this.logPath,
       lastActivityAt: this._lastActivityAt,
+      ...(this.execHost && this.execHost.id !== BUILTIN_EXEC_HOST_ID
+        ? { execHost: this.execHost.id }
+        : {}),
       // Monitoring. `inboxCount` is NOT here: it belongs to the mailbox, and
       // `Orchestrator.toView()` decorates it on the way out.
       messagesProcessed: this._messagesProcessed,
@@ -2747,13 +2815,38 @@ export class Session extends EventEmitter {
           configDir: this._sessionConfigDir,
           mcpConfigPath: this.mcpConfigPath,
           paths: this._paths,
-          hostOs: this.sshTransport?.hostOs ?? 'posix',
+          hostOs: this.execHost?.os ?? 'posix',
         });
         // cwd is validated against workspaceRoot at API ingress (so always
         // starts with `<workspaceRoot>/` or equals it).
         const agentCwd = this._paths.workspace(this.cwd);
-        if (this.sshTransport && this.sshTransport.hostOs === 'windows') {
-          const t = this.sshTransport;
+        if (isRemoteExecHost(this.execHost)) {
+          // A USER-DEFINED host (plan §4.4, §4.7): a plain client of the host's
+          // explicit master — no `-R` (the master carries both forwards), a
+          // pid file for the orphan kill, and the per-session env marker every
+          // descendant inherits, which is what that kill matches on.
+          const host = this.execHost;
+          const envFile = this._writeSecretEnvFile(spawn.secretEnv);
+          agent = new SshAgentProcess({
+            sshTarget: host.ssh.target,
+            sshKey: host.ssh.keyPath,
+            sshPort: host.ssh.port,
+            sshPrefixArgs: buildMuxClientArgs(sshEndpointOf(host), { tty: true }),
+            remoteCwd: agentCwd,
+            remoteEnv: { ...spawn.env, [SESSION_MARKER_ENV]: this.id },
+            ...(envFile ? { remoteEnvFile: this._paths.data(envFile) } : {}),
+            remoteCommand: spawn.command,
+            args: spawn.args,
+            pidFile: remotePidFile(host.remote.hostRoot, this.id),
+            // Files written through the mount just now: recall the NFS
+            // delegations before an O_NONBLOCK reader (codex) meets them.
+            settlePaths: [
+              ...(this._sessionConfigDir ? [this._paths.data(this._sessionConfigDir)] : []),
+              ...(this.mcpConfigPath ? [this._paths.data(this.mcpConfigPath)] : []),
+            ],
+          });
+        } else if (isSshExecHost(this.execHost) && this.execHost.os === 'windows') {
+          const t = this.execHost.ssh;
           // Windows host: no bash on the other side. The whole launch — env,
           // secrets, cwd, the shared-state links the container cannot make
           // there, and the argv quoted for CommandLineToArgvW — goes into a
@@ -2773,26 +2866,26 @@ export class Session extends EventEmitter {
           );
           if (!launcher) throw new Error('could not write the Windows agent launcher');
           agent = new SshAgentProcess({
-            sshTarget: t.sshTarget,
-            sshKey: t.sshKey,
-            sshPort: t.sshPort,
+            sshTarget: t.target,
+            sshKey: t.keyPath,
+            sshPort: t.port,
             remoteCwd: agentCwd,
             remoteCommand: spawn.command,
             args: spawn.args,
             remoteCommandLine: powershellFileCommand(this._paths.data(launcher)),
             reverseTunnelPort: init.mcpPort > 0 ? init.mcpPort : 0,
           });
-        } else if (this.sshTransport) {
-          const t = this.sshTransport;
+        } else if (isSshExecHost(this.execHost)) {
+          const t = this.execHost.ssh;
           // `secretEnv` must NOT reach the remote command line: `ps` on the host
           // is world-readable. Write it to a 0600 file the remote shell sources
           // instead. Providers that declare no secret get `null` here and the
           // emitted command is byte for byte the historical one.
           const envFile = this._writeSecretEnvFile(spawn.secretEnv);
           agent = new SshAgentProcess({
-            sshTarget: t.sshTarget,
-            sshKey: t.sshKey,
-            sshPort: t.sshPort,
+            sshTarget: t.target,
+            sshKey: t.keyPath,
+            sshPort: t.port,
             remoteCwd: agentCwd,
             remoteEnv: spawn.env,
             ...(envFile ? { remoteEnvFile: this._paths.data(envFile) } : {}),
@@ -2896,6 +2989,24 @@ export class Session extends EventEmitter {
     this._endedAt = new Date().toISOString();
     if (this._status === 'killed') {
       // already known
+    } else if (
+      this._hostHooks !== null &&
+      !this._stopRequested &&
+      info.exitCode === SSH_TRANSPORT_EXIT_CODE
+    ) {
+      // plan §4.7 — ssh itself failed (exit 255: master gone, network loss),
+      // which says nothing about the AGENT: on the host it may well still be
+      // running. Not a crash. The host is marked down FIRST, so the cleanup
+      // below sees the guard closed and does not touch a possibly dead mount;
+      // the Orchestrator kills the orphans and resumes this session in place.
+      try {
+        this._hostHooks.onTransportLost();
+      } catch {
+        /* a health hook must never cost the exit path */
+      }
+      this._stopReason = 'transport-lost';
+      this._lastError = 'transport-lost: ssh exited 255 (link to the exec host lost)';
+      this._setStatus('interrupted');
     } else if (this._stopRequested) {
       // Stop was user-initiated. Whatever exit code came back, classify as
       // 'killed' (clean shutdown by orchestrator request) so downstream
@@ -2947,13 +3058,24 @@ export class Session extends EventEmitter {
     });
     // Phase 4: final, forced persistence write so endedAt/exitCode land.
     this._notifyState(true);
+    // plan §4.7 — a requested stop on a remote host: the remote agent may have
+    // survived its hung-up PTY. Hand it to the Orchestrator (async, delayed).
+    if (this._hostHooks !== null && this._stopRequested && this._status === 'killed') {
+      try {
+        this._hostHooks.onStoppedExit?.(this.id);
+      } catch {
+        /* a host hook must never cost the exit path */
+      }
+    }
     // Monitoring — the last read of this agent's transcript. The turns it
     // finished after the previous poll or boundary are still unbilled, and
     // nothing will ever read this file again: without this, every worker that
     // completes or is killed takes its final calls (and their tokens) with it.
     // Fire and forget; the token delta lands through `recordTokenUsage`, whose
     // write is not throttled any more now that `endedAt` is set.
-    void this.flushContextUsage();
+    // Not during a process shutdown: the read would go through an exec host's
+    // master that is being closed, and its result could not be persisted.
+    if (!this._processShutdown) void this.flushContextUsage();
     this.emit('exit', info);
     // Drop EventEmitter listeners — TerminalRoom registers `.once('exit')` so
     // this is mainly defensive against subscribers that might forget to
@@ -3079,23 +3201,9 @@ export class Session extends EventEmitter {
     try {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       // Replace rather than write through: a stale symlink at this path would
-      // send the secrets wherever it points.
-      try {
-        fs.rmSync(file, { force: true });
-      } catch {
-        /* nothing to remove */
-      }
-      const fd = fs.openSync(file, 'w', 0o600);
-      try {
-        fs.writeSync(fd, contents);
-      } finally {
-        fs.closeSync(fd);
-      }
-      try {
-        fs.chmodSync(file, 0o600);
-      } catch {
-        /* best-effort */
-      }
+      // send the secrets wherever it points, and on a remote host's export a
+      // FIFO planted here would hang a plain `open('w')` forever (`safe-fs.ts`).
+      replaceRegularFileSync(file, contents, 0o600);
       this._remoteEnvFile = file;
       log.info({
         event: okEvent,
@@ -3126,6 +3234,7 @@ export class Session extends EventEmitter {
   private _cleanupRemoteEnvFile(): void {
     const file = this._remoteEnvFile;
     if (!file) return;
+    if (!this._mayTouchMount('secret_env')) return;
     this._remoteEnvFile = null;
     try {
       fs.rmSync(file, { force: true });
@@ -3156,6 +3265,7 @@ export class Session extends EventEmitter {
    * it, and a second call is a no-op for the adapters.
    */
   private _cleanupMcpConfig(): void {
+    if (!this._mayTouchMount('mcp_config')) return;
     this.provider.removeMcpConfig({
       runtimeDir: this.mcpRuntimeDir,
       orchestratorId: this.orchestratorId,
@@ -3179,6 +3289,7 @@ export class Session extends EventEmitter {
    */
   private _cleanupSessionConfig(): void {
     if (this._sessionCleanupPaths.length === 0) return;
+    if (!this._mayTouchMount('session_config')) return;
     for (const target of this._sessionCleanupPaths) {
       try {
         fs.rmSync(target, { recursive: true, force: true });
@@ -3193,6 +3304,108 @@ export class Session extends EventEmitter {
       }
     }
     this._sessionCleanupPaths = [];
+  }
+
+  /**
+   * The fail-fast guard for this session's files under a user-defined host's
+   * mount (plan §4.2). Always `true` for a built-in / local session. A `false`
+   * leaves the files in place: they are overwritten by the next spawn of the
+   * same id (a transport-lost resume), or removed by `cleanupHostArtifacts`.
+   */
+  private _mayTouchMount(what: string): boolean {
+    if (this._hostHooks === null) return true;
+    let ok = false;
+    try {
+      ok = this._hostHooks.mayTouchMount();
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      log.warn({ event: 'session.cleanup_deferred_host_down', sessionId: this.id, what });
+    }
+    return ok;
+  }
+
+  /**
+   * The ssh exit 255 that made this session `transport-lost` turned out NOT to
+   * be the link (the master still answers — `HostTunnels.confirmTransportLoss`):
+   * the agent died on the host. Re-file it as the crash it is, and run the exit
+   * cleanup the guard deferred while the host was presumed down. No-op unless
+   * the session is still in that transport-lost state.
+   */
+  reclassifyTransportLossAsCrash(): void {
+    if (this._status !== 'interrupted' || this._stopReason !== 'transport-lost') return;
+    this._stopReason = null;
+    this._lastError = `exit code ${this._exitCode ?? 255} (the agent died on its exec host; the ssh link is up)`;
+    this._appendLog(`[swarm-os] ssh exit 255 with a live master: agent crash, not a transport loss\n`);
+    this._setStatus('failed');
+    this._cleanupMcpConfig();
+    this._cleanupRemoteEnvFile();
+    this._cleanupSessionConfig();
+  }
+
+  /** The server process is going down: skip the exit-time transcript read. */
+  prepareForProcessShutdown(): void {
+    this._processShutdown = true;
+  }
+
+  /** A transport-lost session the orchestrator stopped trying to resume. */
+  markTransportResumeAbandoned(reason: string): void {
+    if (this._status !== 'interrupted') return;
+    this._stopReason = reason;
+    this._notifyState(true);
+  }
+
+  /** See `SessionInit.hostHooks.masterGeneration`; `undefined` off a remote host. */
+  get masterGenerationAtSpawn(): number | undefined {
+    return this._hostHooks?.masterGeneration;
+  }
+
+  /** Id of the exec host this agent runs on. */
+  get execHostId(): string {
+    return this.execHost?.id ?? BUILTIN_EXEC_HOST_ID;
+  }
+
+  /**
+   * Removal of a TERMINATED session on a user-defined host (plan §8 risk 6):
+   * claude's per-session dir is deliberately kept on exit (`cleanupPaths` is
+   * empty — the transcript reader still goes through its `projects` link for the
+   * final billing read), but on a remote host's disk it would grow forever.
+   * Called when the session is removed from the map. Deletes the per-session
+   * config dir (symlinks + seed + settings; `rmSync` never follows the links
+   * into the host's `~/.claude`) and whatever exit-time cleanup the guard
+   * deferred. No-op for built-in sessions, for live ones, and while the host is
+   * not `ok`.
+   */
+  cleanupHostArtifacts(): void {
+    if (this._hostHooks === null || !this._isTerminal()) return;
+    this._cleanupMcpConfig();
+    this._cleanupRemoteEnvFile();
+    this._cleanupSessionConfig();
+    if (!this._mayTouchMount('session_dir')) return;
+    const host = this.execHost;
+    // The pid file (§4.7), through the mount: `<mount>/runtime/pids/<id>` is
+    // the host's `<hostRoot>/runtime/pids/<id>`.
+    if (isRemoteExecHost(host)) {
+      try {
+        fs.rmSync(path.join(host.remote.mount, 'runtime', 'pids', this.id), { force: true });
+      } catch {
+        /* best-effort */
+      }
+    }
+    const dir = this._sessionConfigDir;
+    if (dir === null) return;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      this._sessionConfigDir = null;
+    } catch (err) {
+      log.warn({
+        event: 'session.host_dir_cleanup_failed',
+        sessionId: this.id,
+        path: dir,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   private _openLog(): void {

@@ -460,7 +460,9 @@ Three things worth knowing:
   `modules/providers/ids.ts`): `claude-opus-*` for claude, `gpt-5*` for codex,
   `gemini-*-pro*` for gemini, `anthropic/claude-opus-*` for opencode. The
   patterns are anchored, so variants like `-fast`, `-pro` or `-customtools` are
-  offered in the list but can never become the default.
+  offered in the list but can never become the default. When the account no
+  longer lists codex's family, its default is the first model the codex CLI
+  lists instead.
 - **claude stores family aliases, not ids** (`docs/model-aliases.md`). A claude
   team or role holds `opus`, `sonnet`, `fable` or `haiku` (optionally `[1m]`),
   and every NEW lead or worker resolves it at spawn to the newest member of that
@@ -477,6 +479,14 @@ Three things worth knowing:
     existing claude teams and roles into aliases.
   - For the other providers the scope is still NEW teams: their default model
     is saved as a concrete id when the team is created.
+- **codex has family aliases too**: `astra`, `sol`, `luna`, `terra`. Each
+  resolves at spawn to the newest `gpt-<version>-<family>` (by version number)
+  that the account logged in on the agent's machine lists in its codex cache
+  (`CodexProvider.resolveModel`); a remote exec host answers from its own
+  cache. The codex CLI does not know these names, so an alias with no listed
+  member runs the provider default instead of being passed through. They head
+  the model list as `Astra — latest (gpt-6.3-astra)`, and `team.spawn_worker`
+  upgrades a concrete `gpt-6-astra` to `astra`, like claude.
 - **codex does not use models.dev.** It reads the codex CLI's own
   `~/.codex/models_cache.json` instead, because models.dev catalogues the *API*
   and `codex exec` accepts strictly less: measured 2026-07-28, `-m gpt-5.6` (a

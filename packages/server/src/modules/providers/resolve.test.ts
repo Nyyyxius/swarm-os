@@ -262,3 +262,39 @@ describe('resolveAgentDefaults — the adapter that RUNS decides', () => {
     expect(r.model).not.toBe('plugin-model-7');
   });
 });
+
+describe('resolveAgentDefaults — the provider default as seen from the session host', () => {
+  it('asks defaultModelOn(host) only when no layer names a model', () => {
+    const codex = bypassOnly('codex') as FakeProvider & { defaultModelOn?: (h: unknown) => string };
+    const seen: unknown[] = [];
+    codex.defaultModelOn = (h) => {
+      seen.push(h);
+      return 'host-default-model';
+    };
+    const host = { id: 'remote-1' } as never;
+    const fromHost = resolveAgentDefaults({
+      provider: codex,
+      layers: [{ source: 'spec', provider: 'codex' }],
+      fallbackProvider: 'claude',
+      host,
+    });
+    expect(fromHost.model).toBe('host-default-model');
+    expect(fromHost.modelFrom).toBe(PROVIDER_DEFAULT_SOURCE);
+    expect(seen).toEqual([host]);
+
+    const named = resolveAgentDefaults({
+      provider: codex,
+      layers: [{ source: 'spec', provider: 'codex', model: 'picked' }],
+      fallbackProvider: 'claude',
+      host,
+    });
+    expect(named.model).toBe('picked');
+
+    const noHost = resolveAgentDefaults({
+      provider: codex,
+      layers: [{ source: 'spec', provider: 'codex' }],
+      fallbackProvider: 'claude',
+    });
+    expect(noHost.model).toBe(codex.defaults().model);
+  });
+});

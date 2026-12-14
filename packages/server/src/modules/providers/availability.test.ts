@@ -63,6 +63,21 @@ function setup(opts: {
 }
 
 describe('ProviderAvailabilityCache', () => {
+  it('invalidateUnavailable drops a negative verdict (host recovered) but keeps a positive one', async () => {
+    const s = setup({ probe: (n) => (n === 1 ? { available: false, reason: 'host down' } : { available: true }) });
+    expect((await s.cache.resolve('scriptable', 50)).available).toBe(false);
+    // Within the TTL: still served from the cache…
+    expect((await s.cache.resolve('scriptable', 50)).available).toBe(false);
+    expect(s.calls()).toBe(1);
+    // …until the host's health changes.
+    s.cache.invalidateUnavailable();
+    expect((await s.cache.resolve('scriptable', 50)).available).toBe(true);
+    expect(s.calls()).toBe(2);
+    s.cache.invalidateUnavailable();
+    await s.cache.resolve('scriptable', 50);
+    expect(s.calls()).toBe(2);
+  });
+
   it('probes once and then serves the cached verdict within the TTL', async () => {
     const s = setup({ probe: () => ({ available: true, version: '1.2.3' }) });
 
@@ -217,5 +232,37 @@ describe('ProviderAvailabilityCache', () => {
     const ssh = new ProviderAvailabilityCache({ registry, config: CONFIG, transport: 'ssh' });
     expect((await local.resolve('split', 200)).available).toBe(false);
     expect((await ssh.resolve('split', 200)).available).toBe(true);
+  });
+});
+
+describe('ProviderAvailabilityCache gate (per exec host, plan_exec_hosts §4.6)', () => {
+  it('a gate verdict replaces the probe; a null gate lets the probe run', async () => {
+    let probes = 0;
+    const registry = new ProviderRegistry();
+    registry.register(
+      new FakeProvider({
+        id: 'scriptable',
+        probe: async () => {
+          probes += 1;
+          return { available: true, version: '1.0' };
+        },
+      }),
+    );
+    let hostDown = true;
+    let clock = 0;
+    const cache = new ProviderAvailabilityCache({
+      registry,
+      config: CONFIG,
+      now: () => clock,
+      gate: async () => (hostDown ? { available: false, reason: "exec host 'h' is unavailable: x" } : null),
+    });
+    expect(await cache.resolve('scriptable')).toMatchObject({ available: false, pending: false });
+    expect(probes).toBe(0);
+    hostDown = false;
+    clock += 61_000;
+    await cache.resolve('scriptable');
+    await new Promise((r) => setImmediate(r));
+    expect(cache.get('scriptable')).toMatchObject({ available: true, version: '1.0' });
+    expect(probes).toBe(1);
   });
 });

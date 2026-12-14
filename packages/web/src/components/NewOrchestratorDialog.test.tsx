@@ -531,3 +531,102 @@ describe('NewOrchestratorDialog — role auto-fill is provider-scoped', () => {
     ).toMatch(/not in catalogue/);
   });
 });
+
+// ─────────────────── Exec hosts — HOST selector ─────────────────────────────
+describe('NewOrchestratorDialog — exec host', () => {
+  function hostView(id: string, builtin = false) {
+    return {
+      id,
+      kind: builtin ? ('local' as const) : ('ssh' as const),
+      builtin,
+      enabled: true,
+      target: builtin ? null : 'agent@203.0.113.7',
+      maxAgents: null,
+      liveAgents: 0,
+      health: { state: 'ok' as const, reason: null, at: 0, stale: false, details: null },
+    };
+  }
+
+  function fill() {
+    fireEvent.change(screen.getByPlaceholderText(/e\.g\. NOMAD/i), { target: { value: 'x' } });
+    fireEvent.change(screen.getByPlaceholderText(/Ship the new swarm\.bin/i), {
+      target: { value: 'go' },
+    });
+  }
+
+  it('shows no host control when only the builtin host exists', async () => {
+    stubProviders();
+    const spy = vi
+      .spyOn(api, 'listExecHosts')
+      .mockResolvedValue({ hosts: [hostView('builtin', true)], fileError: null });
+    render(<NewOrchestratorDialog open onClose={() => undefined} onCreate={makeOnCreate()} />);
+    await waitFor(() => expect(spy).toHaveBeenCalled());
+    await waitFor(() => expect(providerSelect().value).toBe('claude'));
+    expect(screen.queryByLabelText('HOST')).toBeNull();
+    expect(screen.queryByRole('group', { name: 'spawn hosts' })).toBeNull();
+  });
+
+  it('re-asks providers about the picked host and sends execHost + allow-list', async () => {
+    const providers = vi.spyOn(api, 'listProviders').mockResolvedValue(catalogue());
+    vi.spyOn(api, 'listRoles').mockResolvedValue({ roles: [] });
+    vi.spyOn(api, 'listExecHosts').mockResolvedValue({
+      hosts: [hostView('builtin', true), hostView('remote1')],
+      fileError: null,
+    });
+    const onCreate = makeOnCreate();
+    render(<NewOrchestratorDialog open onClose={() => undefined} onCreate={onCreate} />);
+    const select = (await screen.findByLabelText('HOST')) as HTMLSelectElement;
+    expect(select.value).toBe('');
+    fireEvent.change(select, { target: { value: 'remote1' } });
+    await waitFor(() => expect(providers).toHaveBeenLastCalledWith('remote1'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'builtin' }));
+    fill();
+    fireEvent.click(screen.getByRole('button', { name: /CREATE TEAM/i }));
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    const defaults = (onCreate.mock.calls[0]?.[0] as { defaults: Record<string, unknown> }).defaults;
+    expect(defaults.execHost).toBe('remote1');
+    expect(defaults.execHostAllow).toEqual(['builtin']);
+  });
+
+  it('omits the host fields when left on the role default', async () => {
+    stubProviders();
+    vi.spyOn(api, 'listExecHosts').mockResolvedValue({
+      hosts: [hostView('builtin', true), hostView('remote1')],
+      fileError: null,
+    });
+    const onCreate = makeOnCreate();
+    render(<NewOrchestratorDialog open onClose={() => undefined} onCreate={onCreate} />);
+    await screen.findByLabelText('HOST');
+    fill();
+    fireEvent.click(screen.getByRole('button', { name: /CREATE TEAM/i }));
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    const defaults = (onCreate.mock.calls[0]?.[0] as { defaults: Record<string, unknown> }).defaults;
+    expect(defaults).not.toHaveProperty('execHost');
+    expect(defaults).not.toHaveProperty('execHostAllow');
+  });
+
+  it('shows a host refusal readably', async () => {
+    stubProviders();
+    vi.spyOn(api, 'listExecHosts').mockResolvedValue({
+      hosts: [hostView('builtin', true), hostView('remote1')],
+      fileError: null,
+    });
+    const { HttpError } = await import('../api/client');
+    const onCreate = vi.fn().mockRejectedValue(
+      new HttpError('HTTP 409 POST /orchestrators', 409, {
+        error: "exec host 'remote1' is at capacity (maxAgents=2)",
+        code: 'HOST_AT_CAPACITY',
+        hostId: 'remote1',
+        maxAgents: 2,
+      }),
+    );
+    render(<NewOrchestratorDialog open onClose={() => undefined} onCreate={onCreate} />);
+    await screen.findByLabelText('HOST');
+    fill();
+    fireEvent.click(screen.getByRole('button', { name: /CREATE TEAM/i }));
+    expect(
+      await screen.findByText(/HOST_AT_CAPACITY: exec host 'remote1' is at capacity/),
+    ).toBeInTheDocument();
+  });
+});

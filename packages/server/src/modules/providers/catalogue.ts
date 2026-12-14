@@ -51,6 +51,7 @@ import * as path from 'node:path';
 import { withModule } from '../../logger.js';
 import type { AgentTransport, Config } from '../../config.js';
 import { hostExec as nodeHostExec } from '../orchestrator/ssh-exec.js';
+import { builtinExecHost, isRemoteExecHost, type ExecHost } from '../exec-hosts/index.js';
 import { buildWindowsReadFileScript } from '../orchestrator/host-shell.js';
 import { raceDeadline } from './availability.js';
 import { BUILTIN_PROVIDER_DEFAULT_FAMILIES, type BuiltinProviderId } from './ids.js';
@@ -506,7 +507,12 @@ export function deriveCodexCatalogue(raw: unknown): ProviderCatalogueView | null
   const family = BUILTIN_PROVIDER_DEFAULT_FAMILIES.codex;
   return {
     models: entries.map((e) => ({ value: e.slug, label: e.label })),
-    familyDefault: entries.find((e) => family.test(e.slug))?.slug ?? null,
+    // The pinned family when the account still lists it; otherwise the CLI's
+    // own first choice. This file is the set the ACCOUNT accepts, so its top
+    // entry always runs — unlike the floor in `ids.ts`, which a ChatGPT
+    // account stops accepting once its lineup moves on (`gpt-5.5` → HTTP 400
+    // "model is not supported", the worker dead inside its PTY).
+    familyDefault: (entries.find((e) => family.test(e.slug)) ?? entries[0])!.slug,
     // The codex cache carries no window figure — `PINNED_CONTEXT_LIMITS` answers
     // for `gpt-*` instead.
     contextLimits: {},
@@ -749,7 +755,7 @@ export function estimateTokenCostUsd(
 
 /** Narrow shape of `ssh-exec.hostExec` this module needs. Mirrors `ProbeHostExec`. */
 export type CatalogueHostExec = (
-  config: Config,
+  host: ExecHost,
   input: { argv: string[]; windowsScript?: string; timeoutMs?: number; maxOutputBytes?: number },
 ) => Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }>;
 
@@ -762,6 +768,13 @@ export interface ModelCatalogueOptions {
   config?: Config | null;
   /** Overrides `config.agentTransport` (tests). */
   transport?: AgentTransport;
+  /**
+   * The exec host whose `~/.codex/models_cache.json` feeds the codex view.
+   * Absent ⇒ the built-in host, built from `config` at read time. One catalogue
+   * reads ONE host's cache; with only the built-in host (exec hosts Lot 1) that
+   * is exactly the old behaviour. Merging several hosts' caches is Lot 3.
+   */
+  host?: ExecHost;
   /** Overrides the env/`MODEL_CATALOGUE_URL`. `'off'` disables the catalogue. */
   url?: string;
   ttlMs?: number;
@@ -791,6 +804,16 @@ function urlFromEnv(env: NodeJS.ProcessEnv): string {
   return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : MODEL_CATALOGUE_URL;
 }
 
+/** Retry delay of a per-host codex cache read that found nothing (§4.6). */
+export const HOST_CODEX_RETRY_MS = 60_000;
+
+interface HostCodexEntry {
+  host: ExecHost;
+  view: ProviderCatalogueView | null;
+  checkedAtMs: number | null;
+  inflight: Promise<void> | null;
+}
+
 export class ModelCatalogue {
   /** Per-provider derived views. Empty until the first successful refresh. */
   readonly #views = new Map<BuiltinProviderId, ProviderCatalogueView>();
@@ -798,9 +821,12 @@ export class ModelCatalogue {
   #checkedAtMs: number | null = null;
   /** Single-flight guard: at most one refresh in flight, ever. */
   #inflight: Promise<void> | null = null;
+  /** Per user-defined host codex views (`modelsOnHost`). */
+  readonly #hostCodex = new Map<string, HostCodexEntry>();
 
   readonly #config: Config | null;
   readonly #transport: AgentTransport | null;
+  readonly #host: ExecHost | null;
   readonly #url: string;
   readonly #ttlMs: number;
   readonly #fetchTimeoutMs: number;
@@ -812,7 +838,8 @@ export class ModelCatalogue {
   constructor(opts: ModelCatalogueOptions = {}) {
     const env = opts.env ?? process.env;
     this.#config = opts.config ?? null;
-    this.#transport = opts.transport ?? opts.config?.agentTransport ?? null;
+    this.#host = opts.host ?? null;
+    this.#transport = opts.transport ?? opts.host?.kind ?? opts.config?.agentTransport ?? null;
     this.#url = opts.url ?? urlFromEnv(env);
     this.#ttlMs = opts.ttlMs ?? ttlFromEnv(env);
     this.#fetchTimeoutMs = opts.fetchTimeoutMs ?? MODEL_CATALOGUE_FETCH_TIMEOUT_MS;
@@ -925,6 +952,76 @@ export class ModelCatalogue {
     const live = this.#views.get(providerId as BuiltinProviderId)?.costs[modelId];
     if (live) return live;
     return pinnedCostRates(providerId, modelId);
+  }
+
+  /**
+   * `models()` as seen from a USER-DEFINED exec host (plan_exec_hosts §4.6).
+   * Only codex differs by machine — its list is that host CLI's own cache,
+   * read over the host's master; everything else comes from models.dev,
+   * which is the same wherever the agent runs. A host whose cache cannot be
+   * read gets the pins, never another host's list. Never blocks.
+   */
+  modelsOnHost(
+    provider: BuiltinProviderId,
+    host: ExecHost,
+    pinned: readonly ProviderModel[],
+  ): readonly ProviderModel[] {
+    if (provider !== 'codex' || !isRemoteExecHost(host)) return this.models(provider, pinned);
+    const live = this.#hostEntry(host).view?.models;
+    void this.#maybeRefreshHost(host);
+    if (!live || live.length === 0) return pinned;
+    const seen = new Set(live.map((m) => m.value));
+    const extra = pinned.filter((m) => !seen.has(m.value));
+    return extra.length === 0 ? live : [...live, ...extra];
+  }
+
+  /** `defaultModel()` as seen from a user-defined exec host. */
+  defaultModelOnHost(provider: BuiltinProviderId, host: ExecHost, pinnedDefault: string): string {
+    if (provider !== 'codex' || !isRemoteExecHost(host)) return this.defaultModel(provider, pinnedDefault);
+    void this.#maybeRefreshHost(host);
+    return this.#hostEntry(host).view?.familyDefault ?? pinnedDefault;
+  }
+
+  /** Cold wait for one host's codex cache, like `resolve()`. */
+  async resolveHost(host: ExecHost, timeoutMs: number = MODEL_CATALOGUE_COLD_WAIT_MS): Promise<void> {
+    if (!isRemoteExecHost(host)) return this.resolve(timeoutMs);
+    const pending = this.#maybeRefreshHost(host);
+    if (pending && this.#hostEntry(host).checkedAtMs === null) await raceDeadline(pending, timeoutMs);
+  }
+
+  #hostEntry(host: ExecHost): HostCodexEntry {
+    let e = this.#hostCodex.get(host.id);
+    if (!e || e.host !== host) {
+      e = { host, view: null, checkedAtMs: null, inflight: null };
+      this.#hostCodex.set(host.id, e);
+    }
+    return e;
+  }
+
+  /**
+   * Same TTL as the shared catalogue once a list was read; a FAILED read (host
+   * down, no codex there) is retried after `HOST_CODEX_RETRY_MS` instead, so a
+   * host that comes back does not keep the pins for six hours.
+   */
+  #maybeRefreshHost(host: ExecHost): Promise<void> | null {
+    if (!this.enabled) return null;
+    const e = this.#hostEntry(host);
+    if (e.inflight !== null) return e.inflight;
+    const ttl = e.view ? this.#ttlMs : Math.min(this.#ttlMs, HOST_CODEX_RETRY_MS);
+    if (e.checkedAtMs !== null && this.#now() - e.checkedAtMs < ttl) return null;
+    e.inflight = (async () => {
+      try {
+        const raw = await this.#readCodexCacheFrom(host, 'ssh');
+        const view = raw === null ? null : deriveCodexCatalogue(raw);
+        if (view) e.view = view;
+      } catch {
+        /* keep the previous view */
+      } finally {
+        e.checkedAtMs = this.#now();
+        e.inflight = null;
+      }
+    })();
+    return e.inflight;
   }
 
   /**
@@ -1061,18 +1158,29 @@ export class ModelCatalogue {
    * `os.homedir()` — the namespace the agent shares with us.
    */
   async #readCodexCache(): Promise<unknown | null> {
+    return this.#readCodexCacheFrom(this.#host, this.#transport);
+  }
+
+  async #readCodexCacheFrom(
+    hostArg: ExecHost | null,
+    transport: AgentTransport | null,
+  ): Promise<unknown | null> {
     const config = this.#config;
-    if (!config?.hostCodexDir || this.#transport === null) return null;
-    const file = path.join(config.hostCodexDir, CODEX_MODELS_CACHE_FILE);
+    const codexDir = hostArg ? hostArg.dirs.codex : config?.hostCodexDir;
+    if (!codexDir || transport === null) return null;
+    const file = path.join(codexDir, CODEX_MODELS_CACHE_FILE);
     let text: string;
     try {
-      if (this.#transport === 'ssh') {
+      if (transport === 'ssh') {
         // The container cannot stat a host path, so the read has to happen over
-        // there. `hostExec` THROWS when the transport is not ssh (`ssh-exec.ts:
-        // 232-239`) — hence the branch rather than a uniform call.
-        const res = await this.#hostExec(config, {
+        // there. `hostExec` THROWS when the host is not ssh — hence the branch
+        // rather than a uniform call. Building the built-in host throws on an
+        // incomplete ssh config; the catch below turns that into "no cache",
+        // which is what the old `hostExec(config)` throw became too.
+        const host = hostArg ?? builtinExecHost(config as Config);
+        const res = await this.#hostExec(host, {
           argv: ['cat', file],
-          ...(config.hostOs === 'windows' ? { windowsScript: buildWindowsReadFileScript(file) } : {}),
+          ...(host.os === 'windows' ? { windowsScript: buildWindowsReadFileScript(file) } : {}),
           timeoutMs: CODEX_CACHE_READ_TIMEOUT_MS,
         });
         if (res.code !== 0 || res.timedOut) {

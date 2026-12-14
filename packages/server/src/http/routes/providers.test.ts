@@ -12,6 +12,10 @@
  * `providers/availability.test.ts`, and standing up real probes here would make
  * this test's result depend on which CLIs happen to be installed.
  */
+import { ExecHostRegistry } from '../../modules/exec-hosts/index.js';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { describe, it, expect, afterEach } from 'vitest';
 import express from 'express';
 import { createServer, type Server } from 'node:http';
@@ -56,17 +60,20 @@ function fixtureFetch(delayMs = 0): typeof fetch {
 function makeStack(catalogue: ModelCatalogue | null) {
   const providerRegistry = createBuiltinProviderRegistry();
   bindModelCatalogue(providerRegistry, catalogue);
+  const providerAvailability = {
+    resolveAll: async () =>
+      new Map(
+        providerRegistry
+          .list()
+          .map((p) => [p.id, { available: true, checkedAtMs: 1, pending: false }]),
+      ),
+  };
   const spawner = {
     providerRegistry,
     modelCatalogue: catalogue,
-    providerAvailability: {
-      resolveAll: async () =>
-        new Map(
-          providerRegistry
-            .list()
-            .map((p) => [p.id, { available: true, checkedAtMs: 1, pending: false }]),
-        ),
-    },
+    providerAvailability,
+    providerAvailabilityFor: () => providerAvailability,
+    execHosts: new ExecHostRegistry(CONFIG, { file: null }),
   } as unknown as Spawner;
   return { spawner, providerRegistry };
 }
@@ -155,5 +162,82 @@ describe('GET /providers — live catalogue', () => {
     expect(providers.find((p) => p.id === 'claude')!.defaults.model).toBe(
       BUILTIN_PROVIDER_DEFAULT_MODELS.claude,
     );
+  });
+});
+
+describe('GET /providers?execHost= (exec hosts §4.6)', () => {
+  it('answers for the named host: its availability, its codex cache; 404 for an unknown host', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prov-eh-'));
+    const dataDir = path.join(dir, 'data');
+    fs.mkdirSync(dataDir);
+    fs.writeFileSync(
+      path.join(dataDir, 'exec-hosts.json'),
+      JSON.stringify({
+        hosts: [
+          {
+            id: 'exec-1',
+            ssh: { target: 'agent@exec-1', keyPath: '/k' },
+            mount: path.join(dir, 'mnt'),
+            hostRoot: '/srv/x',
+            home: '/home/agent',
+          },
+        ],
+      }),
+    );
+    const config = { ...CONFIG, dataDir, workspaceRoot: path.join(dir, 'ws'), hookToken: 'h' } as Config;
+    const codexCache = {
+      models: [{ slug: 'gpt-host-only', display_name: 'Host only', visibility: 'list', priority: 0 }],
+    };
+    const catalogue = new ModelCatalogue({
+      env: {},
+      config,
+      fetchImpl: fixtureFetch(),
+      hostExec: async () => ({ code: 0, stdout: JSON.stringify(codexCache), stderr: '', timedOut: false }),
+    });
+    const providerRegistry = createBuiltinProviderRegistry();
+    bindModelCatalogue(providerRegistry, catalogue);
+    const asked: string[] = [];
+    const spawner = {
+      providerRegistry,
+      modelCatalogue: catalogue,
+      execHosts: new ExecHostRegistry(config),
+      providerAvailabilityFor: (id: string) => {
+        asked.push(id);
+        return {
+          resolveAll: async () =>
+            new Map(
+              providerRegistry.list().map((p) => [
+                p.id,
+                p.id === 'claude'
+                  ? { available: true, checkedAtMs: 1, pending: false }
+                  : { available: false, reason: `\`${p.binary}\` is not on PATH on exec host '${id}'`, checkedAtMs: 1, pending: false },
+              ]),
+            ),
+        };
+      },
+    } as unknown as Spawner;
+    const app = express();
+    app.use(createProvidersRouter(spawner, CONFIG));
+    const server = createServer(app);
+    listening = server;
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const port = addr && typeof addr === 'object' ? addr.port : 0;
+
+    const res = await fetch(`http://127.0.0.1:${port}/providers?execHost=exec-1`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { execHost: string; providers: ProviderInfoPayload[] };
+    expect(body.execHost).toBe('exec-1');
+    expect(asked).toEqual(['exec-1']);
+    expect(body.providers.find((p) => p.id === 'claude')?.available).toBe(true);
+    expect(body.providers.find((p) => p.id === 'gemini')?.unavailableReason).toMatch(/exec host 'exec-1'/);
+    const codex = body.providers.find((p) => p.id === 'codex')!;
+    expect(codex.models[0]?.value).toBe('gpt-host-only');
+    // The host's account lists no gpt-5.x: its own first model, never the
+    // built-in floor it would refuse.
+    expect(codex.defaults.model).toBe('gpt-host-only');
+
+    expect((await fetch(`http://127.0.0.1:${port}/providers?execHost=nope`)).status).toBe(404);
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

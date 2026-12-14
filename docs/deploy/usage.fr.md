@@ -21,6 +21,10 @@ Comment opérer une instance en marche. Pour l'install / l'accès distant, voir
   transport : en `local`, le conteneur et ses montages ; en `ssh`, ils tournent
   **sur l'hôte** sous le compte SSH, et le conteneur n'isole plus rien. Lis
   [SECURITY.md](../../SECURITY.md) (en anglais) avant de choisir.
+- **Hôtes d'exécution** — d'autres machines, jointes en SSH, où tournent les
+  agents des équipes, rôles ou workers choisis pendant que le serveur reste ici.
+  Déclarés dans `<dataDir>/exec-hosts.json` ; voir
+  [exec-hosts.fr.md](exec-hosts.fr.md).
 - **Approbations humaines** — une équipe claude dans un mode qui questionne
   (`default`, `plan`, `acceptEdits`, réglé par rôle ou par équipe) transforme
   chaque demande de permission en approbation que tu accordes ou refuses depuis

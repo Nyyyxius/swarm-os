@@ -532,7 +532,18 @@ export interface SwarmPluginApi {
    * plugin's declared `agentAssets.dir` was copied to — the plugin uses it when
    * announcing its scripts to leads (e.g. `bash <basePath>/hello.sh`).
    */
-  readonly agentAssets: { readonly basePath: string };
+  readonly agentAssets: {
+    /** The path on the BUILT-IN exec host (the historical, instance-level answer). */
+    readonly basePath: string;
+    /**
+     * The path as seen by the agents of ONE exec host — by session (the
+     * agent the plugin is talking to) or by host id. A user-defined host has
+     * its own copy under its workspace (staged now if it is missing), so its
+     * agents must be told that path, not the built-in one. Throws when the
+     * session or host is unknown, or the host is not usable right now.
+     */
+    basePathFor(target: { sessionId?: string; execHostId?: string }): string;
+  };
 
   /**
    * Run an arbitrary command on the HOST over SSH (capability `host-exec`).

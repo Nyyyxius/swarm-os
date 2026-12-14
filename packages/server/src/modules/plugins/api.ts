@@ -67,6 +67,7 @@ import {
   HOST_EXEC_MAX_OUTPUT_BYTES,
   HOST_JOB_MAX_TAIL_BYTES,
 } from '../orchestrator/ssh-exec.js';
+import { builtinExecHost } from '../exec-hosts/index.js';
 import {
   type SwarmPluginApi,
   type PluginCapability,
@@ -129,6 +130,8 @@ export interface PluginApiDeps {
   scheduleTimezone?: string;
   /** Transport-aware base path for this plugin's agentAssets (or null). */
   agentAssetsBasePath?: string | null;
+  /** The same, for the agents of one exec host (stages a missing copy). Throws on an unusable host. */
+  agentAssetsBasePathFor?: ((execHostId: string) => string) | null;
 }
 
 /** Snapshot projection of an orchestrator — never exposes session_secret. */
@@ -449,6 +452,9 @@ export function buildPluginApi(
               layers,
               fallbackProvider: cfg.defaultProvider,
               context: { channel: 'plugin teams.create', team: spec.name },
+              // The team runs on its role's host: the provider's own default
+              // model may depend on it (codex).
+              host: role?.defaultExecHost ? (sp.execHosts.get(role.defaultExecHost) ?? null) : null,
             })
           : {
               model: role?.defaultModel ?? cfg.defaultModel,
@@ -733,6 +739,26 @@ export function buildPluginApi(
         }
         return deps.agentAssetsBasePath;
       },
+      basePathFor(target: { sessionId?: string; execHostId?: string }): string {
+        requireCap('agent-assets');
+        ensureLive();
+        const forHost = deps.agentAssetsBasePathFor;
+        if (forHost == null || deps.agentAssetsBasePath == null) {
+          throw new PluginCapabilityError(
+            `api.agentAssets.basePathFor is unavailable — plugin '${name}' declares no agentAssets.dir`,
+          );
+        }
+        let hostId = target.execHostId;
+        if (target.sessionId !== undefined) {
+          const found = deps.spawner?.findSession(target.sessionId);
+          if (!found) throw new PluginCapabilityError(`unknown session '${target.sessionId}'`);
+          hostId = found.session.execHostId;
+        }
+        if (hostId === undefined) {
+          throw new PluginCapabilityError('api.agentAssets.basePathFor needs a sessionId or an execHostId');
+        }
+        return forHost(hostId);
+      },
     },
 
     host: {
@@ -743,7 +769,8 @@ export function buildPluginApi(
         // out-of-bounds timeout/output) is the plugin's error (rejected), not a
         // silent no-op. `hostExec` gates the transport (rejects under `local`).
         const parsed = hostExecSchema.parse(input);
-        return await hostExec(need(deps.config, 'host'), parsed);
+        // Plugin host-exec is instance-level: always the BUILT-IN exec host.
+        return await hostExec(builtinExecHost(need(deps.config, 'host')), parsed);
       },
       async spawnJob(input) {
         requireCap('host-exec');

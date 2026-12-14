@@ -58,7 +58,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { Config } from '../../config.js';
+import type { ExecHost } from '../exec-hosts/index.js';
 import { hostExec as nodeHostExec } from './ssh-exec.js';
 import {
   TRANSCRIPT_READ_TIMEOUT_MS,
@@ -513,13 +513,13 @@ export function createLocalRolloutLister(
  * lister must be value-returning under every configuration.
  */
 export function createSshRolloutLister(
-  config: Config,
+  host: ExecHost,
   deps: { hostExec?: TailHostExec } = {},
 ): RolloutLister {
   const exec = deps.hostExec ?? nodeHostExec;
   const run = async (argv: string[]): Promise<string | null> => {
     try {
-      const res = await exec(config, {
+      const res = await exec(host, {
         argv,
         timeoutMs: TRANSCRIPT_READ_TIMEOUT_MS,
         maxOutputBytes: 256 * 1024,

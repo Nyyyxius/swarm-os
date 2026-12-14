@@ -1,13 +1,23 @@
 /**
  * `ssh-exec` — run a one-shot, non-interactive command on the HOST via SSH.
  *
- * Two consumers share this module:
+ * Consumers:
  *   - `ai/improve-via-ssh.ts` (runs `claude -p …` on the host);
- *   - the plugin `api.host.exec` façade (capability `host-exec`).
+ *   - the plugin `api.host.exec` façade (capability `host-exec`);
+ *   - the update runner;
+ *   - the per-session transcript / rollout readers and the provider probes.
+ *
+ * Every primitive takes the `ExecHost` to run on (docs/internal/plans/
+ * plan_exec_hosts.md §4.6) instead of reading the global transport: the
+ * readers and probes are about the host a SESSION runs on. The instance-level
+ * consumers (improve, plugin host jobs, updates) are about the machine
+ * swarm-os is deployed on and pass `builtinExecHost(config)` explicitly — the
+ * host-job helpers below do it themselves, they keep taking a `Config` because
+ * their bookkeeping dir lives under the server's `dataDir`.
  *
  * Both need the SAME connection mechanics as the agent PTY transport
  * (`SshAgentProcess`): the ControlMaster mux, the known-hosts file, the keep-
- * alive probes and the private key / port from `Config`. `buildSshBaseArgs`
+ * alive probes and the private key / port of the exec host. `buildSshBaseArgs`
  * factors those out so there is a single source of truth. Unlike the PTY
  * transport this path uses **no `-tt`** — a plain exec channel with piped
  * stdio, never a remote PTY.
@@ -33,7 +43,14 @@ import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Config } from '../../config.js';
 import { shellQuote } from './agent-process.js';
-import { toHostPath } from './path-translate.js';
+import {
+  builtinExecHost,
+  isRemoteExecHost,
+  sshEndpointOf,
+  translatePathForHost,
+  type ExecHost,
+} from '../exec-hosts/index.js';
+import { buildMuxClientArgs } from '../exec-hosts/ssh.js';
 import {
   buildWindowsProcessScript,
   windowsCommandLine,
@@ -100,9 +117,17 @@ export interface HostExecDeps {
  * Mirrors `SshAgentProcess`'s option block MINUS the PTY (`-tt`) and the
  * reverse tunnel (only the agent transport needs those).
  */
-export function buildSshBaseArgs(config: Config): string[] {
-  if (!config.sshTarget) throw new Error('sshTarget is null');
-  const muxKey = config.sshTarget.replace(/[^a-zA-Z0-9]/g, '_');
+export function buildSshBaseArgs(host: ExecHost): string[] {
+  if (!host.ssh) throw new Error(`exec host '${host.id}' has no ssh endpoint (sshTarget is null)`);
+  // A user-defined host: a plain CLIENT of its explicit, supervised master
+  // (`exec-hosts/tunnels.ts`) — `ControlMaster=no`, socket keyed by host id, no
+  // forward, no fallback to a direct connection.
+  if (isRemoteExecHost(host)) return buildMuxClientArgs(sshEndpointOf(host));
+  const ssh = host.ssh;
+  // Built-in host: keyed by TARGET, exactly as `SshAgentProcess` keys it, so a
+  // host exec and an agent PTY share one master. Kept as is — frozen by
+  // `builtin-freeze.test.ts`; user-defined hosts take the branch above.
+  const muxKey = ssh.target.replace(/[^a-zA-Z0-9]/g, '_');
   return [
     '-o', 'StrictHostKeyChecking=accept-new',
     '-o', 'UserKnownHostsFile=/tmp/swarm-os-known-hosts',
@@ -112,9 +137,9 @@ export function buildSshBaseArgs(config: Config): string[] {
     '-o', `ControlPath=/tmp/swarm-os-ssh-mux-${muxKey}.sock`,
     '-o', 'ControlPersist=600',
     '-o', 'ExitOnForwardFailure=no',
-    '-i', config.sshKey,
-    '-p', String(config.sshPort),
-    config.sshTarget,
+    '-i', ssh.keyPath,
+    '-p', String(ssh.port),
+    ssh.target,
     '--',
   ];
 }
@@ -123,36 +148,15 @@ export function buildSshBaseArgs(config: Config): string[] {
  * Translate a plugin-supplied cwd into a path the HOST shell can resolve. A
  * plugin runs in-process (container namespace) and naturally thinks in
  * container paths, but the remote shell resolves everything in the host
- * namespace. We reuse `toHostPath` as a prefix-replacer — exactly as
- * `session.ts` does for the agent cwd:
+ * namespace. Same prefix rule as the agent cwd:
  *   - under `workspaceRoot` (`/workspace`) → `hostWorkspaceRoot`;
  *   - under `dataDir` (`/data`)            → `hostDataDir`;
  *   - anything else is assumed to be a host-native path and passed through.
- * In `ssh` transport `hostWorkspaceRoot`/`hostDataDir` are guaranteed non-null
- * by config validation, so the guards below are belt-and-suspenders.
+ * The rule itself lives in `exec-hosts` (`translatePathForHost`); a `local`
+ * host passes every path through.
  */
-export function translateCwdForHost(config: Config, cwd: string): string {
-  if (
-    config.hostWorkspaceRoot &&
-    (cwd === config.workspaceRoot || cwd.startsWith(config.workspaceRoot + path.sep))
-  ) {
-    return toHostPath({
-      containerPath: cwd,
-      dataDir: config.workspaceRoot,
-      hostDataDir: config.hostWorkspaceRoot,
-    });
-  }
-  if (
-    config.hostDataDir &&
-    (cwd === config.dataDir || cwd.startsWith(config.dataDir + path.sep))
-  ) {
-    return toHostPath({
-      containerPath: cwd,
-      dataDir: config.dataDir,
-      hostDataDir: config.hostDataDir,
-    });
-  }
-  return cwd;
+export function translateCwdForHost(host: ExecHost, cwd: string): string {
+  return translatePathForHost(host, cwd);
 }
 
 export interface RemoteCommandOptions {
@@ -181,17 +185,17 @@ export interface RemoteCommandOptions {
  * mux. `timeout` (`/usr/bin/timeout`) resolves on the sshd default PATH.
  */
 export function buildRemoteCommand(
-  config: Config,
+  host: ExecHost,
   argv: readonly string[],
   opts: RemoteCommandOptions = {},
 ): string {
-  if (config.hostOs === 'windows') {
-    return powershellEncodedCommand(buildWindowsExecScript(config, argv, opts));
+  if (host.os === 'windows') {
+    return powershellEncodedCommand(buildWindowsExecScript(host, argv, opts));
   }
   const remoteArgv = argv.map((a) => shellQuote(a)).join(' ');
   const inner =
     opts.cwd !== undefined
-      ? `cd ${shellQuote(translateCwdForHost(config, opts.cwd))} && exec ${remoteArgv}`
+      ? `cd ${shellQuote(translateCwdForHost(host, opts.cwd))} && exec ${remoteArgv}`
       : `exec ${remoteArgv}`;
   const bashCmd = `bash -lc ${shellQuote(inner)}`;
   if (opts.timeoutMs === undefined) return bashCmd;
@@ -207,11 +211,11 @@ export function buildRemoteCommand(
  * With `windowsScript` that inline script runs instead (see `HostExecInput`).
  */
 export function buildWindowsExecScript(
-  config: Config,
+  host: ExecHost,
   argv: readonly string[],
   opts: RemoteCommandOptions & { windowsScript?: string | undefined } = {},
 ): string {
-  const cwd = opts.cwd !== undefined ? translateCwdForHost(config, opts.cwd) : undefined;
+  const cwd = opts.cwd !== undefined ? translateCwdForHost(host, opts.cwd) : undefined;
   if (opts.windowsScript !== undefined) {
     const head = [
       "$ErrorActionPreference = 'Stop'",
@@ -272,16 +276,17 @@ function makeSink(maxBytes: number): {
  * resolves with `timedOut: true`.
  */
 export async function hostExec(
-  config: Config,
+  host: ExecHost,
   input: HostExecInput,
   deps: HostExecDeps = {},
 ): Promise<HostExecResult> {
-  if (config.agentTransport !== 'ssh') {
+  if (host.kind !== 'ssh') {
     throw new Error(
-      'host-exec requires the ssh agent transport (SWARM_OS_AGENT_TRANSPORT=ssh)',
+      `host-exec requires the ssh agent transport (exec host '${host.id}' is '${host.kind}'; ` +
+        'for the built-in host: SWARM_OS_AGENT_TRANSPORT=ssh)',
     );
   }
-  if (!config.sshTarget) {
+  if (!host.ssh) {
     throw new Error('host-exec requires the ssh agent transport (sshTarget is not configured)');
   }
   if (!Array.isArray(input.argv) || input.argv.length === 0) {
@@ -292,8 +297,8 @@ export async function hostExec(
   const maxOutputBytes = clampMaxOutput(input.maxOutputBytes);
   const spawnImpl = deps.spawnImpl ?? spawn;
 
-  const remote = prepareRemoteCommand(config, input, timeoutMs);
-  const sshArgs = [...buildSshBaseArgs(config), remote.command];
+  const remote = prepareRemoteCommand(host, input, timeoutMs);
+  const sshArgs = [...buildSshBaseArgs(host), remote.command];
   try {
     return await runSsh(spawnImpl, sshArgs, timeoutMs, maxOutputBytes);
   } finally {
@@ -309,33 +314,33 @@ export async function hostExec(
  * bind mount, so the host can read it) and run with `-File`.
  */
 function prepareRemoteCommand(
-  config: Config,
+  host: ExecHost,
   input: HostExecInput,
   timeoutMs: number,
 ): { command: string; cleanup: () => void } {
   const noop = (): void => undefined;
-  if (config.hostOs !== 'windows') {
+  if (host.os !== 'windows') {
     return {
-      command: buildRemoteCommand(config, input.argv, { cwd: input.cwd, timeoutMs }),
+      command: buildRemoteCommand(host, input.argv, { cwd: input.cwd, timeoutMs }),
       cleanup: noop,
     };
   }
-  const script = buildWindowsExecScript(config, input.argv, {
+  const script = buildWindowsExecScript(host, input.argv, {
     cwd: input.cwd,
     timeoutMs,
     windowsScript: input.windowsScript,
   });
   const inline = powershellEncodedCommand(script);
   if (inline.length <= WINDOWS_REMOTE_COMMAND_MAX) return { command: inline, cleanup: noop };
-  if (!config.hostDataDir) {
+  if (!host.paths?.hostDataDir) {
     throw new Error('host-exec: command too long for a Windows host and no host data dir to spill it to');
   }
-  const dir = path.join(config.dataDir, HOST_EXEC_SPILL_SUBDIR);
+  const dir = path.join(host.paths.dataDir, HOST_EXEC_SPILL_SUBDIR);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = path.join(dir, `${randomUUID()}.ps1`);
   fs.writeFileSync(file, script, { mode: 0o600 });
   return {
-    command: powershellFileCommand(translateCwdForHost(config, file)),
+    command: powershellFileCommand(translateCwdForHost(host, file)),
     cleanup: () => {
       try {
         fs.rmSync(file, { force: true });
@@ -475,13 +480,18 @@ export interface HostJobSpawnInput {
   cwd?: string;
 }
 
-/** Every host-job path requires the ssh transport (there is no host under `local`). */
-function requireHostJobTransport(config: Config): void {
+/**
+ * Every host-job path requires the ssh transport (there is no host under
+ * `local`). Host jobs are an INSTANCE-level facility (plugin `host-exec`, the
+ * update runner): they always run on the built-in host, never on a session's.
+ */
+function requireHostJobHost(config: Config): ExecHost {
   if (config.agentTransport !== 'ssh' || !config.sshTarget) {
     throw new Error(
       'host jobs require the ssh agent transport (SWARM_OS_AGENT_TRANSPORT=ssh)',
     );
   }
+  return builtinExecHost(config);
 }
 
 /**
@@ -515,6 +525,7 @@ export function buildHostJobLauncher(
     `{ ${cd}{ ${quotedArgv} ; } >${stdoutF} 2>${stderrF}; echo $? >${exitF} ; }`;
   return `setsid bash -c ${shellQuote(inner)} </dev/null >/dev/null 2>&1 & echo $!`;
 }
+
 
 /**
  * Windows host twin of `buildHostJobLauncher`: an inline PowerShell script (run
@@ -654,7 +665,7 @@ export async function spawnHostJob(
   input: HostJobSpawnInput,
   deps: HostExecDeps = {},
 ): Promise<HostJobRef> {
-  requireHostJobTransport(config);
+  const host = requireHostJobHost(config);
   if (!Array.isArray(input.argv) || input.argv.length === 0) {
     throw new Error('spawnJob: argv must be a non-empty array');
   }
@@ -664,11 +675,11 @@ export async function spawnHostJob(
   // file is visible to us the instant the host shell writes it; the launcher's
   // own `mkdir -p` is belt-and-suspenders.
   fs.mkdirSync(dir, { recursive: true });
-  const hostDir = translateCwdForHost(config, dir);
-  const hostCwd = input.cwd !== undefined ? translateCwdForHost(config, input.cwd) : undefined;
+  const hostDir = translateCwdForHost(host, dir);
+  const hostCwd = input.cwd !== undefined ? translateCwdForHost(host, input.cwd) : undefined;
   const res = await hostExec(
-    config,
-    config.hostOs === 'windows'
+    host,
+    host.os === 'windows'
       ? {
           argv: ['powershell.exe'],
           windowsScript: buildWindowsHostJobLauncher(hostDir, input.argv, hostCwd),
@@ -706,7 +717,7 @@ export async function hostJobStatus(
   input: { jobId: string; tailBytes?: number },
   deps: HostExecDeps = {},
 ): Promise<HostJobStatus> {
-  requireHostJobTransport(config);
+  const host = requireHostJobHost(config);
   const dir = containerJobDir(config, pluginName, input.jobId);
   const tail = clampTailBytes(input.tailBytes);
   const stdoutTail = readTail(path.join(dir, 'stdout'), tail);
@@ -725,10 +736,10 @@ export async function hostJobStatus(
   }
   // `kill -0` as a bash builtin (no dependency on a standalone /bin/kill).
   const probe = await hostExec(
-    config,
+    host,
     {
       argv: ['bash', '-c', `kill -0 ${pid}`],
-      ...(config.hostOs === 'windows'
+      ...(host.os === 'windows'
         ? {
             windowsScript: `if (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }`,
           }
@@ -754,7 +765,7 @@ export async function killHostJob(
   input: { jobId: string },
   deps: HostExecDeps = {},
 ): Promise<void> {
-  requireHostJobTransport(config);
+  const host = requireHostJobHost(config);
   const dir = containerJobDir(config, pluginName, input.jobId);
   const pid = readPid(dir);
   if (!Number.isInteger(pid) || pid <= 0) return;
@@ -762,12 +773,12 @@ export async function killHostJob(
     `kill -TERM -${pid} 2>/dev/null; sleep ${HOST_JOB_KILL_GRACE_S}; ` +
     `kill -KILL -${pid} 2>/dev/null; true`;
   await hostExec(
-    config,
+    host,
     {
       argv: ['bash', '-c', cmd],
       // No SIGTERM on Windows: `taskkill /T /F` ends the job's whole tree at
       // once. Output to nul inside cmd (see host-shell.ts on native stderr).
-      ...(config.hostOs === 'windows'
+      ...(host.os === 'windows'
         ? { windowsScript: `& cmd.exe /d /c "taskkill /T /F /PID ${pid} >nul 2>&1"\nexit 0` }
         : {}),
       timeoutMs: HOST_JOB_CONTROL_TIMEOUT_MS,
