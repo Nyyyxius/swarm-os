@@ -195,6 +195,6 @@ mcp/orch-00000000-0000-4000-8000-000000000002/session-<S0>/mcp.json (600)
 
 <<EOF
 seed/
-seed/claude.json (664)
+seed/claude.json (600)
 {"userID":"remote-user","hasCompletedOnboarding":true}
 <<EOF

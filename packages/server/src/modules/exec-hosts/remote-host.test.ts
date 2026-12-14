@@ -266,9 +266,12 @@ beforeEach(() => {
   fs.mkdirSync(path.join(mount, 'workspace', 'proj'), { recursive: true });
   fs.mkdirSync(path.join(mount, 'runtime', 'seed'), { recursive: true });
   // The seed the prepare round trip would have fetched (forced onboarded).
+  // Explicit 0600, the mode the real write uses: a default mode follows the
+  // umask, and the snapshot below records it (664 here, 644 on CI).
   fs.writeFileSync(
     path.join(mount, 'runtime', 'seed', 'claude.json'),
     JSON.stringify({ userID: 'remote-user', hasCompletedOnboarding: true }),
+    { mode: 0o600 },
   );
 });
 
