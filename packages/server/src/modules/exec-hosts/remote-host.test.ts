@@ -345,7 +345,12 @@ describe('a team on a user-defined exec host', () => {
     orch.start();
     expect(() =>
       orch.addWorker({ name: 'w', role: 'dev', prompt: 'x', cwd: path.join(tmpRoot, 'workspace') }),
-    ).toThrow(/not under this host's workspace/);
+    ).toThrow(/is not on exec host 'exec-1'.*under that host's workspace/);
+    // The reverse: a built-in worker on the team's remote tree, the mount being
+    // outside the server's workspace — never a worker over NFS.
+    expect(() => orch.addWorker({ name: 'w', role: 'dev', prompt: 'x', execHost: 'builtin' })).toThrow(
+      /this tree is on exec host 'exec-1', whose mount is outside the server's workspace/,
+    );
     expect(() => orch.addWorker({ name: 'w', role: 'dev', prompt: 'x', execHost: 'nope' })).toThrow(
       /unknown exec host/,
     );
@@ -632,8 +637,12 @@ describe('a team on a user-defined exec host', () => {
     );
     expect(orch.mayLeadSpawnOn('exec-1', 'exec-1')).toBe(true);
     expect(orch.mayLeadSpawnOn('exec-1', 'builtin')).toBe(false);
+    expect(orch.spawnableExecHosts('exec-1')).toEqual(['exec-1']);
     roleList = ['builtin'];
     expect(orch.mayLeadSpawnOn('exec-1', 'builtin')).toBe(true);
+    // What `team.whoami` shows the lead: own host first, never twice.
+    expect(orch.spawnableExecHosts('exec-1')).toEqual(['exec-1', 'builtin']);
+    expect(orch.spawnableExecHosts('builtin')).toEqual(['builtin']);
     // A team list, even empty, wins over the role's.
     orch.setExecHostAllow([]);
     expect(orch.mayLeadSpawnOn('exec-1', 'builtin')).toBe(false);
@@ -987,7 +996,7 @@ describe('a team on a user-defined exec host', () => {
       for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
       // A new incarnation under the same id takes the map slot before the grace ends.
       const again = orch.addWorker({
-        name: 'w', role: 'dev', prompt: 'W', existingId: w.id, inPlaceResume: true,
+        name: 'w', role: 'dev', prompt: 'W', existingId: w.id, inPlaceResume: true, execHost: 'exec-1',
         agentProcessOverride: new FakeAgentProcess({ command: 'x', args: [], cwd: '/' }),
       });
       expect(again.id).toBe(w.id);

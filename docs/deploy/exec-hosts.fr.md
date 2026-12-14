@@ -376,6 +376,14 @@ avec lesquels le conteneur en marche a été créé, elle garde donc celui-ci.
 Les chemins de `exec-hosts.json` sont des chemins **du conteneur** : ici `mount`
 vaut `/exec-hosts/agent-host` et `keyPath` `/exec-keys/agent-host`.
 
+Cette disposition garde chaque équipe sur une seule machine. Pour des **équipes
+mixtes** — un lead sur l'hôte intégré dont les workers tournent sur
+`agent-host`, tous dans le même arbre (§7.1) — le répertoire du lead doit être à
+la fois sous le workspace du serveur et sur l'hôte : monte alors l'export **sous
+le workspace du conteneur** : `target: /workspace/.exec-hosts`, et `mount`
+devient `/workspace/.exec-hosts/agent-host`. (Avec le transport intégré `ssh`,
+voir le §5.3, qui demande la même chose.)
+
 ### 5.3 Avec le transport intégré `ssh`
 
 Quand l'instance elle-même tourne en `SWARM_OS_AGENT_TRANSPORT=ssh`, les agents
@@ -500,7 +508,9 @@ déclaré.
 
 L'hôte d'une session se résout comme son provider :
 **session > équipe > rôle > intégré**, puis il est enregistré sur la session —
-une reprise revient toujours sur le même hôte.
+une reprise revient toujours sur le même hôte. Une équipe enregistre l'hôte sur
+lequel elle a été **créée** : changer plus tard l'hôte par défaut de son rôle ne
+touche que les nouvelles équipes.
 
 | Où | Champ |
 |---|---|
@@ -524,18 +534,37 @@ déclaré) :
 - un agent qui n'est pas sur l'hôte intégré porte un badge **⇄ hôte** sur son
   nœud de la carte et dans son en-tête (desktop et mobile) ;
 - l'onglet **CONFIG** d'une équipe a un bloc **EXEC HOSTS** : l'hôte de
-  l'agent, celui de l'équipe (`// from role` ou `// default` s'il est hérité)
-  et ses SPAWN HOSTS, modifiables (EDIT / SAVE) tant que l'équipe tourne.
+  l'agent, celui de l'équipe et ses SPAWN HOSTS, modifiables (EDIT / SAVE)
+  tant que l'équipe tourne.
+- dans la boîte New Team, l'aide du champ CWD passe au workspace de l'hôte
+  quand un HOST distant est choisi.
 
 Une équipe sur un hôte distant a le `cwd` de son lead sous le workspace de cet
 hôte : donne-le relatif à `workspace/` (`mon-depot`), ou tel que l'hôte le voit
 (`/srv/swarm-exec/workspace/mon-depot`). Le répertoire doit déjà exister.
 
-Toutes les sessions d'une équipe doivent voir le même arbre. Un worker sur un
-hôte distant ne peut pas utiliser un arbre de l'hôte intégré (refusé au spawn).
-L'inverse — un lead sur l'hôte intégré, des workers sur `agent-host` — marche si
-les agents de l'hôte intégré voient le montage (toujours avec le transport
-`local` ; avec `ssh`, voir §5.3).
+Toutes les sessions d'une équipe doivent voir le même arbre ; une session dont
+le répertoire n'est pas sur son hôte est refusée au spawn avec
+`CWD_NOT_ON_HOST` :
+
+- un worker sur un hôte distant ne peut pas utiliser un arbre de l'hôte
+  intégré ;
+- un worker sur l'hôte intégré ne peut pas utiliser l'arbre d'un hôte distant,
+  sauf si le montage de cet hôte est à l'intérieur du workspace du serveur —
+  jamais un worker qui modifie par NFS un arbre que le serveur se contente de
+  monter ;
+- une **équipe mixte** — un lead sur l'hôte intégré, des workers sur
+  `agent-host` — demande donc l'export monté sous le workspace du serveur
+  (§5.2, §5.3) et le `cwd` du lead sous ce montage
+  (`.exec-hosts/agent-host/workspace/mon-depot`). Ses workers héritent alors
+  de l'arbre du lead sur l'une ou l'autre machine. Avec la disposition simple du
+  §5.2, un lead intégré peut quand même donner à un worker distant son propre
+  arbre en passant un `cwd` explicite dans le workspace de l'hôte, mais les
+  deux ne partagent pas de fichiers.
+
+Les workers ajoutés depuis l'UI ou `POST /orchestrators/:id/workers` prennent
+toujours le `cwd` du lead : la même règle décide des hôtes qu'ils peuvent
+utiliser.
 
 Un hôte inconnu, désactivé ou inutilisable est toujours une **erreur**, jamais
 un repli silencieux sur l'hôte intégré.
@@ -557,8 +586,15 @@ EDIT dans le bloc EXEC HOSTS de l'onglet CONFIG d'une équipe vivante
 
 Les ids sont vérifiés à l'enregistrement (id inconnu → 400
 `UNKNOWN_EXEC_HOST`) ; la liste du rôle est lue en direct. Tout le reste est
-refusé au lead avec `PERMISSION_DENIED`. Toi, par l'API ou l'UI, tu n'es pas
-soumis à cette liste.
+refusé au lead avec `PERMISSION_DENIED`, qui nomme les hôtes permis. Toi, par
+l'API ou l'UI, tu n'es pas soumis à cette liste.
+
+Le lead découvre ses options avec `team.whoami()` : `exec_host` (où il tourne)
+et `spawnable_exec_hosts` (son propre hôte d'abord, puis les hôtes autorisés,
+chacun avec sa santé et `max_agents`). Ses instructions lui disent d'y regarder
+avant de passer `exec_host`. Les échecs de `team.spawn_worker` portent les mêmes
+codes que l'API REST (`HOST_UNAVAILABLE` et `HOST_AT_CAPACITY` peuvent se
+résoudre ; `INVALID_EXEC_HOST` et `CWD_NOT_ON_HOST` non).
 
 ### 7.3 Les providers par hôte
 
@@ -668,7 +704,8 @@ tels quels.
 | 409 `HOST_AT_CAPACITY` | `maxAgents` sessions vivantes y tournent déjà. | Attends, arrêtes-en, ou augmente `maxAgents`. |
 | 409 `PROVIDER_UNAVAILABLE` (MCP : `PROVIDER_UNAVAILABLE: …`) | Cette CLI n'est pas disponible sur cet hôte (`unavailableReason` dit pourquoi). | §7.3. opencode : fais tourner cette équipe sur l'hôte intégré. |
 | 400 `INVALID_EXEC_HOST` | Hôte inconnu ou désactivé, ou opencode sur un hôte distant. | Vérifie l'id dans `GET /exec-hosts`, `enabled`, et `fileError`. |
-| `cwd … is not under workspace of exec host '<id>'` / `… is not under this host's workspace` | Le répertoire de l'équipe ou du worker n'est pas dans le `workspace/` de cet hôte, ou n'existe pas. | Crée-le sur l'hôte sous `/srv/swarm-exec/workspace/` et passe-le relatif à ce dernier. |
+| `cwd … is not under workspace of exec host '<id>'` | Le répertoire de l'équipe ou du worker n'est pas dans le `workspace/` de cet hôte, ou n'existe pas. | Crée-le sur l'hôte sous `/srv/swarm-exec/workspace/` et passe-le relatif à ce dernier. |
+| 400 `CWD_NOT_ON_HOST` | Le répertoire de la session (souvent hérité du lead) n'est pas sur l'hôte où elle tournerait. | §7.1 : monte l'export sous le workspace du serveur pour une équipe mixte, ou donne au worker un `cwd` sur son hôte. |
 | `PERMISSION_DENIED` de `team.spawn_worker` | Le lead a demandé un hôte hors du sien et de sa liste d'autorisation. | §7.2. |
 | `fileError` dans `GET /exec-hosts` | `exec-hosts.json` est invalide ; la dernière version valide reste en service. | Le message nomme chaque champ en faute (§6). |
 | claude s'arrête sur un écran de thème / d'onboarding | Le seed de confiance n'a pas été écrit (cherche `mount-unavailable`). swarm-os marque normalement l'onboarding comme fait. | Répare le montage, revérifie, relance la session. |

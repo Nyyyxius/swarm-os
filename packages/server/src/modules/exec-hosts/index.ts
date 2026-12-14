@@ -486,6 +486,23 @@ export class ExecHostCapacityError extends Error {
   }
 }
 
+/**
+ * A session's tree is not on the host it would run on (§4.2: all sessions of a
+ * team see one tree). Not a configuration problem — the host is fine; the cwd
+ * (often inherited from the lead) is elsewhere.
+ */
+export class ExecHostCwdError extends Error {
+  readonly code = 'CWD_NOT_ON_HOST';
+  constructor(
+    readonly hostId: string,
+    readonly cwd: string,
+    hint: string,
+  ) {
+    super(`cwd ${cwd} is not on exec host '${hostId}': ${hint}`);
+    this.name = 'ExecHostCwdError';
+  }
+}
+
 /** A host is not usable right now: fail fast instead of touching its mount (§4.2). */
 export class ExecHostUnavailableError extends Error {
   readonly code = 'HOST_UNAVAILABLE';

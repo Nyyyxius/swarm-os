@@ -59,6 +59,7 @@ import {
   isRemoteExecHost,
   isUsableHealth,
   isSshExecHost,
+  ExecHostCwdError,
   mcpEndpointFor,
   requireAgentExecHost,
   resolveExecHostId,
@@ -754,9 +755,11 @@ export class Orchestrator {
       const canonicalWs = canonicalUnderMount(host.remote.mount, ws);
       const under = (root: string): boolean => check.cwd === root || check.cwd.startsWith(root + '/');
       if (!under(ws) && !under(canonicalWs)) {
-        throw new ExecHostConfigError(
+        throw new ExecHostCwdError(
           host.id,
-          `cwd ${check.cwd} is not under this host's workspace (${ws})`,
+          check.cwd,
+          `a session there works under that host's workspace (${ws}); all sessions of a team ` +
+            `share one tree, so the team's tree must live there (or pass a cwd under it)`,
         );
       }
       this._execHosts.assertUsable(host);
@@ -767,8 +770,35 @@ export class Orchestrator {
       if (host.maxAgents !== null && !check.resumed && this._liveOnHost(host.id) >= host.maxAgents) {
         throw new ExecHostCapacityError(host.id, host.maxAgents);
       }
+    } else {
+      // The same one-tree rule for the built-in host: a tree under a remote
+      // host's mount is usable here only when that mount sits inside our own
+      // workspace (the mixed-team layout, docs/deploy/exec-hosts §7.1) — never
+      // a worker working over NFS on a tree the server merely mounts.
+      const owner = this._execHosts.hostOwningPath(check.cwd);
+      const ws = this.config.workspaceRoot;
+      if (owner && check.cwd !== ws && !check.cwd.startsWith(ws + '/')) {
+        throw new ExecHostCwdError(
+          host.id,
+          check.cwd,
+          `this tree is on exec host '${owner.id}', whose mount is outside the server's workspace (${ws})`,
+        );
+      }
     }
     return host;
+  }
+
+  /**
+   * The feature snapshot a session's preamble is rendered with. Code graph
+   * never indexes a tree under a host mount (plan_exec_hosts §11), so a
+   * session working there is not told to query it.
+   */
+  private _featuresFor(cwd: string): Record<FeatureName, boolean> | null {
+    const features = this._features?.() ?? null;
+    if (features?.codegraph && this._execHosts.hostOwningPath(cwd)) {
+      return { ...features, codegraph: false };
+    }
+    return features;
   }
 
   /** The team's own `team.spawn_worker` allow-list (`null` = not set). */
@@ -790,9 +820,18 @@ export class Orchestrator {
    * elsewhere, least of all next to the server.
    */
   mayLeadSpawnOn(leadHost: string, target: string): boolean {
-    if (target === leadHost) return true;
+    return this.spawnableExecHosts(leadHost).includes(target);
+  }
+
+  /**
+   * The hosts this team's lead, running on `leadHost`, may name in
+   * `team.spawn_worker({ exec_host })` — its own first, then the team's list
+   * (else the role's, read live). What `team.whoami` shows the lead, so the
+   * check and the discovery cannot disagree.
+   */
+  spawnableExecHosts(leadHost: string): string[] {
     const list = this._execHostAllow ?? this._execHostAllowFor?.(this.roleId) ?? null;
-    return list !== null && list.includes(target);
+    return [leadHost, ...(list ?? []).filter((h) => h !== leadHost)];
   }
 
   /** Live sessions on `hostId` — instance-wide when the spawner says. */
@@ -1035,7 +1074,7 @@ export class Orchestrator {
       pluginTools: this._readPluginTools(),
       skills: this._readSkills(sessionId, leadHostId),
       // Strip OFF features' preamble sections + lint stale mentions (D5).
-      features: this._features?.() ?? null,
+      features: this._featuresFor(this.init.lead.cwd),
     });
 
     // Resolved before the Session is built: an unusable host throws here.
@@ -1155,7 +1194,7 @@ export class Orchestrator {
       pluginTools: this._readPluginTools(),
       skills: this._readSkills(leadRow.id, leadRow.exec_host ?? BUILTIN_EXEC_HOST_ID),
       // Strip OFF features' preamble sections + lint stale mentions (D5).
-      features: this._features?.() ?? null,
+      features: this._featuresFor(leadRow.cwd),
     });
 
     // The host the lead ACTUALLY ran on, persisted on its row (NULL = the
@@ -1592,7 +1631,7 @@ export class Orchestrator {
       pluginTools: this._readPluginTools(),
       skills: this._readSkills(sessionId, hostId),
       // Strip OFF features' preamble sections + lint stale mentions (D5).
-      features: this._features?.() ?? null,
+      features: this._featuresFor(cwd),
     });
 
     const host = this._hostForSession(hostId, {

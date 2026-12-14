@@ -31,7 +31,9 @@ own terminal, always go through `team.send_message` or `team.broadcast`.**
   `sonnet`, `fable`, `haiku` — never a versioned id: the family always runs
   its newest release. `cwd` defaults to your own. The returned
   payload contains the new `session.id` — keep it; that is how you address
-  the worker afterwards.
+  the worker afterwards. Add `exec_host` to run the worker on another machine:
+  `team.whoami()` lists, in `spawnable_exec_hosts`, the ones you may use and
+  their health (just your own = this team runs on one machine).
 - `team.kill_worker({ id })` — **lead-only**. SIGTERM, 5 s grace, SIGKILL.
   Idempotent: unknown id returns `{ killed: false }`, never an error.
 - `team.kill_all_workers()` — **lead-only**. Sweeps every worker; the lead

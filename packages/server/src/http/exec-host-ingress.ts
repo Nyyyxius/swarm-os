@@ -11,6 +11,7 @@ import * as path from 'node:path';
 import {
   ExecHostCapacityError,
   ExecHostConfigError,
+  ExecHostCwdError,
   ExecHostUnavailableError,
   isRemoteExecHost,
   type ExecHost,
@@ -42,6 +43,9 @@ export function execHostHttpError(err: unknown): { status: number; body: object 
       status: 409,
       body: { error: err.message, code: 'HOST_AT_CAPACITY', hostId: err.hostId, maxAgents: err.maxAgents },
     };
+  }
+  if (err instanceof ExecHostCwdError) {
+    return { status: 400, body: { error: err.message, code: 'CWD_NOT_ON_HOST', hostId: err.hostId, cwd: err.cwd } };
   }
   if (err instanceof ExecHostConfigError) {
     return { status: 400, body: { error: err.message, code: 'INVALID_EXEC_HOST', hostId: err.hostId } };

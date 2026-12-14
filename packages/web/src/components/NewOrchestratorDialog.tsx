@@ -78,6 +78,10 @@ export function NewOrchestratorDialog({ open, onClose, onCreate }: Props) {
   );
   // Provider availability is asked of the host the lead will ACTUALLY run on.
   const effectiveHost = resolveHostId(execHost, selectedRole?.defaultExecHost);
+  // A team on a remote host works in THAT host's workspace: `/workspace/…` here
+  // would be read as `<its workspace>/workspace/…` and refused.
+  const remoteHost = effectiveHost !== 'builtin' ? hosts.find((h) => h.id === effectiveHost) : undefined;
+  const remoteCwdRoot = remoteHost?.hostRoot ? `${remoteHost.hostRoot}/workspace` : null;
   const showHosts = hasRemoteHosts(hosts);
   const {
     providers,
@@ -356,10 +360,12 @@ export function NewOrchestratorDialog({ open, onClose, onCreate }: Props) {
               id="orch-cwd"
               value={cwd}
               onChange={(e) => setCwd(e.target.value)}
-              placeholder="/workspace/path"
+              placeholder={remoteCwdRoot ? 'my-repo' : '/workspace/path'}
             />
             <div className="field-help">
-              workspace-relative path the lead will operate from
+              {remoteCwdRoot
+                ? `on host ${effectiveHost}: relative to its workspace (${remoteCwdRoot}); the directory must exist there`
+                : 'workspace-relative path the lead will operate from'}
             </div>
           </div>
 

@@ -36,7 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `<dataDir>/exec-hosts.json` (reloaded without restart), each exporting one
   directory over NFS to the server and reached through one supervised SSH
   master carrying the MCP and hook tunnels. Per-host hook token, mandatory
-  `nosymfollow,nodev,nosuid` mount, lead spawn allow-list, per-host provider
+  `nosymfollow,nodev,nosuid` mount, lead spawn allow-list (a lead sees its
+  options in `team.whoami` and passes `exec_host` to `team.spawn_worker`), per-host provider
   availability and health check (`GET /exec-hosts`,
   `POST /exec-hosts/:id/check`, `GET /providers?execHost=`), `maxAgents` cap,
   in-place resume after a link loss with orphan cleanup. opencode is not

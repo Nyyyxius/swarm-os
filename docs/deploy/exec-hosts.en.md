@@ -362,6 +362,14 @@ was created with, so it keeps this one.
 Paths in `exec-hosts.json` are **container** paths: here `mount` is
 `/exec-hosts/agent-host` and `keyPath` is `/exec-keys/agent-host`.
 
+This layout keeps each team on one machine. For **mixed teams** — a lead on the
+built-in host whose workers run on `agent-host`, all in the same tree (§7.1) —
+the lead's directory must be both under the server's workspace and on the
+host, so bind the export **under the container's workspace** instead:
+`target: /workspace/.exec-hosts`, and `mount` becomes
+`/workspace/.exec-hosts/agent-host`. (Under the `ssh` built-in transport, see
+§5.3, which needs the same.)
+
 ### 5.3 Under the `ssh` built-in transport
 
 When the instance itself runs with `SWARM_OS_AGENT_TRANSPORT=ssh`, the built-in
@@ -484,7 +492,8 @@ user-defined host.
 
 A session's host is resolved like its provider:
 **session > team > role > built-in**, then stored on the session — a resume always
-goes back to the same host.
+goes back to the same host. A team stores the host it was **created** on: editing
+its role's default host later only affects new teams.
 
 | Where | Field |
 |---|---|
@@ -507,17 +516,32 @@ host):
 - an agent not on the built-in host carries a **⇄ host** badge on its map node
   and in its header (desktop and mobile);
 - a team's **CONFIG** tab has an **EXEC HOSTS** block: the agent's host, the
-  team's host (`// from role` or `// default` when inherited) and its SPAWN
-  HOSTS, editable (EDIT / SAVE) while the team is live.
+  team's host and its SPAWN HOSTS, editable (EDIT / SAVE) while the team is
+  live.
+- in the New Team dialog, the CWD field's hint switches to the host's workspace
+  when a remote HOST is picked.
 
 A team on a remote host has its lead's `cwd` under that host's workspace: give
 it relative to `workspace/` (`my-repo`), or as the host sees it
 (`/srv/swarm-exec/workspace/my-repo`). The directory must already exist.
 
-All sessions of a team must see the same tree. A worker on a remote host cannot
-use a tree on the built-in host (refused at spawn). The reverse — a lead on the
-built-in host, workers on `agent-host` — works if the built-in host's agents see
-the mount (always under the `local` transport; under `ssh`, see §5.3).
+All sessions of a team must see the same tree; a session whose directory is not
+on its host is refused at spawn with `CWD_NOT_ON_HOST`:
+
+- a worker on a remote host cannot use a tree on the built-in host;
+- a worker on the built-in host cannot use a remote host's tree unless that
+  host's mount sits inside the server's workspace — never a worker editing over
+  NFS a tree the server merely mounts;
+- a **mixed team** — a lead on the built-in host, workers on `agent-host` —
+  therefore needs the export mounted under the server's workspace (§5.2, §5.3)
+  and the lead's `cwd` under that mount (`.exec-hosts/agent-host/workspace/my-repo`).
+  Its workers then inherit the lead's tree on either machine. With the plain
+  §5.2 layout, a built-in lead can still give a remote worker its own tree by
+  passing an explicit `cwd` in the host's workspace, but the two do not share
+  files.
+
+Workers added from the UI or `POST /orchestrators/:id/workers` always take the
+lead's `cwd`, so the same rule decides which hosts they can use.
 
 An unknown, disabled or unusable host is always an **error**, never a silent
 fallback to the built-in host.
@@ -539,7 +563,15 @@ no chip selected = `[]`).
 
 Ids are checked when you set them (unknown id → 400 `UNKNOWN_EXEC_HOST`); the
 role's list is read live. Anything else is refused to the lead with
-`PERMISSION_DENIED`. You, through the API or UI, are not bound by the list.
+`PERMISSION_DENIED`, which names the hosts it may use. You, through the API or
+UI, are not bound by the list.
+
+The lead learns its options from `team.whoami()`: `exec_host` (where it runs)
+and `spawnable_exec_hosts` (its own host first, then the allowed ones, each with
+its health and `max_agents`). Its instructions tell it to look there before
+passing `exec_host`. `team.spawn_worker` failures carry the same codes as the
+REST API (`HOST_UNAVAILABLE` and `HOST_AT_CAPACITY` may clear later;
+`INVALID_EXEC_HOST` and `CWD_NOT_ON_HOST` will not).
 
 ### 7.3 Providers per host
 
@@ -643,7 +675,8 @@ Start with `POST /exec-hosts/<id>/check` and read `health.reason` and
 | 409 `HOST_AT_CAPACITY` | `maxAgents` live sessions already run there. | Wait, stop some, or raise `maxAgents`. |
 | 409 `PROVIDER_UNAVAILABLE` (MCP: `PROVIDER_UNAVAILABLE: …`) | That CLI is not available on that host (`unavailableReason` says why). | §7.3. opencode: run that team on the built-in host. |
 | 400 `INVALID_EXEC_HOST` | Unknown or disabled host, or opencode on a remote host. | Check the id in `GET /exec-hosts`, `enabled`, and `fileError`. |
-| `cwd … is not under workspace of exec host '<id>'` / `… is not under this host's workspace` | The team's or worker's directory is not inside that host's `workspace/`, or does not exist. | Create it on the host under `/srv/swarm-exec/workspace/` and pass it relative to that. |
+| `cwd … is not under workspace of exec host '<id>'` | The team's or worker's directory is not inside that host's `workspace/`, or does not exist. | Create it on the host under `/srv/swarm-exec/workspace/` and pass it relative to that. |
+| 400 `CWD_NOT_ON_HOST` | The session's directory (often inherited from the lead) is not on the host it would run on. | §7.1: mount the export under the server's workspace for a mixed team, or give the worker a `cwd` on its host. |
 | `PERMISSION_DENIED` from `team.spawn_worker` | The lead asked for a host outside its own and its allow-list. | §7.2. |
 | `fileError` in `GET /exec-hosts` | `exec-hosts.json` is invalid; the last valid version is still in use. | The message names each field at fault (§6). |
 | claude stops on a theme / onboarding screen | The trust seed was not written (look for `mount-unavailable`). swarm-os normally marks onboarding as done. | Fix the mount, check again, restart the session. |

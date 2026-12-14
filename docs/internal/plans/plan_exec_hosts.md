@@ -586,3 +586,39 @@ Follow-ups (not blocking):
 - A lead whose host was down at boot is not retried automatically.
 - Silent network drop never tested (needs firewall changes on the host).
 - Desktop map: in a two-agent team the worker node can be cut at the top.
+
+## 15. Consistency pass (mixed teams, lead discovery)
+
+- **Lead discovery** — `team.spawn_worker`'s description still said a lead
+  may only use its own host, and a lead had no way to learn host ids.
+  `team.whoami` now returns `exec_host` and, for the lead,
+  `spawnable_exec_hosts` (own host first, then the allow-list, with health and
+  `max_agents`) from `Orchestrator.spawnableExecHosts`, the same list
+  `mayLeadSpawnOn` checks; the lead preamble points there and
+  `PERMISSION_DENIED` names the allowed hosts.
+- **Error codes** — `team.spawn_worker` maps exec-host failures through
+  `execHostHttpError`, so MCP and REST share `HOST_UNAVAILABLE`,
+  `HOST_AT_CAPACITY`, `INVALID_EXEC_HOST` and the new `CWD_NOT_ON_HOST`
+  (`ExecHostCwdError`, was a misleading "misconfigured" config error).
+- **One tree per team, both directions** — a built-in session whose cwd is
+  under a remote host's mount is refused unless that mount sits inside the
+  server's workspace. A mixed team (built-in lead, remote workers) therefore
+  needs the export mounted under the workspace; the deploy guide says so
+  (§5.2, §7.1). Inheriting the lead's cwd onto another host fails with a clear
+  `CWD_NOT_ON_HOST` instead of reinterpreting the path.
+- **Team host fixed at creation** — the resolved host (body > role > built-in)
+  is stored as the team default, so editing a role's host no longer re-targets
+  existing teams' new workers and restarts.
+- Code graph's preamble section is stripped for sessions whose cwd is under a
+  host mount (it never indexes those trees). The New Team dialog's CWD hint
+  follows a remote host's workspace.
+- `builtin-freeze` scrubs the dumped env keys from the test process: the
+  snapshot had captured the developer's inherited `CLAUDE*`/`TERM` values
+  (machine-specific, and a secret on `-u`). Only those inherited lines left the
+  snapshot.
+- E2E on the first host, mixed layout (server workspace containing the mount):
+  built-in lead read `spawnable_exec_hosts`, got `PERMISSION_DENIED (allowed:
+  builtin, <host>)` for an unknown id, spawned a worker on the remote host without
+  a cwd; the worker edited the shared README there and reported over
+  team-comms; a REST add-worker on the remote host inherited the same tree;
+  stop left no process on the host, shutdown no ssh process.

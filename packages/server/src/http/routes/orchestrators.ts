@@ -61,7 +61,8 @@ interface CreateBody {
     provider?: unknown;
     /**
      * Exec host id (docs/internal/plans/plan_exec_hosts.md §3). Body > role >
-     * built-in. Stored as the TEAM default; the lead and every worker resolve
+     * built-in, resolved HERE and stored as the TEAM default (a later edit of
+     * the role does not move the team); the lead and every worker resolve
      * from it unless they name their own.
      */
     execHost?: unknown;
@@ -385,7 +386,11 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
         defaultEffort: effort,
         defaultPermissionMode: permissionMode,
         defaultProvider: provider,
-        defaultExecHost: teamExecHost,
+        // The RESOLVED host, not the body's: a team stays where it was created.
+        // Left to the role layer (read live), a later edit of the role's
+        // default host would send this team's next workers — and a restart —
+        // to a host its tree is not on.
+        defaultExecHost: execHostId,
         execHostAllow: allow.value ?? null,
         leadPreamble: effectiveLeadPreamble,
         workerPreamble: effectiveWorkerPreamble,
