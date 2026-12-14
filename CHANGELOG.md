@@ -55,6 +55,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The deploy kit is fetched from the public repository without a token.
 - Internal plans, phase reports and design history moved to `docs/internal/`.
 
+### Fixed
+
+- codex: the default model no longer falls back to `gpt-5.5` once the
+  logged-in ChatGPT account stops listing the `gpt-5.x` line (the worker
+  died on "model is not supported"); it takes the CLI's own first listed
+  model instead.
+
 ## [0.10.4] - 2026-11-09
 
 ### Changed

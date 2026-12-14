@@ -1052,6 +1052,7 @@ export class Orchestrator {
           permissionMode: this.defaultPermissionMode,
         },
       ],
+      host: this._execHosts.get(leadHostId) ?? null,
       fallbackProvider: this.defaultProvider,
       context: { channel: 'start', orchId: this.id },
     });
@@ -1174,6 +1175,7 @@ export class Orchestrator {
           permissionMode: leadRow.permission_mode as PermissionMode,
         },
       ],
+      host: this._execHosts.get(leadRow.exec_host ?? BUILTIN_EXEC_HOST_ID) ?? null,
       fallbackProvider: this.defaultProvider,
       context: { channel: 'resume', orchId: this.id, sessionId: leadRow.id },
     });
@@ -1597,6 +1599,11 @@ export class Orchestrator {
       ],
       fallbackProvider: this.defaultProvider,
       context: { channel: 'addWorker', orchId: this.id, worker: spec.name },
+      // The worker's OWN host — its provider's default model may depend on it.
+      host:
+        this._execHosts.get(
+          spec.existingId != null ? (spec.execHost ?? BUILTIN_EXEC_HOST_ID) : this.resolveExecHostId(spec.execHost),
+        ) ?? null,
     });
     // A NEW worker execs the newest member of its alias' family; a resumed one
     // (`existingId`) keeps the model its row recorded — same agent, same model,

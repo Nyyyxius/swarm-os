@@ -506,7 +506,12 @@ export function deriveCodexCatalogue(raw: unknown): ProviderCatalogueView | null
   const family = BUILTIN_PROVIDER_DEFAULT_FAMILIES.codex;
   return {
     models: entries.map((e) => ({ value: e.slug, label: e.label })),
-    familyDefault: entries.find((e) => family.test(e.slug))?.slug ?? null,
+    // The pinned family when the account still lists it; otherwise the CLI's
+    // own first choice. This file is the set the ACCOUNT accepts, so its top
+    // entry always runs — unlike the floor in `ids.ts`, which a ChatGPT
+    // account stops accepting once its lineup moves on (`gpt-5.5` → HTTP 400
+    // "model is not supported", the worker dead inside its PTY).
+    familyDefault: (entries.find((e) => family.test(e.slug)) ?? entries[0])!.slug,
     // The codex cache carries no window figure — `PINNED_CONTEXT_LIMITS` answers
     // for `gpt-*` instead.
     contextLimits: {},

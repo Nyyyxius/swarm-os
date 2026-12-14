@@ -2829,6 +2829,12 @@ export class Session extends EventEmitter {
             remoteCommand: spawn.command,
             args: spawn.args,
             pidFile: remotePidFile(host.remote.hostRoot, this.id),
+            // Files written through the mount just now: recall the NFS
+            // delegations before an O_NONBLOCK reader (codex) meets them.
+            settlePaths: [
+              ...(this._sessionConfigDir ? [this._paths.data(this._sessionConfigDir)] : []),
+              ...(this.mcpConfigPath ? [this._paths.data(this.mcpConfigPath)] : []),
+            ],
           });
         } else if (isSshExecHost(this.execHost)) {
           const t = this.execHost.ssh;

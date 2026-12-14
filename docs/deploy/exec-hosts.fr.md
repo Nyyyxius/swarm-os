@@ -602,7 +602,8 @@ La disponibilité se calcule **par hôte** : une CLI installée sur le serveur n
 dit rien de `agent-host`. `GET /providers?execHost=agent-host` (et le sélecteur
 de provider de l'UI une fois l'hôte choisi) répond pour cet hôte : une CLI
 introuvable sous `bash -lc` là-bas est indisponible ; les modèles codex
-viennent du cache CLI de cet hôte ; opencode est toujours indisponible sur un
+viennent du cache CLI de cet hôte, tout comme le modèle par défaut d'un agent
+codex là-bas (ce qu'accepte le compte connecté sur cet hôte) ; opencode est toujours indisponible sur un
 hôte distant. Installe une CLI sur l'hôte et elle est prise en compte à la
 vérification suivante (sous 60 s, ou tout de suite avec
 `POST /exec-hosts/:id/check`).

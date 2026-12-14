@@ -22,6 +22,7 @@ import type { SessionView } from '../../modules/orchestrator/session.js';
 import { buildSessionCostViews } from '../../modules/metrics/costs.js';
 import { parseCallBucket, parseCallWindow } from '../../modules/metrics/call-usage.js';
 import {
+  PROVIDER_DEFAULT_SOURCE,
   resolveAgentDefaults,
   resolveProviderId,
   type AgentDefaultsLayer,
@@ -297,7 +298,7 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
       fallbackProvider: config.defaultProvider,
       context: { channel: 'POST /orchestrators', team: body.name },
     });
-    const model = resolved.model;
+    let model = resolved.model;
     const effort = resolved.effort;
     const permissionMode = resolved.permissionMode;
 
@@ -352,6 +353,16 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
         unavailableReason: availability.reason ?? null,
       });
       return;
+    }
+
+    // No layer named a model: the provider's own default AS SEEN FROM the
+    // team's host (codex offers what the account logged in THERE accepts).
+    if (
+      execHostId !== BUILTIN_EXEC_HOST_ID &&
+      resolved.modelFrom === PROVIDER_DEFAULT_SOURCE &&
+      adapter.defaultModelOn
+    ) {
+      model = adapter.defaultModelOn(execHost);
     }
 
     // cwd realpath validation under workspace root — the HOST's workspace for a

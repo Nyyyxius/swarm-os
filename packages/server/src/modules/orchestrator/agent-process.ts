@@ -118,6 +118,11 @@ export interface SshAgentOptions {
    * Absent ⇒ no such clause (built-in host).
    */
   pidFile?: string;
+  /**
+   * HOST paths to open (blocking) right before exec — see `buildRemoteCommand`.
+   * Absent ⇒ no such clause (built-in host).
+   */
+  settlePaths?: readonly string[];
 }
 
 /**
@@ -155,6 +160,18 @@ export function buildRemoteCommand(opts: {
    * byte for byte the historical one.
    */
   pidFile?: string | undefined;
+  /**
+   * HOST paths of files the server just wrote through the NFS mount, or of
+   * directories whose top-level files it did: each is opened once, BLOCKING,
+   * before exec. The server's NFS client may still hold a write DELEGATION on
+   * a file it has just written; a local open on the host must first recall it.
+   * A blocking open waits for that (milliseconds), but an `O_NONBLOCK` one fails
+   * with EAGAIN instead — and codex opens its `config.toml` with `O_NONBLOCK`,
+   * so a fresh codex session died on "Failed to read config file … Resource
+   * temporarily unavailable". Best-effort (`2>/dev/null;`): a missing path costs
+   * nothing. Absent ⇒ the clause disappears.
+   */
+  settlePaths?: readonly string[] | undefined;
 }): string {
   const envParts: string[] = [];
   for (const [k, v] of Object.entries(opts.remoteEnv ?? {})) {
@@ -168,7 +185,12 @@ export function buildRemoteCommand(opts: {
   const pidPrefix = opts.pidFile
     ? `{ echo "$$ $(cut -d' ' -f22 /proc/$$/stat)" > ${shellQuote(opts.pidFile)}; } 2>/dev/null; `
     : '';
-  const inner = `cd ${shellQuote(opts.remoteCwd)} && ${pidPrefix}${sourcePrefix}exec ${envPrefix}${remoteArgv}`;
+  const settleTargets = (opts.settlePaths ?? []).map((p) => `${shellQuote(p)} ${shellQuote(p)}/*`);
+  const settlePrefix =
+    settleTargets.length > 0
+      ? `for f in ${settleTargets.join(' ')}; do [ -f "$f" ] && : < "$f"; done 2>/dev/null; `
+      : '';
+  const inner = `cd ${shellQuote(opts.remoteCwd)} && ${settlePrefix}${pidPrefix}${sourcePrefix}exec ${envPrefix}${remoteArgv}`;
   return `bash -lc ${shellQuote(inner)}`;
 }
 
@@ -233,6 +255,7 @@ export class SshAgentProcess implements AgentProcess {
         remoteCommand: opts.remoteCommand,
         args: opts.args,
         pidFile: opts.pidFile,
+        settlePaths: opts.settlePaths,
       }),
     );
 

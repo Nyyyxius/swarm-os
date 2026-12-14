@@ -630,6 +630,7 @@ export function registerTeamCommsTools(
           effort: z.string(),
           permissionMode: z.string(),
           provider: z.string(),
+          exec_host: z.string(),
         }),
       },
     },
@@ -831,6 +832,7 @@ export function registerTeamCommsTools(
             effort: v.effort,
             permissionMode: v.permissionMode,
             provider: v.provider,
+            exec_host: worker.execHostId,
           },
         });
       } catch (err) {

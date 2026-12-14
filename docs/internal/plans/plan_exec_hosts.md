@@ -622,3 +622,27 @@ Follow-ups (not blocking):
   a cwd; the worker edited the shared README there and reported over
   team-comms; a REST add-worker on the remote host inherited the same tree;
   stop left no process on the host, shutdown no ssh process.
+
+### 15.1 codex on a remote host
+
+First real codex worker on the host (lead on the built-in host):
+- **NFS write delegations vs `O_NONBLOCK`** — the server's NFS client keeps
+  a write delegation on a file it has just written through the mount; a
+  local open on the host must recall it. A blocking open waits (ms), but
+  codex opens `config.toml` with `O_NONBLOCK` and got EAGAIN ("Failed to read
+  config file … Resource temporarily unavailable", every fresh session).
+  The remote command now opens the session's config dir files and MCP config
+  once, blocking, before exec (`settlePaths`, user-defined hosts only — the
+  built-in command is unchanged).
+- **Default model per host** — `resolveAgentDefaults` takes the session's
+  host and asks `defaultModelOn(host)` when no layer names a model (worker
+  spawn, lead start/resume, REST team creation, plugin `teams.create`); it
+  had always used the built-in host's catalogue, so a codex worker got a
+  model only the server's account lists.
+- **codex family default** — when the account no longer lists the pinned
+  `gpt-5.x` family, the default is the CLI cache's first listed model
+  instead of the `gpt-5.5` floor (which the API refuses).
+- `team.spawn_worker` returns the worker's `exec_host`.
+- E2E: claude lead (built-in) → codex worker on the remote host, default
+  model taken from that host's account; README edited there and reported
+  over team-comms; stop left no process on the host.

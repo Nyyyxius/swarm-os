@@ -233,7 +233,9 @@ describe('GET /providers?execHost= (exec hosts §4.6)', () => {
     expect(body.providers.find((p) => p.id === 'gemini')?.unavailableReason).toMatch(/exec host 'exec-1'/);
     const codex = body.providers.find((p) => p.id === 'codex')!;
     expect(codex.models[0]?.value).toBe('gpt-host-only');
-    expect(codex.defaults.model).toBe(BUILTIN_PROVIDER_DEFAULT_MODELS.codex);
+    // The host's account lists no gpt-5.x: its own first model, never the
+    // built-in floor it would refuse.
+    expect(codex.defaults.model).toBe('gpt-host-only');
 
     expect((await fetch(`http://127.0.0.1:${port}/providers?execHost=nope`)).status).toBe(404);
     fs.rmSync(dir, { recursive: true, force: true });

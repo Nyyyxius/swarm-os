@@ -579,7 +579,8 @@ Availability is computed **per host**: a CLI installed on the server says
 nothing about `agent-host`. `GET /providers?execHost=agent-host` (and the UI's
 provider selector once a host is chosen) answers for that host: a CLI not found
 under `bash -lc` there is unavailable; codex models come from that host's CLI
-cache; opencode is always unavailable on a remote host. Install a CLI on the
+cache, and so does a codex agent's default model there (what the account logged
+in on that host accepts); opencode is always unavailable on a remote host. Install a CLI on the
 host and it is picked up at the next host check (within 60 s, or at once with
 `POST /exec-hosts/:id/check`).
 

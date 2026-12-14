@@ -452,6 +452,9 @@ export function buildPluginApi(
               layers,
               fallbackProvider: cfg.defaultProvider,
               context: { channel: 'plugin teams.create', team: spec.name },
+              // The team runs on its role's host: the provider's own default
+              // model may depend on it (codex).
+              host: role?.defaultExecHost ? (sp.execHosts.get(role.defaultExecHost) ?? null) : null,
             })
           : {
               model: role?.defaultModel ?? cfg.defaultModel,
