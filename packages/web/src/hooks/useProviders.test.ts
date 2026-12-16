@@ -152,4 +152,41 @@ describe('useProviders', () => {
     expect(result.current.error).toMatch(/404/);
     expect(result.current.providers).toHaveLength(2);
   });
+
+  it('asks about the selected exec host, and re-fetches when it changes', async () => {
+    const spy = vi.spyOn(api, 'listProviders').mockResolvedValue(catalogue());
+    const { rerender } = renderHook(({ h }: { h: string | null }) => useProviders(h), {
+      initialProps: { h: null as string | null },
+    });
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+    // builtin keeps the historical URL: no host argument at all.
+    expect(spy).toHaveBeenLastCalledWith();
+    rerender({ h: 'remote1' });
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
+    expect(spy).toHaveBeenLastCalledWith('remote1');
+    rerender({ h: 'builtin' });
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(3));
+    expect(spy).toHaveBeenLastCalledWith();
+  });
+
+  it('drops an answer for a host the caller already moved away from', async () => {
+    let release: (v: ProvidersView) => void = () => undefined;
+    const slow = new Promise<ProvidersView>((r) => {
+      release = r;
+    });
+    const spy = vi
+      .spyOn(api, 'listProviders')
+      .mockImplementation((h?: string | null) => (h === 'slow' ? slow : Promise.resolve(catalogue())));
+    const { result, rerender } = renderHook(({ h }: { h: string }) => useProviders(h), {
+      initialProps: { h: 'slow' },
+    });
+    rerender({ h: 'builtin' });
+    await waitFor(() => expect(result.current.transport).toBe('ssh'));
+    await act(async () => {
+      release(catalogue({ transport: 'stale-answer' }));
+      await slow;
+    });
+    expect(result.current.transport).toBe('ssh');
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
 });

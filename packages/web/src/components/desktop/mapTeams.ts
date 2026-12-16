@@ -53,6 +53,7 @@ export function toNodeAgent(s: SessionView, now: number): NodeAgent {
     inbox: s.inboxCount ?? 0,
     // Multi-provider Lot 3 — carried straight through so the node can tag it.
     provider: s.provider,
+    ...(s.execHost ? { execHost: s.execHost } : {}),
   };
 }
 

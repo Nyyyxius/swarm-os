@@ -489,6 +489,8 @@ const spawner = new Spawner(config, {
 // Give the skills subsystem a live-orchestrator lookup so the REST + MCP scope
 // activation paths can fire the HOT channel (docs/internal/skills/plan-skills-importables.md §2.2).
 skillsSubsystem?.setOrchestratorLookup((id) => spawner.get(id) ?? null);
+// Exec hosts (plan §4.2) — skill assets are staged in each session's host workspace.
+skillsSubsystem?.setExecHosts(spawner.execHosts);
 
 // Connectors v2 — once an approval is decided (anywhere), settle the cards
 // still open on the OTHER connections of the team (§4.7). Never throws.
@@ -597,6 +599,8 @@ for (const desc of [
             graphifyBin: config.codegraphBin,
             engine: config.codegraphEngine,
             runTimeoutMs: config.codegraphTimeoutMs,
+            // Exec hosts (plan §4.2) — no codegraph on trees under a host mount.
+            excludedRoots: () => spawner.execHosts.mountRoots(),
             // D8.3 — memory resolved through the registry on EVERY note write, so
             // a sweep never resurrects a memory vault disabled after this start.
             memory: () => (featureRegistry.isEnabled('memory') ? memoryStore : null),
@@ -1412,6 +1416,12 @@ async function shutdown(signal: string): Promise<void> {
     await discordBotPool.stopAll();
     await handle.close();
     db.close();
+    // Close the user-defined exec hosts' mux masters (plan §4.4) LAST, once
+    // the DB is closed: awaiting `ssh -O exit` earlier gives the dying
+    // sessions' exit events time to persist `killed` over the `running` rows
+    // auto-resume needs at the next boot. Every session is stop-requested by
+    // now, so a channel dying with its master never reads as transport-lost.
+    await spawner.execHostTunnels.stopAll();
   } catch (err) {
     log.error({
       event: 'shutdown.error',

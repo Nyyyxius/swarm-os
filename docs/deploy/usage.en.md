@@ -21,6 +21,9 @@ How to operate a running instance. For install/remote access see
   confined to the container and its mounts; under `ssh` they run **on the host**
   as the SSH account, and the container isolates nothing. Read
   [SECURITY.md](../../SECURITY.md) before choosing.
+- **Execution hosts** — other machines, reached over SSH, where chosen teams,
+  roles or workers run their agents while the server stays here. Declared in
+  `<dataDir>/exec-hosts.json`; see [exec-hosts.en.md](exec-hosts.en.md).
 - **Human approvals** — a claude team in a prompting mode (`default`, `plan`,
   `acceptEdits`, set per role or per team) turns each permission prompt into an
   approval you grant or refuse from the UI or Discord.

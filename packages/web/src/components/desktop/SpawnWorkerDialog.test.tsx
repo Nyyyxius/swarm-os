@@ -579,3 +579,42 @@ describe('SpawnWorkerDialog — accessibility', () => {
     expect(document.getElementById('spawn-worker-title')).toBeInTheDocument();
   });
 });
+
+describe('SpawnWorkerDialog — exec host', () => {
+  const hosts = [
+    {
+      id: 'builtin', kind: 'local' as const, builtin: true, enabled: true, target: null,
+      maxAgents: null, liveAgents: 0,
+      health: { state: 'ok' as const, reason: null, at: 0, stale: false, details: null },
+    },
+    {
+      id: 'remote1', kind: 'ssh' as const, builtin: false, enabled: true, target: 'agent@203.0.113.7',
+      maxAgents: 2, liveAgents: 0,
+      health: { state: 'ok' as const, reason: null, at: 0, stale: false, details: null },
+    },
+  ];
+
+  it('inherits the team host and sends an override only when picked', async () => {
+    const providers = vi.spyOn(api, 'listProviders').mockResolvedValue(catalogue());
+    vi.spyOn(api, 'listExecHosts').mockResolvedValue({ hosts, fileError: null });
+    const { onSpawn } = renderDialog({ team: { ...mkOrch(), defaultExecHost: 'remote1' } });
+    const select = (await screen.findByLabelText(/^HOST/)) as HTMLSelectElement;
+    // Providers are asked about the host the worker would inherit.
+    await waitFor(() => expect(providers).toHaveBeenLastCalledWith('remote1'));
+    expect(select.value).toBe('');
+    fireEvent.change(select, { target: { value: 'builtin' } });
+    await waitFor(() => expect(providers).toHaveBeenLastCalledWith());
+    fillRequired();
+    fireEvent.click(spawnButton());
+    await waitFor(() => expect(onSpawn).toHaveBeenCalledTimes(1));
+    expect(onSpawn.mock.calls[0]?.[1]).toMatchObject({ execHost: 'builtin' });
+  });
+
+  it('shows no host control on a builtin-only instance', async () => {
+    stubProviders();
+    const spy = vi.spyOn(api, 'listExecHosts').mockResolvedValue({ hosts: [hosts[0]!], fileError: null });
+    renderDialog();
+    await waitFor(() => expect(spy).toHaveBeenCalled());
+    expect(screen.queryByLabelText(/^HOST/)).toBeNull();
+  });
+});

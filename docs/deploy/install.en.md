@@ -321,6 +321,10 @@ alias, and passes the `SWARM_OS_SSH_*` / `SWARM_OS_HOST_*` variables through
 holds only the swarm-os key: when it is unset the overlay falls back to your
 whole `~/.ssh`.
 
+The transport is instance-wide. To run only **some** teams, roles or workers on
+another machine — one with more CPU or RAM — while the rest stay here, declare
+it as an execution host: [exec-hosts.en.md](exec-hosts.en.md).
+
 ---
 
 ## 4. Install — the guided setup
@@ -615,6 +619,9 @@ procedure is in [CONTRIBUTING.md](https://github.com/Nyyyxius/swarm-os/blob/mast
 - **Everything answers 503 right after an update** — the boot gate: auto-resume
   is replaying the teams and business routes wait for it. `/health` and `/info`
   stay green; the drawer offers CHECK AGAIN.
+- **A host in `exec-hosts.json` shows `down` / a spawn there gets
+  `HOST_UNAVAILABLE`** — see the troubleshooting table of
+  [exec-hosts.en.md](exec-hosts.en.md#8-troubleshooting).
 - **Logs** — `docker compose -f examples/docker-compose.dist.yml logs -f`.
 
-See also: [usage.en.md](usage.en.md).
+See also: [usage.en.md](usage.en.md) · [exec-hosts.en.md](exec-hosts.en.md).

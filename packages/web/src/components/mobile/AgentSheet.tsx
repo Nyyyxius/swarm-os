@@ -18,6 +18,7 @@ import Composer, { type ComposerAudience, type ComposerMode } from '../desktop/C
 import ConfirmModal, { type ConfirmModalVariant } from '../desktop/ConfirmModal';
 import ConsoleOverlay from '../desktop/ConsoleOverlay';
 import ConfigTab from '../desktop/ConfigTab';
+import { HostBadge } from '../ExecHostFields';
 import { Terminal } from '../Terminal';
 import {
   statusChipClass, statusLabel, formatUptime, formatClockShort, formatRelative,
@@ -231,6 +232,7 @@ export default function AgentSheet() {
                 ⬡ {selected.provider.toUpperCase()}
               </span>
             )}
+            <HostBadge execHost={selected.execHost} />
             {hasDiscord && <span className="discord-chip">◇ DISCORD</span>}
             {team.resumeCount !== undefined && team.resumeCount > 0 && (
               <span

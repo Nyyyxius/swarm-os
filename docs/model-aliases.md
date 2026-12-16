@@ -111,5 +111,24 @@ Décisions utilisateur (2026-09-23) :
 
 ## Hors périmètre
 - opencode (`anthropic/claude-*`) : même mécanisme possible (`resolveModel` sans fallback CLI → pin),
-  lot ultérieur si besoin. codex / gemini : défaut déjà suivi par famille.
+  lot ultérieur si besoin. gemini : défaut déjà suivi par famille.
+
+## codex (2026-12-14)
+
+Même principe pour codex, avec les lignées OpenAI : `astra`, `sol`, `luna`,
+`terra`.
+- Résolution au spawn (`CodexProvider.resolveModel(model, host)`) vers le membre
+  `gpt-<version>-<famille>` de version la plus haute (`gpt-6.3-astra` >
+  `gpt-6.2-astra` > `gpt-6-astra`) dans le cache codex **du compte connecté sur
+  la machine de l'agent** (un hôte d'exécution distant répond avec son propre
+  cache). Jamais les pins : un alias doit résoudre vers un id que le compte
+  accepte.
+- La CLI codex ne connaît pas ces alias : sans membre listé (cache froid ou
+  absent), c'est le modèle par défaut du provider sur cet hôte qui tourne, jamais
+  l'alias tel quel.
+- Liste des modèles : un alias par famille présente, en tête
+  (`Astra — latest (gpt-6-astra)`).
+- `team.spawn_worker` normalise `gpt-6-astra` → `astra` (même règle que claude).
+- Pas de migration ni de changement du défaut : le défaut codex reste un id
+  concret (famille `gpt-5*`, sinon le premier modèle de la liste de la CLI).
 - Basculer les sessions **en cours** : non — un agent vivant garde son modèle jusqu'à son remplacement.

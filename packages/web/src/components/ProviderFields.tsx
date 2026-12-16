@@ -116,10 +116,17 @@ export function notificationNote(p: ProviderInfo | undefined): string | null {
 export function unavailableNote(
   p: ProviderInfo | undefined,
   transport: string | null,
+  /** Exec host the verdict is about; a non-builtin one is named instead of the transport. */
+  execHost?: string | null,
 ): string | null {
   if (!p || p.available) return null;
   const reason = p.unavailableReason ?? 'no reason reported';
-  const where = transport ? ` (transport: ${transport})` : '';
+  const where =
+    execHost && execHost !== 'builtin'
+      ? ` (exec host: ${execHost})`
+      : transport
+        ? ` (transport: ${transport})`
+        : '';
   return `${p.label} is not available${where}: ${reason}`;
 }
 

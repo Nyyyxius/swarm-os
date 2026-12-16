@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { withModule } from '../../logger.js';
+import { replaceRegularFileSync } from '../exec-hosts/safe-fs.js';
 
 const log = withModule('mcp.config');
 
@@ -76,20 +77,10 @@ export function writeSessionMcpConfig(input: McpConfigInput): McpConfigResult {
       },
     },
   };
-  // Open with O_CREAT|O_TRUNC and explicit 0600 mode in one syscall, then
-  // chmod defensively in case umask stripped the bits before the open
-  // returned (some filesystems / umasks combine surprisingly).
-  const fd = fs.openSync(filePath, 'w', 0o600);
-  try {
-    fs.writeSync(fd, JSON.stringify(body, null, 2) + '\n');
-  } finally {
-    fs.closeSync(fd);
-  }
-  try {
-    fs.chmodSync(filePath, 0o600);
-  } catch {
-    /* best-effort */
-  }
+  // Remove + exclusive create, mode 0600 set on the fd, never blocking on a
+  // special file: for a remote host this dir sits on its export, where a FIFO
+  // planted at `mcp.json` would hang a plain `open('w')` forever (`safe-fs.ts`).
+  replaceRegularFileSync(filePath, JSON.stringify(body, null, 2) + '\n', 0o600);
   return { path: filePath, url };
 }
 

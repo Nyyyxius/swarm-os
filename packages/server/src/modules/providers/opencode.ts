@@ -429,7 +429,9 @@ export class OpencodeProvider implements AgentProvider {
    * with the other adapters and currently UNUSED on purpose: opencode keeps no
    * state there and needs no shared host credential (see
    * `OPENCODE_SHARED_ENTRIES`). Kept so a future finding has somewhere to land
-   * without touching `index.ts` again.
+   * without touching `index.ts` again. Such a finding must read the session
+   * host's value (`SessionConfigRequest.hostStateDirs.opencode`) first, like
+   * codex and gemini do — this field is only the hostless fallback.
    */
   protected readonly hostDir: string | null;
 

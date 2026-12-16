@@ -6,6 +6,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { replaceRegularFileSync } from '../exec-hosts/safe-fs.js';
 import {
   isWindowsHostPath,
   WINDOWS_LINK_MANIFEST,
@@ -38,29 +39,22 @@ export const SESSION_EXEC_MODE = 0o700;
  *     re-preparing the same session id.
  *
  * `fs.rmSync` on a symlink removes the LINK and never touches its target, so
- * the shared file is safe by construction. The explicit `chmodSync` is there
- * because `writeFileSync`'s `mode` is masked by the process umask on create and
- * ignored entirely for a file that already exists.
+ * the shared file is safe by construction. The new file is created with
+ * `O_EXCL` and its mode set on the fd (`open`'s mode is masked by the umask).
  *
- * Throws whatever `writeFileSync` throws — every caller already treats a failed
- * per-session write as a phase-A failure. Only the removal is best-effort.
+ * Throws whatever the open / write throws — every caller already treats a
+ * failed per-session write as a phase-A failure. Only the removal is
+ * best-effort.
  */
 export function writeSessionFile(
   file: string,
   contents: string,
   mode: number = SESSION_FILE_MODE,
 ): void {
-  try {
-    fs.rmSync(file, { force: true });
-  } catch {
-    /* nothing to remove — or a directory we are about to fail on anyway */
-  }
-  fs.writeFileSync(file, contents, { mode });
-  try {
-    fs.chmodSync(file, mode);
-  } catch {
-    /* best-effort */
-  }
+  // Remove + exclusive create, never blocking on a special file: the per-session
+  // dir of a remote host sits on its export, where that host's account can
+  // plant a FIFO at this very path (`exec-hosts/safe-fs.ts`).
+  replaceRegularFileSync(file, contents, mode);
 }
 
 /** `writeSessionFile` for a JSON body: 2-space indent, trailing newline, 0600. */
@@ -208,6 +202,11 @@ export interface HookCommandOptions {
    * `http://127.0.0.1:<mainHttpPort>`.
    */
   hookUrl?: string | undefined;
+  /**
+   * `-m <n>` on the curl whatever the kind (user-defined exec hosts, plan
+   * §4.4). Absent ⇒ the historical flags, character for character.
+   */
+  maxTimeSec?: number | undefined;
 }
 
 /**
@@ -247,7 +246,14 @@ export function buildHookCommand(opts: HookCommandOptions & { kind: SessionHookK
     ? opts.hookUrl.replace(/\/+$/, '')
     : `http://127.0.0.1:${opts.mainHttpPort}`;
   const hookUrl = `${hookBase}/hooks/notification`;
-  const curlFlags = opts.kind === 'session.transcript' ? '-sS -m 5 -o /dev/null' : '-s';
+  const maxTime =
+    opts.maxTimeSec !== undefined ? Math.max(1, Math.floor(opts.maxTimeSec)) : undefined;
+  const curlFlags =
+    opts.kind === 'session.transcript'
+      ? `-sS -m ${maxTime ?? 5} -o /dev/null`
+      : maxTime !== undefined
+        ? `-s -m ${maxTime}`
+        : '-s';
   return (
     `payload=$(cat); ` +
     `msg=$(printf '%s' "$payload" | python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.stdin.read()))' 2>/dev/null) || ` +

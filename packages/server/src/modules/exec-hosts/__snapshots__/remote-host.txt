@@ -1,0 +1,200 @@
+## session S0 status=running configDir=<TMP>/mnt/runtime/claude/sessions/<S0>
+## session S1 status=running configDir=<TMP>/mnt/runtime/.codex-runtime/sessions/<S1>
+## spawn #0 file=ssh
+argv: -tt
+argv: -o
+argv: ControlMaster=no
+argv: -o
+argv: ControlPath=<TMP>/data/s/exec-1.sock
+argv: -o
+argv: ProxyCommand=false
+argv: -o
+argv: StrictHostKeyChecking=accept-new
+argv: -o
+argv: UserKnownHostsFile=<TMP>/data/ssh/known_hosts.exec-1
+argv: -o
+argv: BatchMode=yes
+argv: -i
+argv: /keys/exec-1
+argv: -p
+argv: 2222
+argv: agent@exec-1
+argv: --
+argv: bash -lc 'cd '\''/srv/swarm-exec/workspace/proj'\'' && for f in '\''/srv/swarm-exec/runtime/claude/sessions/<S0>'\'' '\''/srv/swarm-exec/runtime/claude/sessions/<S0>'\''/* '\''/srv/swarm-exec/runtime/mcp/orch-00000000-0000-4000-8000-000000000002/session-<S0>/mcp.json'\'' '\''/srv/swarm-exec/runtime/mcp/orch-00000000-0000-4000-8000-000000000002/session-<S0>/mcp.json'\''/*; do [ -f "$f" ] && : < "$f"; done 2>/dev/null; { echo "$$ $(cut -d'\'' '\'' -f22 /proc/$$/stat)" > '\''/srv/swarm-exec/runtime/pids/<S0>'\''; } 2>/dev/null; exec env CLAUDE_CONFIG_DIR='\''/srv/swarm-exec/runtime/claude/sessions/<S0>'\'' SWARM_OS_SESSION_ID='\''<S0>'\'' '\''claude'\'' '\''--model'\'' '\''claude-opus-4-8'\'' '\''--effort'\'' '\''high'\'' '\''--permission-mode'\'' '\''bypassPermissions'\'' '\''--append-system-prompt'\'' '\''<PREAMBLE>'\'' '\''--mcp-config=/srv/swarm-exec/runtime/mcp/orch-00000000-0000-4000-8000-000000000002/session-<S0>/mcp.json'\'' '\''--strict-mcp-config'\'' '\''--'\'' '\''LEAD TASK'\'''
+## spawn #1 file=ssh
+argv: -tt
+argv: -o
+argv: ControlMaster=no
+argv: -o
+argv: ControlPath=<TMP>/data/s/exec-1.sock
+argv: -o
+argv: ProxyCommand=false
+argv: -o
+argv: StrictHostKeyChecking=accept-new
+argv: -o
+argv: UserKnownHostsFile=<TMP>/data/ssh/known_hosts.exec-1
+argv: -o
+argv: BatchMode=yes
+argv: -i
+argv: /keys/exec-1
+argv: -p
+argv: 2222
+argv: agent@exec-1
+argv: --
+argv: bash -lc 'cd '\''/srv/swarm-exec/workspace/proj'\'' && for f in '\''/srv/swarm-exec/runtime/.codex-runtime/sessions/<S1>'\'' '\''/srv/swarm-exec/runtime/.codex-runtime/sessions/<S1>'\''/* '\''/srv/swarm-exec/runtime/.codex-runtime/sessions/<S1>/config.toml'\'' '\''/srv/swarm-exec/runtime/.codex-runtime/sessions/<S1>/config.toml'\''/*; do [ -f "$f" ] && : < "$f"; done 2>/dev/null; { echo "$$ $(cut -d'\'' '\'' -f22 /proc/$$/stat)" > '\''/srv/swarm-exec/runtime/pids/<S1>'\''; } 2>/dev/null; exec env CODEX_HOME='\''/srv/swarm-exec/runtime/.codex-runtime/sessions/<S1>'\'' SWARM_OS_SESSION_ID='\''<S1>'\'' '\''codex'\'' '\''--no-alt-screen'\'' '\''-C'\'' '\''/srv/swarm-exec/workspace/proj'\'' '\''-m'\'' '\''gpt-5.5'\'' '\''-c'\'' '\''model_reasoning_effort=xhigh'\'' '\''--dangerously-bypass-approvals-and-sandbox'\'' '\''--'\'' '\''CODEX TASK'\'''
+## mount runtime
+.codex-runtime/
+.codex-runtime/sessions/
+.codex-runtime/sessions/<S1>/
+.codex-runtime/sessions/<S1>/AGENTS.md (600)
+<PREAMBLE>
+
+<<EOF
+.codex-runtime/sessions/<S1>/auth.json -> /home/agent/.codex/auth.json
+.codex-runtime/sessions/<S1>/config.toml (600)
+# swarm-os — per-session codex config (CODEX_HOME=<TMP>/mnt/runtime/.codex-runtime/sessions/<S1>).
+#
+# Generated at session start and deleted with the session: codex keeps
+# per-session SQLite state in CODEX_HOME, and sharing it between sessions
+# would corrupt it. Only the entries in CODEX_SHARED_ENTRIES are
+# symlinked back to the operator's real ~/.codex.
+#
+# Deliberately absent:
+#   [hooks]                 — codex has no `Notification` event, and
+#                             config-declared hooks never run unattended
+#                             (they wait for an interactive review and
+#                             make the TUI print a warning banner).
+#   model / model_reasoning_effort
+#                           — they travel on the argv (`-m`, and
+#                             `-c model_reasoning_effort=…`): phase A is
+#                             not given either of them.
+#   model_instructions_file — it REPLACES the base Codex instructions, so
+#                             the agent loses its tool protocol. The role
+#                             preamble lives in AGENTS.md instead.
+
+# Fires once per completed turn with the JSON payload as argv[1].
+notify = ["/srv/swarm-exec/runtime/.codex-runtime/sessions/<S1>/notify.sh"]
+
+# Pre-accept the trust dialog for the agent's cwd. Without this entry the
+# TUI blocks on "Do you trust the contents of this directory?" and emits
+# nothing further — the PTY looks busy forever. The key must be the exact
+# absolute path passed to `-C`, as the AGENT resolves it.
+[projects."/srv/swarm-exec/workspace/proj"]
+trust_level = "trusted"
+
+# ---- swarm-os: team-comms MCP (written at spawn, removed at exit) ----
+[mcp_servers.team-comms]
+url = "http://127.0.0.1:20010/mcp/00000000-0000-4000-8000-000000000002/<SECRET1>"
+startup_timeout_sec = 30
+
+<<EOF
+.codex-runtime/sessions/<S1>/installation_id -> /home/agent/.codex/installation_id
+.codex-runtime/sessions/<S1>/memories -> /home/agent/.codex/memories
+.codex-runtime/sessions/<S1>/models_cache.json -> /home/agent/.codex/models_cache.json
+.codex-runtime/sessions/<S1>/notify.sh (700)
+#!/bin/sh
+# swarm-os per-session codex `notify` program — generated, do not edit.
+#
+# codex invokes:  notify.sh '{"type":"agent-turn-complete",…}'
+# i.e. the payload is argv[1] and stdin is EMPTY (spike S1 check 5). The
+# shared POST pipeline below reads the payload from stdin (that is how
+# Claude Code and gemini deliver it), so we pipe argv[1] into it unchanged.
+#
+# The only payload type codex emits is `agent-turn-complete` — "the turn
+# ended, the agent is now waiting" — which is exactly the edge
+# /hooks/notification records as `kind: session.waiting`.
+printf '%s' "${1-}" | {
+payload=$(cat); msg=$(printf '%s' "$payload" | python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.stdin.read()))' 2>/dev/null) || msg=$(printf '"%s"' "$(printf '%s' "$payload" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\n/\\n/g')"); body=$(printf '{"orch_id":"%s","session_id":"%s","kind":"session.waiting","message":%s}' '00000000-0000-4000-8000-000000000002' '<S1>' "$msg"); curl -s -m 5 -X POST -H 'Content-Type: application/json' -H 'Authorization: Bearer f57f8fd3277f2bf9205fc2e2b1f833cf15af40b26549ebea02ff6b1402134cab' -d "$body" 'http://127.0.0.1:20011/hooks/notification' >/dev/null 2>&1 || true
+}
+
+<<EOF
+.codex-runtime/sessions/<S1>/plugins -> /home/agent/.codex/plugins
+.codex-runtime/sessions/<S1>/rules -> /home/agent/.codex/rules
+.codex-runtime/sessions/<S1>/skills -> /home/agent/.codex/skills
+claude/
+claude/sessions/
+claude/sessions/<S0>/
+claude/sessions/<S0>/.claude.json (600)
+{
+  "userID": "remote-user",
+  "hasCompletedOnboarding": true,
+  "bypassPermissionsModeAccepted": true,
+  "projects": {
+    "/srv/swarm-exec/workspace/proj": {
+      "hasTrustDialogAccepted": true,
+      "hasCompletedProjectOnboarding": true,
+      "hasClaudeMdExternalIncludesApproved": true,
+      "allowedTools": [],
+      "mcpContextUris": [],
+      "mcpServers": {},
+      "enabledMcpjsonServers": [],
+      "disabledMcpjsonServers": []
+    }
+  }
+}
+<<EOF
+claude/sessions/<S0>/.credentials.json -> /home/agent/.claude/.credentials.json
+claude/sessions/<S0>/.last-cleanup -> /home/agent/.claude/.last-cleanup
+claude/sessions/<S0>/backups -> /home/agent/.claude/backups
+claude/sessions/<S0>/cache -> /home/agent/.claude/cache
+claude/sessions/<S0>/debug -> /home/agent/.claude/debug
+claude/sessions/<S0>/file-history -> /home/agent/.claude/file-history
+claude/sessions/<S0>/history.jsonl -> /home/agent/.claude/history.jsonl
+claude/sessions/<S0>/mcp-needs-auth-cache.json -> /home/agent/.claude/mcp-needs-auth-cache.json
+claude/sessions/<S0>/paste-cache -> /home/agent/.claude/paste-cache
+claude/sessions/<S0>/plans -> /home/agent/.claude/plans
+claude/sessions/<S0>/plugins -> /home/agent/.claude/plugins
+claude/sessions/<S0>/projects -> /home/agent/.claude/projects
+claude/sessions/<S0>/session-env -> /home/agent/.claude/session-env
+claude/sessions/<S0>/settings.json (600)
+{
+  "skipDangerousModePermissionPrompt": true,
+  "tui": "default",
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "payload=$(cat); msg=$(printf '%s' \"$payload\" | python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.stdin.read()))' 2>/dev/null) || msg=$(printf '\"%s\"' \"$(printf '%s' \"$payload\" | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g; s/\\n/\\\\n/g')\"); body=$(printf '{\"orch_id\":\"%s\",\"session_id\":\"%s\",\"kind\":\"session.waiting\",\"message\":%s}' '00000000-0000-4000-8000-000000000002' '<S0>' \"$msg\"); curl -s -m 5 -X POST -H 'Content-Type: application/json' -H 'Authorization: Bearer f57f8fd3277f2bf9205fc2e2b1f833cf15af40b26549ebea02ff6b1402134cab' -d \"$body\" 'http://127.0.0.1:20011/hooks/notification' >/dev/null 2>&1 || true"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "payload=$(cat); msg=$(printf '%s' \"$payload\" | python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.stdin.read()))' 2>/dev/null) || msg=$(printf '\"%s\"' \"$(printf '%s' \"$payload\" | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g; s/\\n/\\\\n/g')\"); body=$(printf '{\"orch_id\":\"%s\",\"session_id\":\"%s\",\"kind\":\"session.transcript\",\"message\":%s}' '00000000-0000-4000-8000-000000000002' '<S0>' \"$msg\"); curl -sS -m 5 -o /dev/null -X POST -H 'Content-Type: application/json' -H 'Authorization: Bearer f57f8fd3277f2bf9205fc2e2b1f833cf15af40b26549ebea02ff6b1402134cab' -d \"$body\" 'http://127.0.0.1:20011/hooks/notification' >/dev/null 2>&1 || true"
+          }
+        ]
+      }
+    ]
+  }
+}
+<<EOF
+claude/sessions/<S0>/shell-snapshots -> /home/agent/.claude/shell-snapshots
+claude/sessions/<S0>/tasks -> /home/agent/.claude/tasks
+claude/sessions/<S0>/telemetry -> /home/agent/.claude/telemetry
+claude/sessions/<S0>/todos -> /home/agent/.claude/todos
+mcp/
+mcp/orch-00000000-0000-4000-8000-000000000002/
+mcp/orch-00000000-0000-4000-8000-000000000002/session-<S0>/
+mcp/orch-00000000-0000-4000-8000-000000000002/session-<S0>/mcp.json (600)
+{
+  "mcpServers": {
+    "team-comms": {
+      "type": "http",
+      "url": "http://127.0.0.1:20010/mcp/00000000-0000-4000-8000-000000000002/<SECRET0>"
+    }
+  }
+}
+
+<<EOF
+seed/
+seed/claude.json (600)
+{"userID":"remote-user","hasCompletedOnboarding":true}
+<<EOF

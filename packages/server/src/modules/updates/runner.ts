@@ -30,7 +30,9 @@ import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Config } from '../../config.js';
 import { withModule } from '../../logger.js';
-import { hostExec, spawnHostJob, HOST_JOBS_SUBDIR, translateCwdForHost } from '../orchestrator/ssh-exec.js';
+import { hostExec, spawnHostJob, HOST_JOBS_SUBDIR } from '../orchestrator/ssh-exec.js';
+import { toHostPath } from '../orchestrator/path-translate.js';
+import { builtinExecHost } from '../exec-hosts/index.js';
 import {
   buildHostUpdateArgv,
   buildRestoreEnvArgv,
@@ -348,7 +350,9 @@ export class UpdateRunner {
     this.hostRun =
       opts.hostRun ??
       (async (argv, timeoutMs) => {
-        const r = await hostExec(this.config, { argv, timeoutMs });
+        // Instance-level: the updater runs docker on the machine swarm-os is
+        // deployed on, i.e. always the BUILT-IN exec host, never a session's.
+        const r = await hostExec(builtinExecHost(this.config), { argv, timeoutMs });
         return { code: r.code };
       });
     this.spawnJob =
@@ -753,6 +757,23 @@ export class UpdateRunner {
     g.resolve(reason);
   }
 
+  /**
+   * A server path under `dataDir` (the installed script, a run dir) as the
+   * built-in host sees it. Mapped from `hostDataDir` alone, without building
+   * the built-in exec host: the updater is instance-level, both paths are
+   * always under `dataDir`, `spawn` has already refused when `hostDataDir` is
+   * unset, and the ssh endpoint is not needed to compute a path. Anything else
+   * passes through, as the pre-exec-hosts `translateCwdForHost(config, …)` did.
+   */
+  private hostDataPath(p: string): string {
+    if (!this.config.hostDataDir) return p;
+    return toHostPath({
+      containerPath: p,
+      dataDir: this.config.dataDir,
+      hostDataDir: this.config.hostDataDir,
+    });
+  }
+
   /** preflight → spawn the detached host job. */
   private async spawn(runId: string, targetImage: string): Promise<void> {
     const row = this.store.get(runId);
@@ -789,8 +810,8 @@ export class UpdateRunner {
     }
 
     const argv = buildHostUpdateArgv({
-      scriptPath: translateCwdForHost(this.config, script.path),
-      runDir: translateCwdForHost(this.config, row.run_dir),
+      scriptPath: this.hostDataPath(script.path),
+      runDir: this.hostDataPath(row.run_dir),
       runId,
       hostDataDir: this.config.hostDataDir,
       dataMount: this.config.dataDir,
@@ -1037,7 +1058,7 @@ export class UpdateRunner {
       return false;
     }
     const argv = buildRestoreEnvArgv({
-      scriptPath: translateCwdForHost(this.config, script.path),
+      scriptPath: this.hostDataPath(script.path),
       envFile,
       envVar: 'SWARM_OS_IMAGE',
       envLineBefore,

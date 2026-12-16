@@ -2,6 +2,7 @@
 import NodeShape from './NodeShape';
 import type { Shape } from '../../lib/roleShape';
 import type { NodePosition } from './layoutTeams';
+import { hostBadgeLabel } from '../../lib/execHosts';
 
 /** Forme minimale d'un agent pour rendre un Node — sera satisfaite par
  * SessionView (+ shape dérivé via `shapeForRole(session.role)`). */
@@ -19,6 +20,8 @@ export interface NodeAgent {
    * click into the right panel. `undefined` on a server that predates Lot 2.
    */
   provider?: string;
+  /** Exec host (`SessionView.execHost`) — absent on `builtin`, so local nodes are unchanged. */
+  execHost?: string;
 }
 
 interface Props {
@@ -102,6 +105,9 @@ export default function Node({
         {agent.role}
         {agent.provider && (
           <tspan className="node-provider">{` · ${agent.provider.toUpperCase()}`}</tspan>
+        )}
+        {hostBadgeLabel(agent.execHost) && (
+          <tspan className="node-provider">{` · ⇄${hostBadgeLabel(agent.execHost)}`}</tspan>
         )}
       </text>
       {status === 'interrupted' && (

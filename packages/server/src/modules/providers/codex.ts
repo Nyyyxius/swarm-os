@@ -54,9 +54,11 @@
  * (`mcp/server.ts`), so it simply answers the new handshake.
  */
 
+import type { ExecHost } from '../exec-hosts/index.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { withModule } from '../../logger.js';
+import { readRegularFileSync } from '../exec-hosts/safe-fs.js';
 import type { Config, EffortLevel, PermissionMode } from '../../config.js';
 import {
   buildNotificationHookCommand,
@@ -65,7 +67,12 @@ import {
   SESSION_EXEC_MODE,
 } from './session-config.js';
 import type { ModelCatalogue } from './catalogue.js';
-import { BUILTIN_PROVIDER_DEFAULT_MODELS } from './ids.js';
+import {
+  BUILTIN_PROVIDER_DEFAULT_MODELS,
+  CODEX_MODEL_FAMILIES,
+  newestCodexMember,
+  parseCodexModelAlias,
+} from './ids.js';
 import { probeCliBinary } from './probe.js';
 import type {
   AgentProvider,
@@ -284,6 +291,7 @@ export function buildCodexNotifyScript(opts: {
   hookToken: string;
   mainHttpPort: number;
   hookUrl?: string | undefined;
+  maxTimeSec?: number | undefined;
 }): string {
   const post = buildNotificationHookCommand(opts);
   return [
@@ -317,6 +325,8 @@ export class CodexProvider implements AgentProvider {
    * one carries claude's root, and pointing codex at it would produce an agent
    * that starts, logs nothing, and is not authenticated.
    *
+   * FALLBACK only: a session carries its exec host's dir in
+   * `SessionConfigRequest.hostStateDirs`, which wins (see `_hostDirFor`).
    * `null` when the registry was built without a Config (unit tests).
    */
   protected readonly hostDir: string | null;
@@ -334,7 +344,68 @@ export class CodexProvider implements AgentProvider {
   }
 
   models(): readonly ProviderModel[] {
-    return this._catalogue?.models('codex', CODEX_MODELS) ?? CODEX_MODELS;
+    const concrete = this._catalogue?.models('codex', CODEX_MODELS) ?? CODEX_MODELS;
+    return [...this._aliasEntries(this._liveIds(null)), ...concrete];
+  }
+
+  /** The codex list of THAT host's CLI cache (exec hosts §4.6), pins as the fallback. */
+  modelsOn(host: ExecHost): readonly ProviderModel[] {
+    const concrete = this._catalogue?.modelsOnHost('codex', host, CODEX_MODELS) ?? CODEX_MODELS;
+    return [...this._aliasEntries(this._liveIds(host)), ...concrete];
+  }
+
+  /**
+   * Family alias → newest member the account on the agent's host lists
+   * (docs/model-aliases.md, "codex"): `astra` → `gpt-6.3-astra` today, the
+   * next astra the day the account offers it. A concrete id comes back
+   * unchanged. The codex CLI does not know these aliases, so an alias with no
+   * listed member (cold or missing cache) falls back to the provider default
+   * on that host rather than being exec'd as-is.
+   */
+  resolveModel(model: string, host?: ExecHost | null): string {
+    const family = parseCodexModelAlias(model);
+    if (!family) return model;
+    const target = newestCodexMember(this._liveIds(host ?? null), family);
+    const resolved = target ?? (host ? this.defaultModelOn(host) : this.defaults().model);
+    log.info({
+      event: 'model.alias_resolved',
+      provider: 'codex',
+      alias: model,
+      model: resolved,
+      host: host?.id ?? null,
+      source: target ? 'catalogue' : 'default',
+    });
+    return resolved;
+  }
+
+  /**
+   * The ids the account LISTS (its CLI cache), never the pins: an alias must
+   * resolve to something the account accepts.
+   */
+  private _liveIds(host: ExecHost | null): string[] {
+    const live = host
+      ? this._catalogue?.modelsOnHost('codex', host, [])
+      : this._catalogue?.models('codex', []);
+    return (live ?? []).map((m) => m.value);
+  }
+
+  /** One entry per family the account lists, labelled with what it resolves to now. */
+  private _aliasEntries(ids: readonly string[]): ProviderModel[] {
+    const out: ProviderModel[] = [];
+    for (const family of CODEX_MODEL_FAMILIES) {
+      const target = newestCodexMember(ids, family);
+      if (!target) continue;
+      const name = family.charAt(0).toUpperCase() + family.slice(1);
+      out.push({ value: family, label: `${name} — latest (${target})` });
+    }
+    return out;
+  }
+
+  defaultModelOn(host: ExecHost): string {
+    return (
+      this._catalogue?.defaultModelOnHost('codex', host, BUILTIN_PROVIDER_DEFAULT_MODELS.codex) ??
+      BUILTIN_PROVIDER_DEFAULT_MODELS.codex
+    );
   }
 
   defaults(): { model: string; effort: EffortLevel; permissionMode: PermissionMode } {
@@ -415,8 +486,15 @@ export class CodexProvider implements AgentProvider {
    * container's own `os.homedir()`, i.e. the namespace the agent shares with us
    * — so there we can stat and skip what is missing.
    */
+  /** The session host's `~/.codex`, or the construction-time one for a hostless request. */
+  private _hostDirFor(req: SessionConfigRequest): string | null {
+    const fromHost = req.hostStateDirs?.codex;
+    return fromHost !== undefined ? fromHost : this.hostDir;
+  }
+
   private _linkSharedState(req: SessionConfigRequest, cfgDir: string): void {
-    if (!this.hostDir) {
+    const hostDir = this._hostDirFor(req);
+    if (!hostDir) {
       log.warn({
         event: 'session.codex_shared_link_skipped',
         sessionId: req.sessionId,
@@ -426,7 +504,7 @@ export class CodexProvider implements AgentProvider {
     }
     const isSsh = req.transport === 'ssh';
     linkSharedState({
-      targetRoot: this.hostDir,
+      targetRoot: hostDir,
       configDir: cfgDir,
       entries: CODEX_SHARED_ENTRIES,
       existsCheck: !isSsh,
@@ -487,6 +565,7 @@ export class CodexProvider implements AgentProvider {
         hookToken: req.hookToken,
         mainHttpPort: req.mainHttpPort,
         hookUrl: req.hookUrl,
+        maxTimeSec: req.hookMaxTimeSec,
       }),
       SESSION_EXEC_MODE,
     );
@@ -617,7 +696,18 @@ export class CodexProvider implements AgentProvider {
    * so a second write must replace the first instead of stacking onto it.
    */
   private _rewriteMcpSection(configPath: string, block: string | null): void {
-    const raw = fs.readFileSync(configPath, 'utf8');
+    // Never a plain read: on a remote host this file sits on its export, and
+    // a FIFO planted here would block the event loop forever (`safe-fs.ts`).
+    // Something that is not OUR regular file (a link, a FIFO) holds nothing of
+    // ours to keep: start from empty and replace it below.
+    let raw: string;
+    try {
+      raw = readRegularFileSync(configPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ELOOP' && code !== 'ENOTREG') throw err;
+      raw = '';
+    }
     const idx = raw.indexOf(MCP_SECTION_MARKER);
     const head =
       idx >= 0 ? raw.slice(0, idx) : raw.length === 0 || raw.endsWith('\n') ? raw : `${raw}\n`;

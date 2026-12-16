@@ -1,5 +1,6 @@
 // packages/web/src/components/desktop/ConfigTab.tsx
 import { formatClockShort, formatCronWhen } from '../../lib/format';
+import TeamHostsSection from './TeamHostsSection';
 
 /** Forme partielle d'un team/orch nécessaire pour la tab CONFIG. */
 export interface ConfigTabTeam {
@@ -11,6 +12,16 @@ export interface ConfigTabTeam {
   leadPreamble: string | null;
   workerPreamble: string | null;
   discordWebhook?: string | null;
+  /** Team id — needed to PATCH the spawn-host allow-list. */
+  id?: string;
+  /** Exec hosts — the team's default host (`null` = role's, else builtin). */
+  execHost?: string | null;
+  /** The team's `team.spawn_worker` allow-list (`null` = role's). */
+  execHostAllow?: string[] | null;
+  /** The team's role default host, shown when the team names none. */
+  roleExecHost?: string | null;
+  /** Running/starting — the allow-list is editable on a live team only. */
+  live?: boolean;
 }
 
 /**
@@ -43,6 +54,8 @@ export interface ConfigTabAgent {
   stopReason?: string | null;
   /** Step 7 — surfaced as ERROR line when status === 'failed'. */
   lastError?: string | null;
+  /** Exec host of this agent, absent on `builtin`. */
+  execHost?: string;
 }
 
 interface Props {
@@ -121,6 +134,9 @@ export default function ConfigTab({
           )}
         </div>
       </div>
+
+      {/* EXEC HOSTS — renders nothing on an instance without remote hosts. */}
+      <TeamHostsSection team={team} agentHost={agent.execHost} />
 
       <div className="cfg-section">
         <div className="cfg-h"><span>LEAD PROMPT</span></div>

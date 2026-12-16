@@ -67,7 +67,9 @@ vi.mock('../orchestrator/agent-process.js', async (importOriginal) => {
   };
 });
 
-import { Session, buildClaudeArgs, type SessionSshTransport } from '../orchestrator/session.js';
+import { Session, buildClaudeArgs } from '../orchestrator/session.js';
+import { builtinExecHost, type ExecHost } from '../exec-hosts/index.js';
+import type { Config } from '../../config.js';
 import { CLAUDE_PROVIDER } from './claude.js';
 import { buildResumeNotice } from '../orchestrator/log-tail-reader.js';
 
@@ -138,8 +140,11 @@ const HOST_DATA_DIR = '/host/data';
 const HOST_WORKSPACE_ROOT = '/host/workspace';
 const HOST_CLAUDE_DIR = '/host/home/.claude';
 
-function sshBundle(): SessionSshTransport {
-  return {
+function sshBundle(): ExecHost {
+  // The pre-exec-hosts `SessionSshTransport` bundle, field for field, as the
+  // built-in ssh exec host it became (same names: they were Config's).
+  return builtinExecHost({
+    agentTransport: 'ssh',
     sshTarget: 'ubuntu@host.docker.internal',
     sshKey: '/keys/id_ed25519',
     sshPort: 2222,
@@ -148,15 +153,17 @@ function sshBundle(): SessionSshTransport {
     hostClaudeDir: HOST_CLAUDE_DIR,
     workspaceRoot,
     hostWorkspaceRoot: HOST_WORKSPACE_ROOT,
-  };
+  } as unknown as Config);
 }
 
 const WIN_DATA_DIR = 'C:/Users/me/.swarm-os/r-c';
 const WIN_WORKSPACE_ROOT = 'C:/r-c';
 const WIN_CLAUDE_DIR = 'C:/Users/me/.claude-rc/.claude';
 
-function windowsBundle(): SessionSshTransport {
-  return {
+function windowsBundle(): ExecHost {
+  // The built-in ssh exec host of a Windows host (`SWARM_OS_HOST_OS=windows`).
+  return builtinExecHost({
+    agentTransport: 'ssh',
     sshTarget: 'me@host.docker.internal',
     sshKey: '/keys/id_ed25519',
     sshPort: 22,
@@ -166,7 +173,7 @@ function windowsBundle(): SessionSshTransport {
     workspaceRoot,
     hostWorkspaceRoot: WIN_WORKSPACE_ROOT,
     hostOs: 'windows',
-  };
+  } as unknown as Config);
 }
 
 beforeEach(() => {
@@ -240,7 +247,7 @@ function makeSession(opts: MakeOpts = {}): Session {
     runtimeRoot: claudeRuntimeDir,
     sourceDir: opts.claudeSourceDir,
     siblingSource: opts.claudeJsonSource,
-    sshTransport: opts.windows ? windowsBundle() : opts.ssh ? sshBundle() : null,
+    execHost: opts.windows ? windowsBundle() : opts.ssh ? sshBundle() : null,
   });
   openSessions.push(s);
   return s;

@@ -1,3 +1,4 @@
+import { parseExecHostAllowField } from '../exec-host-ingress.js';
 import { Router, type Request, type Response } from 'express';
 import type {
   RoleStore,
@@ -86,6 +87,10 @@ interface RoleBody {
   defaultEffort?: unknown;
   defaultPermissionMode?: unknown;
   defaultProvider?: unknown;
+  /** Exec host id (docs/internal/plans/plan_exec_hosts.md §6). NULL = inherit. */
+  defaultExecHost?: unknown;
+  /** `team.spawn_worker` host allow-list (plan §4.5): host ids, or null. */
+  execHostAllow?: unknown;
   connectors?: unknown;
   schedule?: unknown;
   scheduleMessage?: unknown;
@@ -825,8 +830,20 @@ export function createRolesRouter(
   cronCounts?: () => Map<string, number>,
   /** Connectors v2 — live connection status per role (optional). */
   connectorStatus?: ConnectorStatusLookup,
+  /**
+   * Exec host registry — gates `defaultExecHost` (400 `UNKNOWN_EXEC_HOST`), for
+   * the same reason as `providerRegistry`: a typo is reported by the form that
+   * made it, not at the next team creation. Optional: without it the id is
+   * stored unchecked and the spawn reports it.
+   */
+  execHosts?: { get(id: string): unknown },
 ): Router {
   const router = Router();
+
+  function checkExecHost(value: string | null): { ok: true } | { ok: false; body: object } {
+    if (value == null || !execHosts || execHosts.get(value) !== undefined) return { ok: true };
+    return { ok: false, body: { error: `unknown exec host '${value}'`, code: 'UNKNOWN_EXEC_HOST' } };
+  }
 
   /**
    * Validate a role's `defaultProvider` against the registry.
@@ -996,6 +1013,12 @@ export function createRolesRouter(
     if (!dp.ok) return res.status(400).json({ error: dp.error });
     const dpKnown = checkProvider(dp.value);
     if (!dpKnown.ok) return res.status(400).json(dpKnown.body);
+    const dh = parseNullableString(body.defaultExecHost, 'defaultExecHost');
+    if (!dh.ok) return res.status(400).json({ error: dh.error });
+    const dhKnown = checkExecHost(dh.value);
+    if (!dhKnown.ok) return res.status(400).json(dhKnown.body);
+    const ha = parseExecHostAllowField(body.execHostAllow, 'execHostAllow', execHosts ?? { get: () => true });
+    if (!ha.ok) return res.status(ha.status).json(ha.body);
 
     let effort: EffortLevel | null = null;
     if (body.defaultEffort != null) {
@@ -1117,6 +1140,8 @@ export function createRolesRouter(
       defaultEffort: effort,
       defaultPermissionMode: perm,
       defaultProvider: dp.value,
+      ...(dh.value ? { defaultExecHost: dh.value } : {}),
+      ...(ha.value ? { execHostAllow: ha.value } : {}),
       connectors: cn.value,
       approval: appr.value,
       skills: coerceSkills(body.skills),
@@ -1182,6 +1207,18 @@ export function createRolesRouter(
       const known = checkProvider(r.value);
       if (!known.ok) return res.status(400).json(known.body);
       patch.defaultProvider = r.value;
+    }
+    if (body.defaultExecHost !== undefined) {
+      const r = parseNullableString(body.defaultExecHost, 'defaultExecHost');
+      if (!r.ok) return res.status(400).json({ error: r.error });
+      const known = checkExecHost(r.value);
+      if (!known.ok) return res.status(400).json(known.body);
+      patch.defaultExecHost = r.value;
+    }
+    if (body.execHostAllow !== undefined) {
+      const r = parseExecHostAllowField(body.execHostAllow, 'execHostAllow', execHosts ?? { get: () => true });
+      if (!r.ok) return res.status(r.status).json(r.body);
+      patch.execHostAllow = r.value ?? null;
     }
     if (body.defaultEffort !== undefined) {
       if (body.defaultEffort === null) {

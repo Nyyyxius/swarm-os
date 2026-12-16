@@ -133,6 +133,7 @@ import { Router, type Request, type Response } from 'express';
 import * as crypto from 'node:crypto';
 import { Spawner } from '../../modules/spawner/index.js';
 import { eventBus } from '../../events.js';
+import { BUILTIN_EXEC_HOST_ID } from '../../modules/exec-hosts/index.js';
 import { withModule } from '../../logger.js';
 import type { Notifier } from '../../modules/notify/index.js';
 import type { ApprovalStore } from '../../modules/approvals/store.js';
@@ -432,7 +433,22 @@ function readRoleApprovalSettings(
   }
 }
 
-export function createHooksRouter(
+/** What the hook logic answers; the transport (Express, raw listener) sends it. */
+export interface HookResult {
+  status: number;
+  body: object;
+}
+
+/**
+ * The pure hook logic: `(body, Authorization header) → {status, body}`.
+ * Shared by the main-port Express route (local transport, built-in host) and
+ * the hook-only loopback listener reached through the user-defined hosts'
+ * reverse forwards (`http/hook-listener.ts`, plan §4.4), so both entry points
+ * apply the exact same auth, host binding and side effects.
+ */
+export type HookHandler = (rawBody: unknown, authHeader: string) => Promise<HookResult>;
+
+export function createHookHandler(
   spawner: Spawner,
   hookToken: string,
   notifier: Notifier,
@@ -453,39 +469,46 @@ export function createHooksRouter(
    * persisted approval + its actionable notification are skipped.
    */
   features?: FeatureRegistry,
-): Router {
-  const router = Router();
+): HookHandler {
+  /**
+   * Bearer → id of the exec host it belongs to, or `null`. The instance token is
+   * the built-in host's; each user-defined host has its own derived token
+   * (`ExecHostRegistry.hostIdForHookToken`).
+   */
+  const tokenHostId = (bearer: string): string | null => {
+    if (safeEqualBytes(bearer, hookToken)) return BUILTIN_EXEC_HOST_ID;
+    try {
+      return spawner.execHosts?.hostIdForHookToken(bearer) ?? null;
+    } catch {
+      return null;
+    }
+  };
 
-  router.post('/hooks/notification', async (req: Request, res: Response) => {
+  return async (rawBody: unknown, authHeader: string): Promise<HookResult> => {
     // ---- Auth (Bearer) -------------------------------------------------
-    const authHeader = req.header('authorization') ?? req.header('Authorization') ?? '';
     const parts = authHeader.split(' ');
     if (parts.length !== 2 || parts[0] !== 'Bearer' || !parts[1]) {
-      res.status(401).json({ error: 'unauthorized' });
       log.warn({ event: 'hooks.auth_fail', reason: 'malformed' });
-      return;
+      return { status: 401, body: { error: 'unauthorized' } };
     }
-    if (!safeEqualBytes(parts[1], hookToken)) {
-      res.status(401).json({ error: 'unauthorized' });
+    const tokenHost = tokenHostId(parts[1]);
+    if (tokenHost === null) {
       log.warn({ event: 'hooks.auth_fail', reason: 'token-mismatch' });
-      return;
+      return { status: 401, body: { error: 'unauthorized' } };
     }
 
     // ---- Body validation ----------------------------------------------
-    const body = (req.body ?? {}) as HookBody;
+    const body = (rawBody ?? {}) as HookBody;
     if (typeof body.orch_id !== 'string' || body.orch_id.length === 0) {
-      res.status(400).json({ error: 'orch_id required' });
-      return;
+      return { status: 400, body: { error: 'orch_id required' } };
     }
     if (typeof body.session_id !== 'string' || body.session_id.length === 0) {
-      res.status(400).json({ error: 'session_id required' });
-      return;
+      return { status: 400, body: { error: 'session_id required' } };
     }
     const message = typeof body.message === 'string' ? body.message : '';
     const kind = typeof body.kind === 'string' ? body.kind : 'session.waiting';
     if (kind !== 'session.waiting' && kind !== 'session.transcript') {
-      res.status(400).json({ error: `unsupported kind: ${kind}` });
-      return;
+      return { status: 400, body: { error: `unsupported kind: ${kind}` } };
     }
 
     // ---- Resolve target -----------------------------------------------
@@ -497,14 +520,31 @@ export function createHooksRouter(
     const orch = spawner.get(body.orch_id);
     if (!orch) {
       log.warn({ event: 'hooks.orch_unknown', orchId: body.orch_id });
-      res.status(200).json({ ok: true, ignored: 'orch_unknown' });
-      return;
+      return { status: 200, body: { ok: true, ignored: 'orch_unknown' } };
     }
     const session = orch.getSession(body.session_id);
     if (!session) {
       log.warn({ event: 'hooks.session_unknown', orchId: body.orch_id, sessionId: body.session_id });
-      res.status(200).json({ ok: true, ignored: 'session_unknown' });
-      return;
+      return { status: 200, body: { ok: true, ignored: 'session_unknown' } };
+    }
+
+    // ---- Host binding (plan §4.5) --------------------------------------
+    // Each exec host's agents carry that host's own bearer: an event is
+    // accepted only for a session that runs on the token's host. A remote
+    // host account — which can read its token on its own disk — must not be
+    // able to flip badges, arm compactions or point the transcript tracker of
+    // a session elsewhere. 200, not 4xx (spike H6), and nothing happens.
+    const sessionHost =
+      (session as { execHostId?: string }).execHostId ?? BUILTIN_EXEC_HOST_ID;
+    if (sessionHost !== tokenHost) {
+      log.warn({
+        event: 'hooks.host_mismatch',
+        orchId: body.orch_id,
+        sessionId: body.session_id,
+        tokenHost,
+        sessionHost,
+      });
+      return { status: 200, body: { ok: true, ignored: 'host_mismatch' } };
     }
 
     // ---- Where does this agent write its transcript? -------------------
@@ -594,8 +634,7 @@ export function createHooksRouter(
         contextMarkedStale,
         msgLen: message.length,
       });
-      res.status(200).json({ ok: true, transcript: transcriptAdopted });
-      return;
+      return { status: 200, body: { ok: true, transcript: transcriptAdopted } };
     }
 
     // ---- Resolve what this callback MEANS for this provider ------------
@@ -629,8 +668,7 @@ export function createHooksRouter(
         sessionId: session.id,
         provider: providerId,
       });
-      res.status(200).json({ ok: true, ignored: 'provider_sends_no_notification' });
-      return;
+      return { status: 200, body: { ok: true, ignored: 'provider_sends_no_notification' } };
     }
 
     // ---- Turn boundary: recorded, never acted on ----------------------
@@ -638,8 +676,7 @@ export function createHooksRouter(
     // response says so explicitly, so an operator curling the endpoint can tell
     // "filtered by design" from "Discord is broken".
     if (semantics !== 'needs-human') {
-      res.status(200).json({ ok: true, notified: false, semantics });
-      return;
+      return { status: 200, body: { ok: true, notified: false, semantics } };
     }
 
     // ---- Is a DIALOG waiting for a human? (docs/auto-compact.md D5) ----
@@ -834,8 +871,30 @@ export function createHooksRouter(
         });
       });
 
-    res.status(200).json({ ok: true });
-  });
+    return { status: 200, body: { ok: true } };
+  };
+}
 
+/**
+ * The main-port route: Express shell around `createHookHandler`. Pass a
+ * prebuilt `handler` to share ONE instance with the hook-only listener.
+ */
+export function createHooksRouter(
+  spawner: Spawner,
+  hookToken: string,
+  notifier: Notifier,
+  options: HooksRouterOptions,
+  approvals?: ApprovalStore,
+  features?: FeatureRegistry,
+  handler?: HookHandler,
+): Router {
+  const handle =
+    handler ?? createHookHandler(spawner, hookToken, notifier, options, approvals, features);
+  const router = Router();
+  router.post('/hooks/notification', async (req: Request, res: Response) => {
+    const authHeader = req.header('authorization') ?? req.header('Authorization') ?? '';
+    const out = await handle(req.body, authHeader);
+    res.status(out.status).json(out.body);
+  });
   return router;
 }

@@ -37,6 +37,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api, apiErrorMessage, type OrchestratorView, type RoleView, type SkillView } from '../../api/client';
 import { useProviders } from '../../hooks/useProviders';
+import { useExecHosts } from '../../hooks/useExecHosts';
+import { hasRemoteHosts, resolveHostId } from '../../lib/execHosts';
+import { ExecHostSelect } from '../ExecHostFields';
 import {
   ModelSelect,
   ProviderSelect,
@@ -67,6 +70,7 @@ interface Props {
       preamble?: string;
       provider?: string;
       model?: string;
+      execHost?: string;
     },
   ) => Promise<{ sessionId: string }>;
 }
@@ -78,7 +82,13 @@ export default function SpawnWorkerDialog({ open, team, roles, onClose, onSpawn 
     () => roles.filter((r) => r.label !== 'ORCHESTRATOR'),
     [roles],
   );
-  const { providers, transport, refresh: refreshProviders } = useProviders();
+  const { hosts, refresh: refreshHosts } = useExecHosts();
+  // `''` = inherit: team > team's role > builtin, as the server resolves it.
+  const [execHost, setExecHost] = useState('');
+  const teamRole = roles.find((r) => r.id === team?.roleId) ?? null;
+  const inheritedHost = resolveHostId(team?.defaultExecHost, teamRole?.defaultExecHost);
+  const effectiveHost = resolveHostId(execHost, inheritedHost);
+  const { providers, transport, refresh: refreshProviders } = useProviders(effectiveHost);
   const [name, setName] = useState('');
   const [roleId, setRoleId] = useState<string>('');
   const [prompt, setPrompt] = useState('');
@@ -105,6 +115,7 @@ export default function SpawnWorkerDialog({ open, team, roles, onClose, onSpawn 
       setProvider(team?.defaultProvider ?? '');
       setModel(team?.defaultModel ?? '');
       setSelectedSkills([]);
+      setExecHost('');
       api.listSkills().then((r) => setAvailableSkills(r.skills)).catch(() => undefined);
     }
   }, [open, workerRoles, team?.defaultProvider, team?.defaultModel]);
@@ -113,6 +124,11 @@ export default function SpawnWorkerDialog({ open, team, roles, onClose, onSpawn 
     if (!open) return;
     void refreshProviders();
   }, [open, refreshProviders]);
+
+  useEffect(() => {
+    if (!open) return;
+    void refreshHosts();
+  }, [open, refreshHosts]);
 
   // Esc → onClose (parité BroadcastModal Step 12).
   useEffect(() => {
@@ -154,6 +170,8 @@ export default function SpawnWorkerDialog({ open, team, roles, onClose, onSpawn 
         // default exactly the same way.
         ...(provider ? { provider } : {}),
         ...(model ? { model } : {}),
+        // Omitted when inherited: the server's team > role > builtin applies.
+        ...(execHost ? { execHost } : {}),
       });
       // Activate selected skills at session scope post-spawn (best-effort — spawn
       // already succeeded, so we don't fail the whole operation on a skill error).
@@ -245,6 +263,28 @@ export default function SpawnWorkerDialog({ open, team, roles, onClose, onSpawn 
             </div>
           </div>
 
+          {/* HOST per worker — only when remote exec hosts exist. The
+              provider list below is re-probed on the host picked here. */}
+          {hasRemoteHosts(hosts) && (
+            <div className="field">
+              <label htmlFor="spawn-host">
+                HOST{' '}
+                <span style={{ color: execHost && execHost !== inheritedHost ? 'var(--amber)' : 'var(--text-mute)' }}>
+                  {execHost && execHost !== inheritedHost
+                    ? `// overrides ${team.name} (${inheritedHost})`
+                    : `// inherited from ${team.name}`}
+                </span>
+              </label>
+              <ExecHostSelect
+                id="spawn-host"
+                value={execHost}
+                hosts={hosts}
+                onChange={setExecHost}
+                inheritLabel={`(team default · ${inheritedHost})`}
+              />
+            </div>
+          )}
+
           {/* PROVIDER + MODEL per worker: this is how a claude lead ends up
               running codex workers. Pre-filled from the team, and each label
               states whether the current value inherits or deviates — leaving
@@ -287,9 +327,9 @@ export default function SpawnWorkerDialog({ open, team, roles, onClose, onSpawn 
             </div>
           </div>
 
-          {unavailableNote(selected, transport) && (
+          {unavailableNote(selected, transport, effectiveHost) && (
             <div className="field-warn">
-              ⚠ {unavailableNote(selected, transport)}
+              ⚠ {unavailableNote(selected, transport, effectiveHost)}
             </div>
           )}
 

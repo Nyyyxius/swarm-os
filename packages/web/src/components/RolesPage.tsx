@@ -57,6 +57,9 @@ import {
 } from './ConnectorListEditor';
 import { useShellMode } from '../hooks/useShellMode';
 import { useProviders } from '../hooks/useProviders';
+import { useExecHosts } from '../hooks/useExecHosts';
+import { hasRemoteHosts, resolveHostId } from '../lib/execHosts';
+import { ExecHostAllowPicker, ExecHostSelect, allowListText } from './ExecHostFields';
 import {
   INHERIT,
   ModelSelect,
@@ -233,6 +236,10 @@ export function RolesPage({ open, onClose, onOpenCrons, approvalsVisible = true 
         defaultEffort: role.defaultEffort,
         defaultPermissionMode: role.defaultPermissionMode,
         defaultProvider: role.defaultProvider,
+        // Exec hosts travel with the copy, like the provider (absent on a
+        // server that predates them, and then not sent at all).
+        ...(role.defaultExecHost ? { defaultExecHost: role.defaultExecHost } : {}),
+        ...(role.execHostAllow ? { execHostAllow: role.execHostAllow } : {}),
         // Connections are copied SERVER-side (secrets included, new ids): the
         // masked values echoed here are restored from the source role.
         connectors: role.connectors,
@@ -331,6 +338,11 @@ export function RolesPage({ open, onClose, onOpenCrons, approvalsVisible = true 
                 )}
                 {r.defaultProvider && (
                   <span className="tag-pill">{r.defaultProvider.toUpperCase()}</span>
+                )}
+                {r.defaultExecHost && r.defaultExecHost !== 'builtin' && (
+                  <span className="tag-pill" title="default exec host">
+                    ⇄ {r.defaultExecHost.toUpperCase()}
+                  </span>
                 )}
                 {r.defaultModel && (
                   <span className="tag-pill model">
@@ -540,12 +552,16 @@ function DefaultsSection({
   onCancel: () => void;
   onSave: (body: Partial<RoleInput>) => Promise<void>;
 }) {
+  const { hosts, refresh: refreshHosts } = useExecHosts();
+  const showHosts = hasRemoteHosts(hosts);
+  const [execHost, setExecHost] = useState('');
+  const [execHostAllow, setExecHostAllow] = useState<string[] | null>(null);
   const {
     providers,
     defaultProvider: serverDefaultProvider,
     transport,
     refresh: refreshProviders,
-  } = useProviders();
+  } = useProviders(resolveHostId(execHost));
   const [workerCount, setWorkerCount] = useState<string>('');
   const [provider, setProvider] = useState<string>(INHERIT);
   const [model, setModel] = useState<string>('');
@@ -559,6 +575,8 @@ function DefaultsSection({
   useEffect(() => {
     setWorkerCount(role.workerCount != null ? String(role.workerCount) : '');
     setProvider(role.defaultProvider ?? INHERIT);
+    setExecHost(role.defaultExecHost ?? '');
+    setExecHostAllow(role.execHostAllow ?? null);
     setModel(role.defaultModel ?? '');
     setEffort(role.defaultEffort ?? '');
     setPerm(role.defaultPermissionMode ?? '');
@@ -570,7 +588,8 @@ function DefaultsSection({
   useEffect(() => {
     if (!editing) return;
     void refreshProviders();
-  }, [editing, refreshProviders]);
+    void refreshHosts();
+  }, [editing, refreshProviders, refreshHosts]);
 
   // `null` = inherit, so the controls are filtered by the provider that would
   // actually be used.
@@ -597,6 +616,14 @@ function DefaultsSection({
         defaultEffort: (effort || null) as RoleInput['defaultEffort'],
         defaultPermissionMode: perm || null,
         defaultProvider: provider || null,
+        // Only when the controls are shown: an instance without remote hosts
+        // keeps sending exactly what it did before.
+        ...(showHosts
+          ? {
+              defaultExecHost: execHost || null,
+              execHostAllow: execHostAllow && execHostAllow.length > 0 ? execHostAllow : null,
+            }
+          : {}),
       });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -633,6 +660,14 @@ function DefaultsSection({
           <span className="v">{role.workerCount ?? '— (inherit)'}</span>
           <span className="k">PROVIDER</span>
           <span className="v">{role.defaultProvider ?? '— (inherit)'}</span>
+          {showHosts && (
+            <>
+              <span className="k">HOST</span>
+              <span className="v">{role.defaultExecHost ?? 'builtin'}</span>
+              <span className="k">SPAWN HOSTS</span>
+              <span className="v">{allowListText(role.execHostAllow, 'own host only')}</span>
+            </>
+          )}
           <span className="k">MODEL</span>
           <span className="v">{role.defaultModel ?? '— (inherit)'}</span>
           <span className="k">EFFORT</span>
@@ -675,12 +710,42 @@ function DefaultsSection({
                 setModel('');
               }}
             />
-            {unavailableNote(effectiveProvider, transport) && (
+            {unavailableNote(effectiveProvider, transport, resolveHostId(execHost)) && (
               <div className="field-warn">
-                ⚠ {unavailableNote(effectiveProvider, transport)}
+                ⚠ {unavailableNote(effectiveProvider, transport, resolveHostId(execHost))}
               </div>
             )}
           </div>
+          {showHosts && (
+            <>
+              <div className="field">
+                <label htmlFor="role-host">HOST</label>
+                <ExecHostSelect
+                  id="role-host"
+                  value={execHost}
+                  hosts={hosts}
+                  onChange={setExecHost}
+                  inheritLabel="(builtin)"
+                />
+                <div className="field-help">
+                  where teams of this role run unless the team names a host
+                </div>
+              </div>
+              <div className="field">
+                <label>
+                  SPAWN HOSTS{' '}
+                  <span style={{ color: 'var(--text-mute)' }}>
+                    {'// lead may also spawn workers on'}
+                  </span>
+                </label>
+                <ExecHostAllowPicker
+                  value={execHostAllow}
+                  hosts={hosts}
+                  onChange={setExecHostAllow}
+                />
+              </div>
+            </>
+          )}
           <div className="field">
             <label>MODEL</label>
             <ModelSelect

@@ -33,6 +33,7 @@ import { FakeProvider } from '../providers/fake.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import type { SessionRow } from '../db/index.js';
 import type { Config } from '../../config.js';
+import type { ExecHost } from '../exec-hosts/index.js';
 
 /**
  * Monitoring, Lot 11 (docs/monitoring-agents.md) — tokens in/out and the cost
@@ -1010,7 +1011,8 @@ describe('parseSshRange', () => {
 });
 
 describe('createSshRangeReader', () => {
-  const config = { agentTransport: 'ssh' } as unknown as Config;
+  // The readers only hand the host to the injected exec.
+  const config = { id: 'builtin', kind: 'ssh' } as unknown as ExecHost;
 
   function fakeExec(
     answer: { code: number | null; stdout: string; timedOut?: boolean },

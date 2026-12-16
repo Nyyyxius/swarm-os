@@ -16,6 +16,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { withModule } from '../../logger.js';
+import { readRegularFileSync } from '../exec-hosts/safe-fs.js';
 import type { EffortLevel, PermissionMode } from '../../config.js';
 import {
   writeSessionMcpConfig,
@@ -61,6 +62,12 @@ const log = withModule('session');
 
 /** Windows host: the per-session file `--append-system-prompt-file` reads. */
 export const PREAMBLE_FILENAME = 'append-system-prompt.md';
+
+/**
+ * Cap of a remote host's trust seed read: `~/.claude.json` grows with the
+ * account's project history (a few MB on a busy account), far below this.
+ */
+const SEED_MAX_BYTES = 32 * 1024 * 1024;
 
 /**
  * Whether claude's on-demand tool loading (ToolSearch) stays ON for a session
@@ -466,6 +473,7 @@ export class ClaudeProvider implements AgentProvider {
         hookToken: req.hookToken,
         mainHttpPort: req.mainHttpPort,
         hookUrl: req.hookUrl,
+        maxTimeSec: req.hookMaxTimeSec,
       });
       // Monitoring (docs/monitoring-agents.md, Lot 2) — `SessionStart` is the
       // only thing that ever tells us WHERE this agent's transcript is, and it
@@ -477,6 +485,7 @@ export class ClaudeProvider implements AgentProvider {
         hookToken: req.hookToken,
         mainHttpPort: req.mainHttpPort,
         hookUrl: req.hookUrl,
+        maxTimeSec: req.hookMaxTimeSec,
       });
       // Pre-accept the "bypass permissions mode" disclaimer at the
       // user-settings level. claude-code 2.1.143 migrates the legacy
@@ -646,7 +655,14 @@ export class ClaudeProvider implements AgentProvider {
     let base: Record<string, unknown>;
     try {
       if (!claudeJsonSrc) throw new Error('no .claude.json source path');
-      const raw = fs.readFileSync(claudeJsonSrc, 'utf8');
+      // A remote host's seed lives on its export, which that host's account
+      // can write: never follow a link planted there, never block on a FIFO
+      // swapped in for it, never slurp an unbounded file (`safe-fs.ts`; the
+      // mount is also `nosymfollow`, plan §4.2). The built-in source is read
+      // as is.
+      const raw = req.forceOnboarded
+        ? readRegularFileSync(claudeJsonSrc, { maxBytes: SEED_MAX_BYTES })
+        : fs.readFileSync(claudeJsonSrc, 'utf8');
       const parsed: unknown = JSON.parse(raw);
       base =
         parsed && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -668,6 +684,11 @@ export class ClaudeProvider implements AgentProvider {
     // We set it unconditionally: the flag means "the user has seen the
     // disclaimer once"; it's a no-op for other modes.
     base.bypassPermissionsModeAccepted = true;
+    // plan §4.3 — a remote host's seed comes from that account's own
+    // `~/.claude.json`, which on a fresh account lacks the flag: the CLI would
+    // stop on the theme / onboarding dialog. Only when asked, so the built-in
+    // host's seed stays exactly what its source file says.
+    if (req.forceOnboarded) base.hasCompletedOnboarding = true;
 
     const projectsRaw = base.projects;
     const projects: Record<string, Record<string, unknown>> =

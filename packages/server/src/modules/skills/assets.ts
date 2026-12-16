@@ -3,7 +3,7 @@
  *
  * Mirrors `plugins/agent-assets.ts`: at activation, a skill's declared assets
  * are copied into `<workspaceRoot>/.swarm-skills/<name>/` (bind-mounted, visible
- * to agents even over SSH, executable bit preserved via `fs.cpSync`). Removed at
+ * to agents even over SSH, executable bit preserved by the copy). Removed at
  * deactivation/uninstall. `skillAssetsBasePath` returns the transport-aware base
  * path the activation announcement points agents at.
  *
@@ -13,7 +13,9 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { copyTreeSafeSync } from '../exec-hosts/safe-fs.js';
 import { toHostPath } from '../orchestrator/path-translate.js';
+import { isRemoteExecHost, pathMapperFor, type ExecHost } from '../exec-hosts/index.js';
 import { withModule } from '../../logger.js';
 
 const log = withModule('skills.assets');
@@ -35,9 +37,22 @@ function destDir(workspaceRoot: string, name: string): string {
 /**
  * Agent-facing base path for a skill's assets. Container path locally; under SSH
  * the workspace bind-mount is translated to its host equivalent.
+ *
+ * `host`: the exec host of the agents the path is announced to — its workspace
+ * mapping wins, and for a user-defined host the assets live under ITS
+ * workspace. Absent ⇒ the built-in host's mapping, read from `config`. The
+ * activation notice is rendered per session, with that session's host.
  */
-export function skillAssetsBasePath(config: SkillAssetsConfig, name: string): string {
-  const containerPath = destDir(config.workspaceRoot, name);
+export function skillAssetsBasePath(
+  config: SkillAssetsConfig,
+  name: string,
+  host?: ExecHost,
+): string {
+  // A user-defined host stages under ITS workspace (`<mount>/workspace`), not
+  // the server's: its agents cannot see the server's tree (plan §4.2).
+  const root = host && isRemoteExecHost(host) ? host.paths.workspaceRoot : config.workspaceRoot;
+  const containerPath = destDir(root, name);
+  if (host) return pathMapperFor(host).workspace(containerPath);
   if (config.agentTransport === 'ssh' && config.hostWorkspaceRoot) {
     return toHostPath({
       containerPath,
@@ -74,7 +89,10 @@ export function copySkillAssets(
     }
     fs.rmSync(dest, { recursive: true, force: true });
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.cpSync(src, dest, { recursive: true, force: true });
+    // Not `cpSync`: `dest` may sit on a remote host's export, where that host
+    // can plant a FIFO inside the tree while it is copied (`safe-fs.ts`).
+    // Modes are kept (the executable bit survives).
+    copyTreeSafeSync(src, dest);
     log.info({ event: 'skills.assets_copied', skill: name, dest });
     return true;
   } catch (err) {

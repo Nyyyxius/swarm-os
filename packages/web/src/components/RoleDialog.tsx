@@ -19,6 +19,9 @@ import {
   type ConnectorDraft,
 } from './ConnectorListEditor';
 import { useProviders } from '../hooks/useProviders';
+import { useExecHosts } from '../hooks/useExecHosts';
+import { hasRemoteHosts, resolveHostId } from '../lib/execHosts';
+import { ExecHostAllowPicker, ExecHostSelect } from './ExecHostFields';
 import {
   INHERIT,
   ModelSelect,
@@ -43,6 +46,12 @@ interface SubmitBody {
   defaultPermissionMode: string | null;
   /** `null` = inherit the instance default, same convention as `defaultModel`. */
   defaultProvider: string | null;
+  /**
+   * Exec hosts — sent only when the instance declares remote hosts (the
+   * controls are hidden otherwise). `null` = builtin / no extra spawn hosts.
+   */
+  defaultExecHost?: string | null;
+  execHostAllow?: string[] | null;
   connectors: ConnectorView[];
   /** Skills activated for this role (mode 'inject'). */
   skills: SkillActivation[];
@@ -120,12 +129,16 @@ const toolsCls = `${inputCls} min-h-[64px] resize-y font-mono text-xs`;
 
 export function RoleDialog({ open, onClose, onSubmit, initial, containerStyle }: Props) {
   const editing = !!initial;
+  const { hosts, refresh: refreshHosts } = useExecHosts();
+  const showHosts = hasRemoteHosts(hosts);
+  const [execHost, setExecHost] = useState('');
+  const [execHostAllow, setExecHostAllow] = useState<string[] | null>(null);
   const {
     providers,
     defaultProvider: serverDefaultProvider,
     transport,
     refresh: refreshProviders,
-  } = useProviders();
+  } = useProviders(resolveHostId(execHost));
   const [label, setLabel] = useState('');
   const [leadPrompt, setLeadPrompt] = useState('');
   const [leadPreamble, setLeadPreamble] = useState('');
@@ -186,6 +199,8 @@ export function RoleDialog({ open, onClose, onSubmit, initial, containerStyle }:
       setWorkerPreamble(initial.workerPreamble ?? '');
       setWorkerCount(initial.workerCount != null ? String(initial.workerCount) : '');
       setProvider(initial.defaultProvider ?? INHERIT);
+      setExecHost(initial.defaultExecHost ?? '');
+      setExecHostAllow(initial.execHostAllow ?? null);
       setModel(initial.defaultModel ?? '');
       setEffort(initial.defaultEffort ?? '');
       setPerm(initial.defaultPermissionMode ?? '');
@@ -215,6 +230,8 @@ export function RoleDialog({ open, onClose, onSubmit, initial, containerStyle }:
       setWorkerPreamble('');
       setWorkerCount('');
       setProvider(INHERIT);
+      setExecHost('');
+      setExecHostAllow(null);
       setModel('');
       setEffort('');
       setPerm('');
@@ -251,6 +268,10 @@ export function RoleDialog({ open, onClose, onSubmit, initial, containerStyle }:
       .catch(() => { /* silent — Discord remains available */ });
     return () => { cancelled = true; };
   }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    void refreshHosts();
+  }, [open, refreshHosts]);
 
   // Fetch available skills on open (best-effort; empty list is fine).
   useEffect(() => {
@@ -334,6 +355,13 @@ export function RoleDialog({ open, onClose, onSubmit, initial, containerStyle }:
         defaultPermissionMode: perm || null,
         // `null` = inherit `config.defaultProvider` (nullable server-side).
         defaultProvider: provider || null,
+        // A role is the last layer: an empty allow-list and none are the same.
+        ...(showHosts
+          ? {
+              defaultExecHost: execHost || null,
+              execHostAllow: execHostAllow && execHostAllow.length > 0 ? execHostAllow : null,
+            }
+          : {}),
         connectors,
         skills: selectedSkills.map((name) => ({ name, mode: 'inject' as const })),
         autoRemoveDeadWorkers: autoRemoveDead,
@@ -443,9 +471,9 @@ export function RoleDialog({ open, onClose, onSubmit, initial, containerStyle }:
                 setModel('');
               }}
             />
-            {unavailableNote(effectiveProvider, transport) && (
+            {unavailableNote(effectiveProvider, transport, resolveHostId(execHost)) && (
               <p className="mt-1 text-[11px] text-amber-400">
-                ⚠ {unavailableNote(effectiveProvider, transport)}
+                ⚠ {unavailableNote(effectiveProvider, transport, resolveHostId(execHost))}
               </p>
             )}
           </Field>
@@ -492,6 +520,30 @@ export function RoleDialog({ open, onClose, onSubmit, initial, containerStyle }:
               <p className="mt-1 text-[11px] text-slate-400">{permissionNote(effectiveProvider)}</p>
             )}
           </Field>
+          {showHosts && (
+            <>
+              <Field label="default host">
+                <ExecHostSelect
+                  className={inputCls}
+                  value={execHost}
+                  hosts={hosts}
+                  onChange={setExecHost}
+                  inheritLabel="(builtin)"
+                />
+              </Field>
+              <div className="block">
+                <span className="block text-xs uppercase tracking-wide text-slate-400 mb-1">
+                  lead may also spawn on
+                </span>
+                <ExecHostAllowPicker
+                  value={execHostAllow}
+                  hosts={hosts}
+                  onChange={setExecHostAllow}
+                  tone="slate"
+                />
+              </div>
+            </>
+          )}
           <div className="col-span-2 mt-1">
             <label className="flex items-center gap-2 text-sm text-slate-200">
               <input

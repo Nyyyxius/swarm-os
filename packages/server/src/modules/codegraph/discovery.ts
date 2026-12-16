@@ -51,6 +51,26 @@ export interface DiscoverScopesInput {
   workspaceRoot: string;
   dataDir: string;
   pluginStore?: PluginLister | null;
+  /**
+   * Exec host mount points (docs/internal/plans/plan_exec_hosts.md §4.2):
+   * codegraph is DISABLED for any tree under one in v1. Its gate, fingerprint
+   * and watcher are synchronous walks — a 15k-file tree took 4–5 s over NFS
+   * (vs 120 ms locally), and a vanished soft mount blocks every sync call ~15 s
+   * on the event loop of the whole instance. A top-level dir that IS, sits
+   * under, or CONTAINS a mount gets no scope (the root scope already excludes
+   * every top-level dir by name).
+   */
+  excludedRoots?: readonly string[];
+}
+
+/** `dir` is, is under, or contains one of `roots`. */
+export function touchesExcludedRoot(dir: string, roots: readonly string[]): boolean {
+  const d = path.resolve(dir);
+  for (const r0 of roots) {
+    const r = path.resolve(r0);
+    if (d === r || d.startsWith(r + path.sep) || r.startsWith(d + path.sep)) return true;
+  }
+  return false;
 }
 
 /**
@@ -116,7 +136,14 @@ export function discoverScopes(input: DiscoverScopesInput): DiscoveredScope[] {
 
   // --- Workspace: the root itself + each top-level subdir --------------------
   const workspaceRoot = path.resolve(input.workspaceRoot);
-  if (fs.existsSync(workspaceRoot)) {
+  const excluded = input.excludedRoots ?? [];
+  const underMount = excluded.some((r) => {
+    const rr = path.resolve(r);
+    return workspaceRoot === rr || workspaceRoot.startsWith(rr + path.sep);
+  });
+  if (underMount) {
+    log.debug({ event: 'codegraph.workspace_under_exec_host_mount', workspaceRoot });
+  } else if (fs.existsSync(workspaceRoot)) {
     // Every non-ignored top-level subdir becomes its OWN project scope, so the
     // root scope excludes them all — it then covers only root-level files (and
     // any non-project subdirs, of which there are none by construction). This
@@ -130,7 +157,12 @@ export function discoverScopes(input: DiscoverScopesInput): DiscoveredScope[] {
     );
     push(WORKSPACE_ROOT_SCOPE_ID, 'project', workspaceRoot, childDirs);
     for (const name of childDirs) {
-      push(projectScopeId(name), 'project', path.join(workspaceRoot, name));
+      const dir = path.join(workspaceRoot, name);
+      if (excluded.length > 0 && touchesExcludedRoot(dir, excluded)) {
+        log.debug({ event: 'codegraph.scope_skipped_exec_host_mount', dir });
+        continue;
+      }
+      push(projectScopeId(name), 'project', dir);
     }
   } else {
     log.debug({ event: 'codegraph.workspace_root_missing', workspaceRoot });

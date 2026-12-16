@@ -81,6 +81,17 @@ export interface OrchestratorRow {
   // Phase 8 — auto-resume audit (visible in UI via OrchestratorView).
   last_resumed_at: string | null;
   resume_count: number;
+  /**
+   * Team-level exec host (docs/internal/plans/plan_exec_hosts.md §5). NULL = no
+   * team choice. Optional in the type (migrations-only column), like the
+   * session monitoring counters.
+   */
+  default_exec_host?: string | null;
+  /**
+   * `team.spawn_worker` host allow-list (plan §4.5), a JSON array of host ids.
+   * NULL = the team does not say (the role's list, else own host only).
+   */
+  exec_host_allow?: string | null;
 }
 
 /**
@@ -126,6 +137,10 @@ export interface RoleRow {
   default_permission_mode: string | null;
   /** NULL = inherit (instance default). Same shape as `default_model`. */
   default_provider: string | null;
+  /** Role-level exec host (plan §5). NULL = inherit (the built-in host). */
+  default_exec_host?: string | null;
+  /** Role-level `team.spawn_worker` host allow-list, JSON array. NULL = none. */
+  exec_host_allow?: string | null;
   connectors_json: string | null;
   schedule: string | null;
   schedule_message: string | null;
@@ -261,6 +276,11 @@ export interface SessionRow {
   permission_mode: string;
   /** Adapter id this agent runs under. `'claude'` for legacy rows. */
   provider: string;
+  /**
+   * Exec host the agent runs on (plan §5). NULL = the built-in host — every
+   * pre-existing row. What auto-resume brings the agent back on.
+   */
+  exec_host?: string | null;
   status: SessionStatusRow;
   pid: number | null;
   started_at: string;
@@ -557,11 +577,13 @@ export class SwarmDb {
       INSERT INTO orchestrators (
         id, name, role, role_id, status, lead_session_id, default_model, default_effort,
         default_permission_mode, default_provider, lead_preamble, worker_preamble, created_at,
-        ended_at, hidden_at, last_error, stop_reason, last_resumed_at, resume_count
+        ended_at, hidden_at, last_error, stop_reason, last_resumed_at, resume_count,
+        default_exec_host, exec_host_allow
       ) VALUES (
         @id, @name, @role, @role_id, @status, @lead_session_id, @default_model, @default_effort,
         @default_permission_mode, @default_provider, @lead_preamble, @worker_preamble, @created_at,
-        @ended_at, @hidden_at, @last_error, @stop_reason, @last_resumed_at, @resume_count
+        @ended_at, @hidden_at, @last_error, @stop_reason, @last_resumed_at, @resume_count,
+        @default_exec_host, @exec_host_allow
       )
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
@@ -579,7 +601,9 @@ export class SwarmDb {
         last_error = excluded.last_error,
         stop_reason = excluded.stop_reason,
         last_resumed_at = excluded.last_resumed_at,
-        resume_count = excluded.resume_count
+        resume_count = excluded.resume_count,
+        default_exec_host = excluded.default_exec_host,
+        exec_host_allow = excluded.exec_host_allow
         -- hidden_at intentionally NOT overwritten: once hidden, stays hidden
     `);
 
@@ -591,14 +615,14 @@ export class SwarmDb {
         last_error, stop_reason, log_path, last_activity_at, hidden_at,
         messages_processed,
         tokens_in, tokens_out, tokens_cache_read, tokens_cache_write,
-        reported_cost_usd
+        reported_cost_usd, exec_host
       ) VALUES (
         @id, @orchestrator_id, @name, @role, @type, @cwd, @initial_prompt, @model,
         @effort, @permission_mode, @provider, @status, @pid, @started_at, @ended_at, @exit_code,
         @last_error, @stop_reason, @log_path, @last_activity_at, @hidden_at,
         @messages_processed,
         @tokens_in, @tokens_out, @tokens_cache_read, @tokens_cache_write,
-        @reported_cost_usd
+        @reported_cost_usd, @exec_host
       )
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
@@ -623,7 +647,8 @@ export class SwarmDb {
         tokens_out = excluded.tokens_out,
         tokens_cache_read = excluded.tokens_cache_read,
         tokens_cache_write = excluded.tokens_cache_write,
-        reported_cost_usd = excluded.reported_cost_usd
+        reported_cost_usd = excluded.reported_cost_usd,
+        exec_host = excluded.exec_host
         -- hidden_at intentionally NOT overwritten: once hidden, stays hidden
     `);
 
@@ -991,7 +1016,7 @@ export class SwarmDb {
         auto_remove_dead_workers, auto_remove_dead_workers_delay_ms,
         cost_budget_usd, budget_action, auto_compact_pct, worker_auto_compact_pct,
         lead_tools_json, worker_tools_json, lead_mcp_tools_json, worker_mcp_tools_json,
-        created_at, updated_at
+        default_exec_host, exec_host_allow, created_at, updated_at
       ) VALUES (
         @id, @label, @lead_prompt, @lead_preamble, @worker_preamble, @worker_count,
         @default_model, @default_effort, @default_permission_mode, @default_provider,
@@ -999,7 +1024,7 @@ export class SwarmDb {
         @auto_remove_dead_workers, @auto_remove_dead_workers_delay_ms,
         @cost_budget_usd, @budget_action, @auto_compact_pct, @worker_auto_compact_pct,
         @lead_tools_json, @worker_tools_json, @lead_mcp_tools_json, @worker_mcp_tools_json,
-        @created_at, @updated_at
+        @default_exec_host, @exec_host_allow, @created_at, @updated_at
       )
     `);
     this.updateRoleStmt = this.db.prepare<RoleRow>(`
@@ -1028,6 +1053,8 @@ export class SwarmDb {
         worker_tools_json = @worker_tools_json,
         lead_mcp_tools_json = @lead_mcp_tools_json,
         worker_mcp_tools_json = @worker_mcp_tools_json,
+        default_exec_host = @default_exec_host,
+        exec_host_allow = @exec_host_allow,
         updated_at = @updated_at
       WHERE id = @id
     `);
@@ -1091,6 +1118,14 @@ export class SwarmDb {
 
   private applyMigrations(): void {
     const additions: Array<{ table: string; column: string; ddl: string }> = [
+      // Exec hosts (docs/internal/plans/plan_exec_hosts.md §5). Nullable, no
+      // default: NULL = the built-in host for sessions, "no choice at this
+      // layer" for teams and roles — exactly what every pre-existing row means.
+      { table: 'sessions',      column: 'exec_host',         ddl: 'ALTER TABLE sessions ADD COLUMN exec_host TEXT' },
+      { table: 'orchestrators', column: 'default_exec_host', ddl: 'ALTER TABLE orchestrators ADD COLUMN default_exec_host TEXT' },
+      { table: 'roles',         column: 'default_exec_host', ddl: 'ALTER TABLE roles ADD COLUMN default_exec_host TEXT' },
+      { table: 'orchestrators', column: 'exec_host_allow',   ddl: 'ALTER TABLE orchestrators ADD COLUMN exec_host_allow TEXT' },
+      { table: 'roles',         column: 'exec_host_allow',   ddl: 'ALTER TABLE roles ADD COLUMN exec_host_allow TEXT' },
       { table: 'orchestrators', column: 'role_id', ddl: 'ALTER TABLE orchestrators ADD COLUMN role_id TEXT' },
       { table: 'orchestrators', column: 'hidden_at', ddl: 'ALTER TABLE orchestrators ADD COLUMN hidden_at TEXT' },
       { table: 'sessions',      column: 'hidden_at', ddl: 'ALTER TABLE sessions ADD COLUMN hidden_at TEXT' },
@@ -1320,7 +1355,13 @@ export class SwarmDb {
 
   upsertOrchestrator(row: OrchestratorRow): void {
     try {
-      this.upsertOrchStmt.run(row);
+      // Migrations-only column: normalise so a row builder that predates it
+      // still binds every named parameter.
+      this.upsertOrchStmt.run({
+        ...row,
+        default_exec_host: row.default_exec_host ?? null,
+        exec_host_allow: row.exec_host_allow ?? null,
+      });
     } catch (err) {
       log.warn({
         event: 'db.write_failed',
@@ -1345,6 +1386,7 @@ export class SwarmDb {
         tokens_cache_read: row.tokens_cache_read ?? null,
         tokens_cache_write: row.tokens_cache_write ?? null,
         reported_cost_usd: row.reported_cost_usd ?? null,
+        exec_host: row.exec_host ?? null,
       });
     } catch (err) {
       log.warn({
@@ -1889,6 +1931,8 @@ export class SwarmDb {
       worker_tools_json: row.worker_tools_json ?? null,
       lead_mcp_tools_json: row.lead_mcp_tools_json ?? null,
       worker_mcp_tools_json: row.worker_mcp_tools_json ?? null,
+      default_exec_host: row.default_exec_host ?? null,
+      exec_host_allow: row.exec_host_allow ?? null,
     };
   }
 
