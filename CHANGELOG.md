@@ -18,11 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-16
+
 ### Fixed
 
-- The release image build pulls its Docker Hub images (QEMU's binfmt, BuildKit,
-  the Node base image) through the `mirror.gcr.io` mirror: Docker Hub's anonymous rate limit
-  (429) on the shared GitHub runners blocked the v0.14.0 image.
+- The release image build pulls its Docker Hub images (QEMU's binfmt,
+  BuildKit, the Node base image) through the `mirror.gcr.io` mirror: Docker
+  Hub's anonymous rate limit (429) on the shared GitHub runners blocked the
+  v0.14.0 build. **v0.14.0 has no image and no GitHub Release**: v0.14.1 is
+  the first published version with the 0.14.0 changes below.
 
 ## [0.14.0] - 2026-12-16
 
@@ -376,7 +380,8 @@ First versioned release: the MVP plus everything built on it until then.
 - Third-party deployment kit: `install.sh`, `.env`-driven compose file,
   bilingual install and usage guides, and image publishing to GHCR.
 
-[Unreleased]: https://github.com/Nyyyxius/swarm-os/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/Nyyyxius/swarm-os/compare/v0.14.1...HEAD
+[0.14.1]: https://github.com/Nyyyxius/swarm-os/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/Nyyyxius/swarm-os/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/Nyyyxius/swarm-os/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/Nyyyxius/swarm-os/compare/v0.11.0...v0.12.0
