@@ -4,7 +4,7 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Self-hosted web console that runs persistent teams of AI coding agents (Claude Code, Codex, Gemini, opencode) and lets you supervise them from a browser or phone.",
+  "description": "Self-hosted web console that runs persistent teams of AI coding agents (Claude Code, Codex, Gemini, opencode, Kilo) and lets you supervise them from a browser or phone.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Nyyyxius/swarm-os.git"
@@ -26,6 +26,7 @@
     "verify:claude-sessionstart": "pnpm --filter server exec tsx ../../scripts/verify-claude-sessionstart.ts",
     "verify:codex": "pnpm --filter server exec tsx ../../scripts/verify-codex.ts",
     "verify:opencode": "pnpm --filter server exec tsx ../../scripts/verify-opencode.ts",
+    "verify:kilo": "pnpm --filter server exec tsx ../../scripts/verify-kilo.ts",
     "verify:gemini": "pnpm --filter server exec tsx ../../scripts/verify-gemini.ts",
     "models:sync": "pnpm --filter server exec tsx ../../scripts/sync-models.ts"
   },

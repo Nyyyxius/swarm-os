@@ -23,6 +23,7 @@ export {
 export { CodexProvider, CODEX_SHARED_ENTRIES, CODEX_EFFORT_MAP } from './codex.js';
 export { GeminiProvider, GEMINI_SHARED_ENTRIES } from './gemini.js';
 export { OpencodeProvider, OPENCODE_SHARED_ENTRIES } from './opencode.js';
+export { KiloProvider } from './kilo.js';
 export {
   buildHookCommand,
   buildNotificationHookCommand,
@@ -60,6 +61,7 @@ export {
   BUILTIN_PROVIDER_IDS,
   DEFAULT_PROVIDER_ID,
   builtinDefaultModel,
+  canRunOnRemoteExecHost,
   CLAUDE_MODEL_FAMILIES,
   claudeFamilyOf,
   claudeFamilyPattern,
@@ -74,6 +76,7 @@ import { ProviderRegistry } from './registry.js';
 import { CLAUDE_PROVIDER } from './claude.js';
 import { CodexProvider } from './codex.js';
 import { GeminiProvider } from './gemini.js';
+import { KiloProvider } from './kilo.js';
 import { OpencodeProvider } from './opencode.js';
 
 /**
@@ -93,6 +96,7 @@ export function createBuiltinProviderRegistry(config?: Config): ProviderRegistry
   registry.register(new CodexProvider(config), { builtin: true });
   registry.register(new GeminiProvider(config), { builtin: true });
   registry.register(new OpencodeProvider(config), { builtin: true });
+  registry.register(new KiloProvider(), { builtin: true });
   return registry;
 }
 

@@ -206,6 +206,7 @@ au CLI. Doc de référence : [`providers.md`](providers.md).
 | `codex` | `codex` | `CODEX_HOME` | `<sd>/AGENTS.md` |
 | `gemini` | `gemini` | `GEMINI_CLI_HOME` (config sous `<sd>/.gemini/`) | `<sd>/.gemini/GEMINI.md` |
 | `opencode` | `opencode` | `OPENCODE_CONFIG_CONTENT` + `XDG_*` par session | `instructions[]` |
+| `kilo` | `kilo` | `KILO_CONFIG_CONTENT` + `XDG_*` par session (fork d'opencode, base commune `opencode-family.ts`) | `instructions[]` |
 
 - **Contrat en trois phases** (`types.ts`), qui préserve l'ordre d'appel
   historique de `Session` : `prepareSessionConfig` (constructeur — répertoire
@@ -228,15 +229,16 @@ au CLI. Doc de référence : [`providers.md`](providers.md).
 - **Persistance** : `orchestrators.default_provider` (défaut `claude`),
   `roles.default_provider` (NULL = hérite), `sessions.provider` — l'auto-resume
   relance chaque agent sur *son* provider.
-- **Capacités et dégradations assumées** : `effort` est faux pour `gemini` et
-  `opencode` (aucun équivalent CLI) ; seul `claude` a un vocabulaire de
+- **Capacités et dégradations assumées** : `effort` est faux pour `gemini`,
+  `opencode` et `kilo` (aucun équivalent CLI) ; seul `claude` a un vocabulaire de
   permissions (les autres déclarent le seul `bypassPermissions`) ; la sémantique
   de notification vaut `needs-human` (claude), `turn-complete` (codex, gemini —
   jamais de statut `waiting`, donc `SWARM_OS_COMPACT_ON_WAITING` sans effet) ou
-  rien (opencode, dont le flux SSE `/event` n'a pas encore de consommateur).
-- **Renommage des outils MCP** : trois adaptateurs sur quatre rendent au modèle
+  rien (opencode et kilo, dont le flux SSE `/event` n'a pas encore de consommateur).
+- **Renommage des outils MCP** : quatre adaptateurs sur cinq rendent au modèle
   des noms réécrits (`team.whoami` → `team_whoami` chez codex,
-  `mcp_team-comms_team.whoami` chez gemini, `team_team_whoami` chez opencode) ;
+  `mcp_team-comms_team.whoami` chez gemini, `team_team_whoami` chez opencode et
+  kilo) ;
   claude garde délibérément les noms pointés canoniques (cf. `providers.md`).
   `AgentProvider.mcpToolName` est la source de vérité, consommée uniquement par
   `orchestrator/preamble.ts` ; partout ailleurs le nom pointé canonique reste
@@ -244,6 +246,8 @@ au CLI. Doc de référence : [`providers.md`](providers.md).
 - **Clé OpenRouter** (provider `opencode`) : colonne `openrouter_api_key` de
   `instance_settings`, masquée par `PASSWORD_SENTINEL`, éditable à chaud depuis
   SETTINGS ▸ OPENROUTER ; `SWARM_OS_OPENROUTER_API_KEY` n'est qu'un repli dev/CI.
+- **Clé Kilo** (provider `kilo`) : même mécanique, colonne `kilo_api_key`, SETTINGS ▸
+  KILO, repli `SWARM_OS_KILO_API_KEY`.
 
 ---
 

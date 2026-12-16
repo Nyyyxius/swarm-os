@@ -16,7 +16,7 @@ How to operate a running instance. For install/remote access see
 - **Crons** — scheduled wake-ups, targeting a **role**. A role can carry any
   number of them; see [Crons](#crons) below.
 - **Permissions** — agents run with their permission prompts off by default
-  (`bypassPermissions` for claude; codex, gemini and opencode always run without
+  (`bypassPermissions` for claude; codex, gemini, opencode and kilo always run without
   prompts). What they can reach depends on the transport: under `local` they are
   confined to the container and its mounts; under `ssh` they run **on the host**
   as the SSH account, and the container isolates nothing. Read

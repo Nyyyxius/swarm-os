@@ -741,7 +741,7 @@ afterEach(async () => {
 });
 
 describe('Session + Orchestrator — opencode context usage', () => {
-  it('polls the live control plane and serializes the reading', async () => {
+  it.each(['opencode', 'kilo'])('polls the live control plane of %s and serializes the reading', async (providerId) => {
     const state = {
       sessions: [sessionRow({ id: SESSION_OLD, created: 1_788_098_024_846 })],
       messages: {
@@ -751,6 +751,7 @@ describe('Session + Orchestrator — opencode context usage', () => {
     };
     const { port, auths } = await startPlane(state);
     const { orch, lead } = makeTeam({
+      providerId,
       controlPlane: () => ({
         baseUrl: `http://127.0.0.1:${port}`,
         username: 'swarm',

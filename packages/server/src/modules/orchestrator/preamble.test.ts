@@ -100,6 +100,7 @@ const EXPECTED_WHOAMI: Record<string, string> = {
   codex: 'team_whoami',
   gemini: 'mcp_team-comms_team.whoami',
   opencode: 'team_team_whoami',
+  kilo: 'team_team_whoami',
 };
 
 function namerFor(id: string): McpToolNamer {
@@ -131,7 +132,7 @@ describe('buildPreamble — MCP tool naming per provider', () => {
     // text, and (b) the naming note, whose whole job is to show the mapping.
     // This is what catches a tool mentioned in the Markdown but absent from
     // `TEAM_TOOL_LOGICAL_NAMES`.
-    for (const id of ['codex', 'gemini', 'opencode']) {
+    for (const id of ['codex', 'gemini', 'opencode', 'kilo']) {
       for (const isLead of [true, false]) {
         const out = buildPreamble({ identity: ID, isLead, mcpToolName: namerFor(id) });
         const body = out
@@ -182,7 +183,7 @@ describe('buildPreamble — MCP tool naming per provider', () => {
   it('attaches the naming note only when names actually change', () => {
     expect(buildPreamble({ identity: ID, isLead: true, mcpToolName: namerFor('claude') })).not
       .toContain('Tool naming on this runtime');
-    for (const id of ['codex', 'gemini', 'opencode']) {
+    for (const id of ['codex', 'gemini', 'opencode', 'kilo']) {
       const out = buildPreamble({ identity: ID, isLead: true, mcpToolName: namerFor(id) });
       expect(out).toContain('Tool naming on this runtime');
       // The note must carry the mapping, not just the warning.

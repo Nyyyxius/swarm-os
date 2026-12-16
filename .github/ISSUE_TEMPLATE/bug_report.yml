@@ -61,6 +61,7 @@ body:
         - label: codex
         - label: gemini
         - label: opencode
+        - label: kilo
   - type: input
     id: host
     attributes:

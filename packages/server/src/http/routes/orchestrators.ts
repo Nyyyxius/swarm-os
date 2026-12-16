@@ -27,6 +27,7 @@ import {
   resolveProviderId,
   type AgentDefaultsLayer,
 } from '../../modules/providers/resolve.js';
+import { canRunOnRemoteExecHost } from '../../modules/providers/ids.js';
 
 const RECENT_HISTORY_LIMIT = 50;
 
@@ -321,9 +322,9 @@ export function createOrchestratorsRouter(spawner: Spawner, config: Config): Rou
     try {
       execHost = spawner.execHosts.require(execHostId);
       if (execHostId !== BUILTIN_EXEC_HOST_ID) {
-        if (provider === 'opencode') {
+        if (!canRunOnRemoteExecHost(provider)) {
           res.status(400).json({
-            error: 'opencode cannot run on a remote exec host',
+            error: `${provider} cannot run on a remote exec host`,
             code: 'INVALID_EXEC_HOST',
           });
           return;

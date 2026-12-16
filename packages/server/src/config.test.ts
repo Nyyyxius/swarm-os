@@ -133,8 +133,8 @@ describe('loadConfig', () => {
       expect(cfg.defaultModel).not.toMatch(/^claude-/);
     });
 
-    it('does the same for gemini and opencode', () => {
-      for (const provider of ['gemini', 'opencode'] as const) {
+    it('does the same for gemini, opencode and kilo', () => {
+      for (const provider of ['gemini', 'opencode', 'kilo'] as const) {
         process.env.SWARM_OS_DEFAULT_PROVIDER = provider;
         _resetConfigCacheForTesting();
         expect(loadConfig().defaultModel).toBe(

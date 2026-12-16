@@ -14,9 +14,25 @@
  * be selected per team / per agent through the API.
  */
 
-export const BUILTIN_PROVIDER_IDS = ['claude', 'codex', 'gemini', 'opencode'] as const;
+export const BUILTIN_PROVIDER_IDS = ['claude', 'codex', 'gemini', 'opencode', 'kilo'] as const;
 
 export type BuiltinProviderId = (typeof BUILTIN_PROVIDER_IDS)[number];
+
+/**
+ * Providers that cannot run on a REMOTE exec host (plan_exec_hosts §1
+ * non-goals): they are driven through an HTTP control plane on the agent
+ * machine's loopback, and the `ssh -L` forward that would reach it does not
+ * exist. By id, so the guards that only hold an id (spawn, resume, the
+ * availability gate) all ask the same question.
+ */
+const LOCAL_HOST_ONLY_PROVIDERS: ReadonlySet<string> = new Set<BuiltinProviderId>([
+  'opencode',
+  'kilo',
+]);
+
+export function canRunOnRemoteExecHost(providerId: string): boolean {
+  return !LOCAL_HOST_ONLY_PROVIDERS.has(providerId);
+}
 
 /** The historical (and still current) default: every agent used to be `claude`. */
 export const DEFAULT_PROVIDER_ID: BuiltinProviderId = 'claude';
@@ -33,7 +49,7 @@ export const DEFAULT_PROVIDER_ID: BuiltinProviderId = 'claude';
  * `codex -m claude-opus-4-8` — and the provider-scoping guard could not catch it,
  * because from its point of view the config layer WAS the codex layer.
  *
- * The four adapters read their `defaults().model` from this table rather than
+ * The adapters read their `defaults().model` from this table rather than
  * carrying their own literal, so the two can never disagree. Adapters are still
  * free to have a richer `defaults()` (effort, permission mode); only the model
  * is shared, because only the model is needed before the registry exists.
@@ -46,6 +62,7 @@ export const BUILTIN_PROVIDER_DEFAULT_MODELS: Record<BuiltinProviderId, string> 
   codex: 'gpt-5.5',
   gemini: 'gemini-3.1-pro-preview',
   opencode: 'anthropic/claude-opus-5',
+  kilo: 'anthropic/claude-opus-5',
 };
 
 /**
@@ -81,6 +98,7 @@ export const BUILTIN_PROVIDER_DEFAULT_FAMILIES: Record<BuiltinProviderId, RegExp
   codex: /^gpt-5(\.\d+)?$/,
   gemini: /^gemini-[\d.]+-pro(-preview)?$/,
   opencode: /^anthropic\/claude-opus-[\d.]+$/,
+  kilo: /^anthropic\/claude-opus-[\d.]+$/,
 };
 
 /**

@@ -2,7 +2,8 @@
  * `GET/PATCH /settings` — the per-instance singleton row.
  *
  * Since Lot 6b this route also carries the **OpenRouter API key** used by the
- * `opencode` provider, and it is the reason the header below exists.
+ * `opencode` provider, and it is the reason the header below exists. The Kilo
+ * key of the `kilo` provider travels the same way.
  *
  * WHY HERE rather than a dedicated `/providers/openrouter/credentials`:
  *  - the value lives in the same `instance_settings` row this route already
@@ -26,9 +27,10 @@ import {
   FONT_SIZE_MAX,
   FONT_SIZE_MIN,
   INSTANCE_LABEL_MAX_LEN,
+  KILO_KEY_MAX_LEN,
   OPENROUTER_KEY_MAX_LEN,
-  OPENROUTER_KEY_RE,
   PASSWORD_SENTINEL,
+  PROVIDER_KEY_RE,
   VALID_BG_TINTS,
   VALID_DENSITIES,
 } from '../../modules/settings/index.js';
@@ -41,6 +43,54 @@ interface SettingsBody {
   density?: unknown;
   darkMode?: unknown;
   openrouterApiKey?: unknown;
+  kiloApiKey?: unknown;
+}
+
+const API_KEY_FIELDS = [
+  ['openrouterApiKey', OPENROUTER_KEY_MAX_LEN],
+  ['kiloApiKey', KILO_KEY_MAX_LEN],
+] as const;
+
+/**
+ * A provider credential. Three intents, and they must stay distinguishable:
+ *   sentinel  → the operator did not retype it, keep the stored key;
+ *   null / '' → delete it (the sentinel alone cannot express this);
+ *   anything else → store it.
+ * The error messages never echo the value back — a 400 that quotes a mistyped
+ * credential puts it in a log or a screenshot.
+ */
+function parseApiKey(
+  field: string,
+  value: unknown,
+  maxLen: number,
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  if (value === null) return { ok: true, value: null };
+  if (typeof value !== 'string') {
+    return { ok: false, error: `${field} must be a string or null` };
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return { ok: true, value: null };
+  // Passed straight through for the store to interpret as "keep". MUST be tested
+  // before the charset check below: the sentinel is U+2022, i.e. deliberately
+  // outside the printable-ASCII set a real key lives in, so validating it as a
+  // key would 400 every save that leaves the masked field untouched — a form
+  // that refuses to save anything else.
+  if (trimmed === PASSWORD_SENTINEL) return { ok: true, value: PASSWORD_SENTINEL };
+  if (trimmed.length > maxLen) {
+    return { ok: false, error: `${field} must be ≤ ${maxLen} chars` };
+  }
+  // Rejected rather than stored: this value ends up in a 0600 env file sourced by
+  // the agent's remote shell. `shellQuote` already makes it inert, so this is
+  // defence in depth AND a paste check — an embedded space or newline is a
+  // truncated copy, and it would fail authentication at spawn time with nothing
+  // pointing back here.
+  if (!PROVIDER_KEY_RE.test(trimmed)) {
+    return {
+      ok: false,
+      error: `${field} must be printable ASCII with no spaces — check for a truncated paste`,
+    };
+  }
+  return { ok: true, value: trimmed };
 }
 
 /**
@@ -122,48 +172,11 @@ function parsePatch(
     patch.darkMode = body.darkMode;
   }
 
-  // OpenRouter credential. Three intents, and they must stay distinguishable:
-  //   sentinel  → the operator did not retype it, keep the stored key;
-  //   null / '' → delete it (the sentinel alone cannot express this);
-  //   anything else → store it.
-  // The error messages never echo the value back — a 400 that quotes a
-  // mistyped credential puts it in a log or a screenshot.
-  if (body.openrouterApiKey !== undefined) {
-    if (body.openrouterApiKey === null) {
-      patch.openrouterApiKey = null;
-    } else if (typeof body.openrouterApiKey !== 'string') {
-      return { ok: false, error: 'openrouterApiKey must be a string or null' };
-    } else {
-      const trimmed = body.openrouterApiKey.trim();
-      if (trimmed.length === 0) {
-        patch.openrouterApiKey = null;
-      } else if (trimmed === PASSWORD_SENTINEL) {
-        // Passed straight through for the store to interpret as "keep". MUST be
-        // tested before the charset check below: the sentinel is U+2022, i.e.
-        // deliberately outside the printable-ASCII set a real key lives in, so
-        // validating it as a key would 400 every save that leaves the masked
-        // field untouched — a form that refuses to save anything else.
-        patch.openrouterApiKey = PASSWORD_SENTINEL;
-      } else if (trimmed.length > OPENROUTER_KEY_MAX_LEN) {
-        return {
-          ok: false,
-          error: `openrouterApiKey must be ≤ ${OPENROUTER_KEY_MAX_LEN} chars`,
-        };
-      } else if (!OPENROUTER_KEY_RE.test(trimmed)) {
-        // Rejected rather than stored: this value ends up in a 0600 env file
-        // sourced by the agent's remote shell. `shellQuote` already makes it
-        // inert, so this is defence in depth AND a paste check — an embedded
-        // space or newline is a truncated copy, and it would fail
-        // authentication at spawn time with nothing pointing back here.
-        return {
-          ok: false,
-          error:
-            'openrouterApiKey must be printable ASCII with no spaces — check for a truncated paste',
-        };
-      } else {
-        patch.openrouterApiKey = trimmed;
-      }
-    }
+  for (const [field, maxLen] of API_KEY_FIELDS) {
+    if (body[field] === undefined) continue;
+    const parsed = parseApiKey(field, body[field], maxLen);
+    if (!parsed.ok) return parsed;
+    patch[field] = parsed.value;
   }
 
   return { ok: true, value: patch };

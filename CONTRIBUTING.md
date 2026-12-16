@@ -18,7 +18,7 @@ Security issues do **not** go in public issues: see [SECURITY.md](SECURITY.md).
   native code at install time (on Debian/Ubuntu: `python3 make g++`).
 - **git**.
 - Optional: **Docker** to build and smoke-test the image, and an
-  authenticated **Claude Code CLI** (or codex / gemini / opencode) if you want
+  authenticated **Claude Code CLI** (or codex / gemini / opencode / kilo) if you want
   to run real agents locally. The test suite never needs one.
 
 ## Getting started
@@ -132,7 +132,7 @@ constraint.
 There are also spike-style harnesses that exercise the real HTTP/MCP stack
 (`pnpm --filter server verify:phase2` … `verify:phase5`) and probes of the real
 agent CLIs (`pnpm verify:claude`, `verify:codex`, `verify:gemini`,
-`verify:opencode`, `verify:claude-sessionstart`). The CLI probes need the
+`verify:opencode`, `verify:kilo`, `verify:claude-sessionstart`). The CLI probes need the
 corresponding CLI installed and logged in; they are tools for checking a new
 CLI release, not part of the regular checks.
 
@@ -141,7 +141,7 @@ CLI release, not part of the regular checks.
 swarm-os is a pnpm monorepo. One running instance manages one project: a
 **Spawner** runs N **orchestrators** (teams), each made of **1 lead + N
 workers**. Every agent is a real CLI process (`claude`, `codex`, `gemini`,
-`opencode`) driven in a PTY; agents talk to each other through a mailbox
+`opencode`, `kilo`) driven in a PTY; agents talk to each other through a mailbox
 (in memory, written through to SQLite) exposed as MCP tools over a loopback HTTP server.
 
 ```

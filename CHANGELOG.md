@@ -18,6 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `kilo` agent provider: agents on Kilo CLI (`@kilocode/cli`), with models
+  through the Kilo Gateway. Same shape and same limits as `opencode`, which it
+  forks. It needs a Kilo API key, entered in SETTINGS ▸ KILO (fallback:
+  `SWARM_OS_KILO_API_KEY`): a `kilo` sign-in on the host is not used. Kilo's
+  telemetry and default plugins are turned off. `pnpm verify:kilo` checks a new
+  CLI release against the adapter.
+
 ### Fixed
 
 - The release image build pulls its Docker Hub images (BuildKit, the Node base

@@ -162,6 +162,8 @@ CREATE TABLE IF NOT EXISTS instance_settings (
   -- NOTE: also added by SwarmDb.applyMigrations() — an existing DB only gets
   -- the column through the ALTER, since CREATE TABLE IF NOT EXISTS skips.
   openrouter_api_key TEXT,
+  -- Kilo Gateway key of the `kilo` provider. Same rules as the key above.
+  kilo_api_key TEXT,
   updated_at TEXT NOT NULL              -- ISO 8601
 );
 

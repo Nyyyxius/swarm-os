@@ -25,7 +25,7 @@ describe('keystrokeFor (claude permission prompt)', () => {
 
 describe('keystrokeFor (no mapping)', () => {
   it('returns null for bypass-only providers (no prompt to answer today)', () => {
-    for (const p of ['codex', 'gemini', 'opencode']) {
+    for (const p of ['codex', 'gemini', 'opencode', 'kilo']) {
       expect(keystrokeFor(p, 'approve')).toBeNull();
       expect(keystrokeFor(p, 'deny')).toBeNull();
     }

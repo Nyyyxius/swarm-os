@@ -17,7 +17,8 @@
  * The second non-visual tenant is the OpenRouter API key (multi-provider Lot
  * 6b) — a real credential, and the reason this module now has a masking
  * discipline rather than being a plain row mapper. Read the block above
- * `openrouterApiKey` before touching it.
+ * `openrouterApiKey` before touching it. The Kilo key is a second one, under
+ * exactly the same rules.
  *
  * Persistence: singleton row `instance_settings(id='current')` in SQLite.
  * The row is created lazily on first PATCH — until then, `get()` returns the
@@ -77,6 +78,11 @@ export interface InstanceSettings {
    * `null`/`''` (= delete), exactly like a plugin password field.
    */
   openrouterApiKey: typeof PASSWORD_SENTINEL | null;
+  /**
+   * Kilo Gateway API key, **MASKED** — same contract as `openrouterApiKey` above,
+   * plaintext through `SettingsStore.getKiloApiKey()` only.
+   */
+  kiloApiKey: typeof PASSWORD_SENTINEL | null;
   /** ISO 8601 timestamp of the last PATCH (or DEFAULT_UPDATED_AT before first PATCH). */
   updatedAt: string;
 }
@@ -85,12 +91,13 @@ export interface InstanceSettings {
  * The row as it really is, credential included. Internal to this module —
  * nothing outside it should be able to hold this shape by accident.
  */
-type StoredSettings = Omit<InstanceSettings, 'openrouterApiKey'> & {
+type StoredSettings = Omit<InstanceSettings, 'openrouterApiKey' | 'kiloApiKey'> & {
   openrouterApiKey: string | null;
+  kiloApiKey: string | null;
 };
 
 export type InstanceSettingsPatch = Partial<
-  Omit<InstanceSettings, 'updatedAt' | 'openrouterApiKey'>
+  Omit<InstanceSettings, 'updatedAt' | 'openrouterApiKey' | 'kiloApiKey'>
 > & {
   /**
    * Plaintext key to store, `PASSWORD_SENTINEL` to keep the stored one, or
@@ -100,6 +107,8 @@ export type InstanceSettingsPatch = Partial<
    * is a distinct case and not folded into "empty means unchanged".
    */
   openrouterApiKey?: string | null;
+  /** Same three cases as `openrouterApiKey`. */
+  kiloApiKey?: string | null;
 };
 
 export const VALID_BG_TINTS: readonly BgTint[] = ['warm', 'neutral', 'cool'];
@@ -116,13 +125,18 @@ export const ACCENT_HEX_RE = /^#[0-9a-fA-F]{6}$/;
  */
 export const OPENROUTER_KEY_MAX_LEN = 512;
 /**
- * Printable ASCII, no whitespace. This value is written into a 0600 env file
+ * Kilo's docs describe its keys as JWTs, i.e. several hundred characters; the one
+ * we tested is 58 (`kilo_…`). The bound leaves room for both.
+ */
+export const KILO_KEY_MAX_LEN = 4096;
+/**
+ * Printable ASCII, no whitespace — for both keys. The value is written into a 0600 env file
  * that the agent's remote shell SOURCES (`session.ts:_writeSecretEnvFile`);
  * `shellQuote` already makes any byte inert there, so this regex is defence in
  * depth plus a paste check — a key carrying a space or a newline is a truncated
  * copy that would fail authentication at spawn time with nothing to point at.
  */
-export const OPENROUTER_KEY_RE = /^[\x21-\x7e]+$/;
+export const PROVIDER_KEY_RE = /^[\x21-\x7e]+$/;
 
 /**
  * Sentinel `updatedAt` used when the DB row is absent. Stable so the web
@@ -140,12 +154,14 @@ export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
   darkMode: true,
   dismissedUpdateVersion: null,
   openrouterApiKey: null,
+  kiloApiKey: null,
   updatedAt: DEFAULT_UPDATED_AT,
 };
 
 const DEFAULT_STORED_SETTINGS: StoredSettings = {
   ...DEFAULT_INSTANCE_SETTINGS,
   openrouterApiKey: null,
+  kiloApiKey: null,
 };
 
 function rowToSettings(row: InstanceSettingsRow): StoredSettings {
@@ -161,6 +177,7 @@ function rowToSettings(row: InstanceSettingsRow): StoredSettings {
     // key away instead of saying "nothing dismissed".
     dismissedUpdateVersion: row.dismissed_update_version ?? null,
     openrouterApiKey: row.openrouter_api_key ?? null,
+    kiloApiKey: row.kilo_api_key ?? null,
     updatedAt: row.updated_at,
   };
 }
@@ -176,13 +193,14 @@ function settingsToRow(s: StoredSettings): InstanceSettingsRow {
     dark_mode: s.darkMode ? 1 : 0,
     dismissed_update_version: s.dismissedUpdateVersion,
     openrouter_api_key: s.openrouterApiKey,
+    kilo_api_key: s.kiloApiKey,
     updated_at: s.updatedAt,
   };
 }
 
 /**
  * The single choke point between the stored row and everything that serves it.
- * Replaces the credential with the sentinel — the plugin mechanic
+ * Replaces each credential with the sentinel — the plugin mechanic
  * (`redactConfigForRead`, `plugins/config-schema.ts`) applied to a typed field:
  * a non-empty stored value becomes `PASSWORD_SENTINEL`, an absent one stays
  * `null` so the UI can tell "configured" from "not configured".
@@ -192,6 +210,7 @@ function maskSettings(s: StoredSettings): InstanceSettings {
     ...s,
     openrouterApiKey:
       s.openrouterApiKey && s.openrouterApiKey.length > 0 ? PASSWORD_SENTINEL : null,
+    kiloApiKey: s.kiloApiKey && s.kiloApiKey.length > 0 ? PASSWORD_SENTINEL : null,
   };
 }
 
@@ -244,6 +263,15 @@ export class SettingsStore {
     return key && key.length > 0 ? key : null;
   }
 
+  /**
+   * The Kilo Gateway API key in clear, or `null`. Same contract as
+   * `getOpenRouterApiKey`; the only legitimate caller is the kilo adapter.
+   */
+  getKiloApiKey(): string | null {
+    const key = this._read().kiloApiKey;
+    return key && key.length > 0 ? key : null;
+  }
+
   /** The stored row, credential included. Private — see `get()`. */
   private _read(): StoredSettings {
     const row = this.db.getInstanceSettings();
@@ -271,6 +299,7 @@ export class SettingsStore {
           ? patch.dismissedUpdateVersion
           : current.dismissedUpdateVersion,
       openrouterApiKey: resolveApiKeyWrite(patch.openrouterApiKey, current.openrouterApiKey),
+      kiloApiKey: resolveApiKeyWrite(patch.kiloApiKey, current.kiloApiKey),
       updatedAt: new Date().toISOString(),
     };
     this.db.upsertInstanceSettings(settingsToRow(next));
@@ -286,9 +315,9 @@ export class SettingsStore {
    * resurrect an update badge the operator had dismissed would be a surprise
    * with no visible cause.
    *
-   * `openrouterApiKey` is preserved for a stronger version of the same reason:
+   * The two API keys are preserved for a stronger version of the same reason:
    * a theme reset that silently revoked a credential would take every opencode
-   * team offline with no visible cause and nothing to correlate it to. Deleting
+   * or kilo team offline with no visible cause and nothing to correlate it to. Deleting
    * the key has its own explicit gesture (PATCH with `null`).
    */
   reset(): InstanceSettings {
@@ -297,6 +326,7 @@ export class SettingsStore {
       ...DEFAULT_STORED_SETTINGS,
       dismissedUpdateVersion: current.dismissedUpdateVersion,
       openrouterApiKey: current.openrouterApiKey,
+      kiloApiKey: current.kiloApiKey,
       updatedAt: new Date().toISOString(),
     };
     this.db.upsertInstanceSettings(settingsToRow(next));

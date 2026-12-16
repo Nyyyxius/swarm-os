@@ -32,7 +32,7 @@ import {
 import type { SessionRow } from '../db/index.js';
 import type { DiscordBotPool } from '../discord/pool.js';
 import type { ConnectorRegistry } from '../plugins/connector-registry.js';
-import { createBuiltinProviderRegistry } from '../providers/index.js';
+import { canRunOnRemoteExecHost, createBuiltinProviderRegistry } from '../providers/index.js';
 import type { ModelCatalogue } from '../providers/catalogue.js';
 import { ProviderAvailabilityCache } from '../providers/availability.js';
 import type { ProviderRegistry } from '../providers/registry.js';
@@ -379,11 +379,12 @@ export class Spawner {
       deps.execHostTunnels ??
       new HostTunnels(this.execHosts, config, {
         // The host check resolves every provider CLI that can run remotely —
-        // read live, a plugin may register one later. opencode cannot (§1).
+        // read live, a plugin may register one later. opencode and
+        // kilo cannot (§1).
         binaries: () =>
           this.providerRegistry
             .list()
-            .filter((p) => p.id !== 'opencode')
+            .filter((p) => canRunOnRemoteExecHost(p.id))
             .map((p) => p.binary),
         liveSessions: (hostId) => this.liveSessionsOnHost(hostId),
       });
@@ -1073,7 +1074,7 @@ export class Spawner {
    * definition changes. On a remote host every probe first needs the host
    * usable (`ensureReady`, which also runs the full check on a cold host), a
    * binary the last check did not find is unavailable without another round
-   * trip, and opencode is unavailable by design. Throws `ExecHostConfigError`
+   * trip, and opencode / kilo are unavailable by design. Throws `ExecHostConfigError`
    * for an unknown host.
    */
   providerAvailabilityFor(hostId: string | null | undefined): ProviderAvailabilityCache {
@@ -1090,8 +1091,8 @@ export class Spawner {
       config: this.config,
       host,
       gate: async (providerId) => {
-        if (providerId === 'opencode') {
-          return { available: false, reason: `opencode cannot run on a remote exec host ('${id}')` };
+        if (!canRunOnRemoteExecHost(providerId)) {
+          return { available: false, reason: `${providerId} cannot run on a remote exec host ('${id}')` };
         }
         try {
           await tunnels.ensureReady(host);

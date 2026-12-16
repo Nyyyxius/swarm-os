@@ -16,8 +16,8 @@ Comment opérer une instance en marche. Pour l'install / l'accès distant, voir
 - **Crons** — réveils programmés, visant un **rôle**. Un rôle peut en porter
   autant qu'il veut ; voir [Crons](#crons) plus bas.
 - **Permissions** — par défaut, les agents tournent avec leurs demandes de
-  permission coupées (`bypassPermissions` pour claude ; codex, gemini et
-  opencode tournent toujours sans demande). Ce qu'ils atteignent dépend du
+  permission coupées (`bypassPermissions` pour claude ; codex, gemini,
+  opencode et kilo tournent toujours sans demande). Ce qu'ils atteignent dépend du
   transport : en `local`, le conteneur et ses montages ; en `ssh`, ils tournent
   **sur l'hôte** sous le compte SSH, et le conteneur n'isole plus rien. Lis
   [SECURITY.md](../../SECURITY.md) (en anglais) avant de choisir.

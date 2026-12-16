@@ -149,7 +149,42 @@ describe('SettingsStore — openrouterApiKey', () => {
   });
 });
 
+describe('SettingsStore — kiloApiKey', () => {
+  const KILO = 'eyJhbGciOi.kilo.jwt';
+
+  it('is masked, persisted through the UPSERT, and independent of the OpenRouter key', () => {
+    expect(store.getKiloApiKey()).toBeNull();
+    store.update({ openrouterApiKey: KEY });
+    const view = store.update({ kiloApiKey: KILO }); // second write = ON CONFLICT path
+    expect(view.kiloApiKey).toBe(PASSWORD_SENTINEL);
+    expect(JSON.stringify(store.get())).not.toContain(KILO);
+    expect(new SettingsStore(db).getKiloApiKey()).toBe(KILO);
+
+    store.update({ kiloApiKey: PASSWORD_SENTINEL, openrouterApiKey: null });
+    expect(store.getKiloApiKey()).toBe(KILO);
+    expect(store.getOpenRouterApiKey()).toBeNull();
+
+    store.reset();
+    expect(store.getKiloApiKey()).toBe(KILO);
+    expect(store.update({ kiloApiKey: null }).kiloApiKey).toBeNull();
+    expect(store.getKiloApiKey()).toBeNull();
+  });
+});
+
 describe('instance_settings migration', () => {
+  it('adds kilo_api_key to a database that predates it, keeping the other key', () => {
+    store.update({ openrouterApiKey: KEY });
+    db.db.exec('ALTER TABLE instance_settings DROP COLUMN kilo_api_key');
+    db.close();
+
+    db = new SwarmDb(dir); // afterEach closes this one
+    const s = new SettingsStore(db);
+    expect(s.getOpenRouterApiKey()).toBe(KEY);
+    expect(s.get().kiloApiKey).toBeNull();
+    s.update({ kiloApiKey: 'k' });
+    expect(s.getKiloApiKey()).toBe('k');
+  });
+
   it('adds openrouter_api_key to a database that predates it', () => {
     // Same and only path a deployed instance can take: the table exists, so
     // `CREATE TABLE IF NOT EXISTS` is a no-op and applyMigrations() is the sole

@@ -1,9 +1,9 @@
-# Agent providers — running agents on four CLIs
+# Agent providers — running agents on five CLIs
 
 swarm-os used to have exactly one kind of agent: a `claude` process. The binary
 was hard-coded, the argv was Claude Code's, and the model list was a constant.
 An **agent provider** is the abstraction that broke that assumption. Today the
-server ships four built-in adapters:
+server ships five built-in adapters:
 
 | id | label | CLI | models addressed |
 |---|---|---|---|
@@ -11,15 +11,17 @@ server ships four built-in adapters:
 | `codex` | OpenAI Codex | `codex` | OpenAI |
 | `gemini` | Gemini CLI | `gemini` | Google |
 | `opencode` | OpenCode (OpenRouter) | `opencode` | anything on OpenRouter |
+| `kilo` | Kilo CLI (Kilo Gateway) | `kilo` | anything on the Kilo Gateway |
 
 The provider is chosen **per team** (the team default) **and per agent** (a
 worker may override it), so a Claude lead with Gemini workers — or the reverse
 — is a supported shape, not a hack.
 
 > Every technical claim in this document is backed by the adapter source
-> (`packages/server/src/modules/providers/`) or by one of the three spike
+> (`packages/server/src/modules/providers/`) or by one of the four spike
 > reports that paid for it: `scripts/verify-codex.report.md`,
-> `verify-gemini.report.md`, `verify-opencode.report.md`. §7 states plainly
+> `verify-gemini.report.md`, `verify-opencode.report.md`,
+> `verify-kilo.report.md`. §7 states plainly
 > what those spikes could *not* prove.
 
 ---
@@ -57,7 +59,7 @@ The contract has three phases, in the order `Session` already used:
 - **Phase B.1 — `writeMcpConfig`** (at spawn, into the open log): write the
   team-comms wiring — a standalone `mcp.json` for claude, a merged block in the
   per-session config file for codex/gemini, nothing on disk at all for
-  opencode.
+  opencode and kilo.
 - **Phase B.2 — `buildSpawn`** (pure, no I/O): argv + environment.
 
 Two details carry weight. First, adapters write to **container** paths and
@@ -72,7 +74,22 @@ remote shell sources.
 
 ---
 
-## 2. The four adapters, side by side
+## 2. The adapters, side by side
+
+`kilo` has no column of its own: Kilo CLI is a fork of opencode, both adapters
+share one base (`opencode-family.ts`), and **everything in the opencode column
+holds for kilo** except the rows below.
+
+| | opencode | kilo |
+|---|---|---|
+| Binary | `opencode` | `kilo` |
+| Config isolation | `OPENCODE_CONFIG_CONTENT` | `KILO_CONFIG_CONTENT` — every `OPENCODE_*` name is ignored without a word |
+| Per-session dir | `<runtimeRoot>/opencode/<id>` | `<runtimeRoot>/kilo/<id>` |
+| Model | `--model openrouter/<vendor>/<model>` | `--model kilo-gateway/<vendor>/<model>`, a provider the adapter declares itself (§4) |
+| Credential | OpenRouter key | Kilo API key |
+| PTY submit | single write | two-step: a slash command sent in one write stays in the palette |
+| Switched off | auto-update | auto-update, daemon attachment, product telemetry, default plugins |
+| Control-plane ports | 47100–47999 | 31000–31899 |
 
 | | claude | codex | gemini | opencode |
 |---|---|---|---|---|
@@ -140,12 +157,12 @@ greys out what a CLI cannot express instead of sending a flag that does
 nothing. Two of them — `effort` and `notificationHook` — change how a team
 behaves and should be read before choosing a provider.
 
-### `effort` — false for gemini and opencode
+### `effort` — false for gemini, opencode and kilo
 
-There is no CLI equivalent of `--effort` on either. Gemini exposes a reasoning
+There is no CLI equivalent of `--effort` on any of them. Gemini exposes a reasoning
 budget only as a per-model settings value (`thinkingConfig.thinkingBudget`),
 and opencode's `--variant` exists on the one-shot `opencode run`, not on the
-interactive TUI. The EFFORT control is disabled for those two providers; the
+interactive TUI (same for kilo). The EFFORT control is disabled for those providers; the
 value stored on the agent is inert.
 
 Note also that effort is **not comparable across providers**: claude's
@@ -164,7 +181,7 @@ session's provider (`http/routes/hooks.ts`):
 |---|---|---|
 | `needs-human` | claude | badge → `waiting`, Discord notification, `SWARM_OS_COMPACT_ON_WAITING` armed; a `notification_type` other than `idle_prompt`/`auth_success`/`agent_completed` marks the session `dialogPending` — no server line (inbox signal, `/compact`, `/clear`, notice) is typed into the PTY until a human keystroke clears it (`docs/auto-compact.md` D5) |
 | `turn-complete` | codex, gemini | logged, **and nothing else** |
-| *none* | opencode | nothing at all |
+| *none* | opencode, kilo | nothing at all |
 
 Codex's `notify` and gemini's `AfterAgent` fire at **every turn boundary**,
 whether or not anybody is needed (gemini's fires even on a turn that failed).
@@ -174,7 +191,7 @@ agent nobody is waiting on.
 
 **The operator-visible consequence, stated rather than hidden:**
 
-- a codex, gemini or opencode session **never reaches the `waiting` state**;
+- a codex, gemini, opencode or kilo session **never reaches the `waiting` state**;
 - "agent is waiting" Discord notifications never fire for it;
 - **`SWARM_OS_COMPACT_ON_WAITING` does nothing for it.**
 
@@ -184,11 +201,11 @@ automatic path is the **context-threshold auto-compact** (`docs/auto-compact.md`
 `SWARM_OS_AUTO_COMPACT_PCT` / per-role `autoCompactPct`, default 35 %, for the
 lead; workers have their own threshold, off by default since v0.10.1), which
 reads each provider's context-usage source and arms `/compact` at the idle
-boundary — it works for claude, codex and opencode, and never fires for gemini
+boundary — it works for claude, codex, opencode and kilo, and never fires for gemini
 (no context-usage source). The post-compact "resume" line
 (`SWARM_OS_CONTINUE_AFTER_COMPACT`, `docs/auto-compact.md` §8.1) is typed
 through the same `notifySignal` path as the inbox signal, so it follows each
-provider's submit rule (`inkSubmitDance`) and works for all four. `SWARM_OS_AUTO_COMPACT_BYTES` (volume-driven) remains
+provider's submit rule (`inkSubmitDance`) and works for all of them. `SWARM_OS_AUTO_COMPACT_BYTES` (volume-driven) remains
 as a secondary backstop.
 
 The UI carries the same statement per provider, so it is visible in the
@@ -207,7 +224,7 @@ use it.
 ### `permissionModes` — one entry means "not a choice"
 
 Only claude has a permission vocabulary (`auto`, `acceptEdits`,
-`bypassPermissions`, `default`, `dontAsk`, `plan`). The other three declare a
+`bypassPermissions`, `default`, `dontAsk`, `plan`). The others declare a
 single mode, `bypassPermissions`, which is also their `fallbackPermissionMode`:
 whatever mode is requested is coerced onto it. A one-element list is the
 machine-readable way of saying "this provider runs unattended, full stop".
@@ -217,7 +234,8 @@ machine-readable way of saying "this provider runs unattended, full stop".
 claude, codex and gemini all absorb a `\r` that arrives in the same write as
 the text (an Ink/ratatui composer treats the chunk as a paste), so the server
 writes the text and a **lone carriage return 150 ms later**. opencode submits
-either way, so it gets a single write. Nothing an operator configures — it is
+either way, so it gets a single write. kilo submits a message either way too, but
+not a slash command, so it gets the two-step cadence. Nothing an operator configures — it is
 here because it explains why an injected line sometimes appears in the composer
 without being sent when a CLI changes its TUI.
 
@@ -230,7 +248,7 @@ member at all.
 
 ### MCP tool renaming
 
-Three of the four CLIs rename MCP tools before showing them to the model, so
+Four of the five CLIs rename MCP tools before showing them to the model, so
 the preamble must name them in the rewritten form or the agent is told to call
 tools that do not exist:
 
@@ -239,11 +257,11 @@ tools that do not exist:
 | claude | `team.whoami` (canonical name kept — see below) |
 | codex | `team_whoami` |
 | gemini | `mcp_team-comms_team.whoami` |
-| opencode | `team_team_whoami` |
+| opencode, kilo | `team_team_whoami` |
 
 `modules/orchestrator/preamble.ts` is the only consumer: it rewrites the tool
 names in both the default preamble and the operator's override, and appends a
-short "tool naming on this runtime" note for the three providers that rename
+short "tool naming on this runtime" note for the providers that rename
 anything. Everywhere else in the codebase — the MCP server registration, the
 logs, the `[swarm-os] …` lines injected into the PTY — the canonical dotted
 name stays the identifier.
@@ -260,11 +278,11 @@ for a benefit nothing has measured.
 **Multi-provider assumes the SSH transport** (`SWARM_OS_AGENT_TRANSPORT=ssh`),
 where the CLI process is launched on the host rather than inside the container
 and **reuses the host's own credentials**. The rule is then the same for all
-four: the CLI must be *installed* and *logged in* on the host the agents run
+of them: the CLI must be *installed* and *logged in* on the host the agents run
 on. swarm-os ships no API key for any of them.
 
 Under the `local` transport the agents run in the container, whose image
-carries **only the Claude Code CLI** — the other three report themselves
+carries **only the Claude Code CLI** — the others report themselves
 unavailable, which is the correct outcome rather than something to work around.
 
 | provider | install on the host | authenticate | swarm-os side |
@@ -273,6 +291,7 @@ unavailable, which is the correct outcome rather than something to work around.
 | codex | `npm i -g @openai/codex` | `codex login` → `~/.codex/auth.json` | `SWARM_OS_HOST_CODEX_DIR` |
 | gemini | `npm i -g @google/gemini-cli` | `gemini` (OAuth once) → `~/.gemini/oauth_creds.json`, **or** an API key | `SWARM_OS_HOST_GEMINI_DIR` + `SWARM_OS_GEMINI_AUTH_TYPE` |
 | opencode | `npm i -g opencode-ai` | *no CLI login* — the OpenRouter key is passed per process | Settings ▸ OPENROUTER |
+| kilo | `npm i -g @kilocode/cli` | an API key from app.kilo.ai, passed per process — **not** a `kilo` sign-in | Settings ▸ KILO |
 
 ### The `SWARM_OS_HOST_*_DIR` trap
 
@@ -345,6 +364,28 @@ variable is used only when no key is stored. It is deliberately *not* named
 `OPENROUTER_API_KEY`, so the server's own environment cannot leak into an agent
 by accident — the agent receives the key explicitly, through `secretEnv`.
 
+### The Kilo key
+
+Same mechanics: paste it in **SETTINGS ▸ KILO** (`SWARM_OS_KILO_API_KEY` is the
+dev/CI fallback), it is masked on read and applies to the next spawn.
+
+**Signing in with `kilo` on the host does nothing for an agent.** Since the
+7.8.43–7.9.0 releases the CLI's own `kilo` provider only exists for a *managed
+account*: a browser sign-in whose record lives in the OS keychain. A headless
+host has neither, and the CLI no longer turns `KILO_API_KEY` into that provider
+(`Provider not found: kilo`). The adapter therefore declares a provider named
+`kilo-gateway` in the inline config, pointed at the gateway's documented
+API-key endpoint (`https://ai-gateway.kilo.ai/api/v1`).
+
+Two consequences:
+
+- The CLI knows nothing about a declared model, so the adapter puts its context
+  window and prices in the config, from the live catalogue. For a model the
+  catalogue does not list, the gauge has no percentage and the CLI does not
+  auto-compact on its own.
+- A key alone selects the personal account. Billing an organisation needs the
+  `X-KiloCode-OrganizationId` header, which swarm-os does not send yet.
+
 ---
 
 ## 5. Availability — `GET /providers`
@@ -377,6 +418,7 @@ the agent. What they run:
 |---|---|
 | claude / codex | `<binary> --version` |
 | opencode | `opencode --version`, **then** the OpenRouter key. "Installed but no key" is its own reason, distinct from "not installed" |
+| kilo | `kilo --version`, **then** the Kilo key, same two reasons |
 | gemini | `gemini --version` **and** `gemini mcp list`, both inside one throwaway `GEMINI_CLI_HOME` seeded with a marker MCP server. The version answers "is it installed"; the listing must name the marker back, which proves gemini **read the config tree we pointed it at** |
 
 Gemini's extra check is not zeal. If a future release stopped honouring
@@ -458,7 +500,7 @@ Three things worth knowing:
 - **The default model is the newest member of a pinned FAMILY**, not the newest
   model overall (`BUILTIN_PROVIDER_DEFAULT_FAMILIES` in
   `modules/providers/ids.ts`): `claude-opus-*` for claude, `gpt-5*` for codex,
-  `gemini-*-pro*` for gemini, `anthropic/claude-opus-*` for opencode. The
+  `gemini-*-pro*` for gemini, `anthropic/claude-opus-*` for opencode and kilo. The
   patterns are anchored, so variants like `-fast`, `-pro` or `-customtools` are
   offered in the list but can never become the default. When the account no
   longer lists codex's family, its default is the first model the codex CLI
@@ -494,6 +536,11 @@ Three things worth knowing:
   with a ChatGPT account"*. When that file is unreadable, codex falls back to its
   pinned list — not to models.dev.
 
+- **kilo's list is narrower than the gateway's.** Same vendor allow-list as
+  opencode, minus image models, minus the `:free` ids (the gateway marks its free
+  models as allowed to train on prompts) and minus the `kilo-auto/*` routers
+  (no fixed price). All of them can still be typed in the free-text field.
+
 The pinned lists are the floor for all of this: they are what an offline
 instance, a `…_URL=off` instance and every test see. `pnpm models:sync` refreshes
 them from the same filters before a release.
@@ -525,7 +572,7 @@ Two error codes are worth recognising:
   run here; the response carries the same human-readable reason the UI shows.
 
 `SWARM_OS_DEFAULT_PROVIDER` accepts **built-in ids only** (`claude`, `codex`,
-`gemini`, `opencode`) and is validated at boot — an unknown value stops the
+`gemini`, `opencode`, `kilo`) and is validated at boot — an unknown value stops the
 server rather than silently falling back. A provider registered later by a
 plugin can still be selected per team or per agent; it just cannot be the
 instance-wide default, because configuration is loaded long before the plugin
@@ -536,7 +583,7 @@ host starts.
 ## 7. What is proven, and what is not
 
 Adapters are unit-tested; CLI behaviour is not something a unit test can
-establish. The three spike scripts drove the real binaries, and this section
+establish. The spike scripts drove the real binaries, and this section
 says exactly how far they got. Read it before trusting a provider with
 something important.
 
@@ -593,7 +640,28 @@ Two honest gaps:
    captured on the wire. Closing it is one command:
    `OPENROUTER_API_KEY=<real key> pnpm verify:opencode`.
 
-### opencode never reports `waiting` — do not expect otherwise
+### kilo — proven, down to one live turn
+
+`scripts/verify-kilo.report.md`, kilo 7.9.0, **12/12 CONFIRMED**.
+The spike runs the **real adapter** (config dir, inline config, argv, env) in a
+real PTY, against a fake gateway and a fake swarm-os MCP server. Proven: session
+isolation, a real team-comms tool call, the key and the prompt-cache markers on
+the wire, the role surviving `/clear` and `/compact`, unattended operation with a
+negative control, 0 B/s at idle, the context / token / cost reading, and no
+telemetry host among the outbound calls (PostHog shows up as soon as the opt-out
+is removed).
+
+The last check is a live one: with a real key, the real gateway returned a
+completed `anthropic/claude-opus-5` answer (24 875 tokens in, 5 out, $0.16
+reported). It is ONE turn with no tool call; tool calls against a live model were
+not exercised. Note the size: that is what the CLI sends for a one-line prompt,
+before any work.
+
+Re-run `KILO_SPIKE_LIVE_KEY=<key> pnpm verify:kilo` on each CLI release (without
+the key, everything but the live turn runs). Kilo ships several a month, and the
+sign-in change described in §4 arrived in a patch release.
+
+### opencode and kilo never report `waiting` — do not expect otherwise
 
 The spike proved that a notification channel *exists*: the TUI's `--port`
 control plane serves `GET /event`, whose `permission.asked` and `session.idle`
@@ -619,6 +687,10 @@ verdict refreshes within 60 s of the install, with no restart.
 
 **opencode says "installed but no OpenRouter API key is configured".** Paste
 one in SETTINGS ▸ OPENROUTER. The next availability poll re-evaluates it.
+
+**kilo says "installed but no Kilo API key is configured", although `kilo` works
+on the host.** Expected: your own sign-in is not used (§4). Paste an API key in
+SETTINGS ▸ KILO.
 
 **An agent starts, shows no error, and its first turn fails on
 authentication.** Two candidates, in order:
@@ -651,7 +723,7 @@ project registry was not seeded — gemini's cold-start `projects.json` rename
 races with itself. The adapter seeds it; a stack trace means the seed did not
 land (unwritable runtime dir).
 
-**A team on codex/gemini/opencode looks silent and never goes to `waiting`.**
+**A team on codex/gemini/opencode/kilo looks silent and never goes to `waiting`.**
 Expected — see §3. Use the session terminal or `SWARM_OS_AUTO_COMPACT_BYTES`
 rather than `SWARM_OS_COMPACT_ON_WAITING`.
 

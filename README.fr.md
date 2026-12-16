@@ -10,7 +10,7 @@
 [English](README.md)
 
 swarm-os est une console web auto-hébergée. Elle lance les vrais CLI d'agents (Claude Code, Codex,
-Gemini CLI, OpenCode) dans des terminaux sur votre serveur, les regroupe en équipes d'un **lead** et de
+Gemini CLI, OpenCode, Kilo CLI) dans des terminaux sur votre serveur, les regroupe en équipes d'un **lead** et de
 plusieurs **workers** qui s'échangent des messages, et vous permet d'observer chaque agent, de lui écrire
 et de le piloter depuis un navigateur ou un téléphone.
 
@@ -120,7 +120,7 @@ arm64, construisez l'image depuis un clone de ce dépôt.
  └────────┬─────────────────────────────────────────────────────────┘
           │ transport ssh : ssh -tt vers l'hôte (port MCP renvoyé)
           ▼
-   compte hôte : claude / codex / gemini / opencode, avec vos connexions
+   compte hôte : claude / codex / gemini / opencode / kilo, avec vos connexions
 ```
 
 Chaque agent communique avec son équipe via des outils MCP (`team.send_message`, `team.read_inbox`,
@@ -143,8 +143,9 @@ inactif.
 | `codex` (OpenAI) | `codex login` sur l'hôte | Transport `ssh` uniquement. |
 | `gemini` (Google) | compte Google ou clé d'API sur l'hôte | `ssh` uniquement ; pas de réglage d'effort, pas de jauge de contexte ; jamais testé contre un vrai modèle. |
 | `opencode` (OpenRouter) | clé OpenRouter dans SETTINGS ▸ OPENROUTER | `ssh` uniquement ; pas de réglage d'effort ; le passage par OpenRouter n'est pas prouvé de bout en bout. |
+| `kilo` (Kilo Gateway) | clé d'API Kilo dans SETTINGS ▸ KILO | `ssh` uniquement ; pas de réglage d'effort. |
 
-`codex`, `gemini` et `opencode` ne signalent jamais d'état « waiting ». Les listes de modèles se mettent
+`codex`, `gemini`, `opencode` et `kilo` ne signalent jamais d'état « waiting ». Les listes de modèles se mettent
 à jour depuis [models.dev](https://models.dev) toutes les 6 h.
 Détails : [docs/providers.md](docs/providers.md) (en anglais).
 
@@ -180,7 +181,7 @@ l'exposer. En bref :
   rôles ; qui le détient peut piloter les agents, installer des plugins et ouvrir l'IDE, ce qui revient à
   exécuter du code sur la machine.
 - **Par défaut, les agents tournent sans demande de permission** (`bypassPermissions` pour Claude ;
-  Codex, Gemini et OpenCode ne supportent que ce mode). Traitez chaque prompt que vous leur donnez comme
+  Codex, Gemini, OpenCode et Kilo ne supportent que ce mode). Traitez chaque prompt que vous leur donnez comme
   du code que vous exécutez.
 - **Transport `local` :** les agents tournent dans le conteneur, sous son utilisateur non root. Ils
   peuvent lire ce que le serveur lit : le workspace, `/data` (tokens compris) et les variables

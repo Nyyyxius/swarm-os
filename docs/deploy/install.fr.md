@@ -1,7 +1,7 @@
 # swarm-os — Installation & déploiement (FR)
 
 swarm-os orchestre des équipes de sessions autonomes de CLI d'agents (Claude
-Code, Codex, Gemini CLI, OpenCode). **Un conteneur =
+Code, Codex, Gemini CLI, OpenCode, Kilo CLI). **Un conteneur =
 un projet.** Ce guide mène d'un hôte vierge à une instance fonctionnelle et
 accessible.
 
@@ -72,7 +72,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Yes          # déployer
 Ce qui change par rapport à `install.sh` : le transport des agents est toujours
 **`local`** (agents dans le conteneur, claude seul, mises à jour via
 `.\install.ps1`). Le transport `ssh` lance chaque agent en `bash -lc …` sur
-l'hôte, ce qui exige un hôte POSIX — pour lui (et pour codex / gemini / opencode
+l'hôte, ce qui exige un hôte POSIX — pour lui (et pour codex / gemini / opencode / kilo
 et la mise à jour en un clic), lance `./install.sh` depuis une distribution
 WSL 2 avec l'intégration WSL de Docker Desktop activée. Les chemins sont écrits
 dans `.env` sous la forme `C:/Users/…` ; aucun uid à corriger (les bind mounts de
@@ -134,14 +134,15 @@ fige sur le sélecteur de thème du premier lancement.
 
 ### Optionnel — les autres providers d'agents
 
-Les agents peuvent aussi tourner sur `codex` (OpenAI), `gemini` (Google) ou
-`opencode` (n'importe quel modèle joignable via OpenRouter), au choix par équipe
+Les agents peuvent aussi tourner sur `codex` (OpenAI), `gemini` (Google),
+`opencode` (n'importe quel modèle joignable via OpenRouter) ou `kilo` (n'importe
+quel modèle de la Kilo Gateway), au choix par équipe
 et par agent. Rien de tout cela n'est requis pour une install standard et rien
 ne change dans les étapes ci-dessous — mais deux faits côté hôte décident si ces
 providers sont utilisables :
 
 - **L'image ne contient que le CLI Claude Code.** Sous le transport `local` par
-  défaut (ce que met en place `examples/docker-compose.dist.yml`), les trois
+  défaut (ce que met en place `examples/docker-compose.dist.yml`), les quatre
   autres se déclarent *indisponibles*. C'est le comportement correct, pas une
   erreur de configuration. Ils deviennent utilisables quand le déploiement passe
   au transport **`ssh`**, où le process de l'agent tourne sur l'hôte.
@@ -153,12 +154,17 @@ providers sont utilisables :
 npm i -g @openai/codex      && codex login    # → ~/.codex/auth.json
 npm i -g @google/gemini-cli && gemini         # login OAuth une fois → ~/.gemini/oauth_creds.json
 npm i -g opencode-ai                          # pas de login : la clé se saisit dans l'UI
+npm i -g @kilocode/cli                        # idem : une clé API, saisie dans l'UI
 ```
 
 `opencode` s'authentifie avec une **clé API OpenRouter**, saisie dans l'UI web
 sous **SETTINGS ▸ OPENROUTER** (stockée côté serveur, masquée, appliquée au
 prochain spawn d'agent sans redémarrage). Sans elle, opencode apparaît *installé
 mais indisponible*.
+
+`kilo` (Kilo CLI) fonctionne de la même façon avec une **clé API Kilo**, saisie
+sous **SETTINGS ▸ KILO**. Se connecter avec `kilo` sur l'hôte ne la remplace
+pas : le CLI garde ce compte dans le trousseau de l'OS, hors de portée d'un agent.
 
 Un CLI installé sur l'hôte devient sélectionnable au prochain sondage de
 disponibilité (60 s) — sans redémarrer le conteneur. Guide complet, avec ce que
@@ -211,8 +217,8 @@ Une copie quasi identique, à côté de `examples/docker-compose.dist.yml`, est
 
 Optionnel, et utile uniquement si tu utilises un provider autre que Claude (§1) :
 
-- `SWARM_OS_DEFAULT_PROVIDER` — `claude` (défaut), `codex`, `gemini` ou
-  `opencode` ; ce que reçoit une équipe quand ni la requête ni le rôle n'en
+- `SWARM_OS_DEFAULT_PROVIDER` — `claude` (défaut), `codex`, `gemini`,
+  `opencode` ou `kilo` ; ce que reçoit une équipe quand ni la requête ni le rôle n'en
   nomme un. Une valeur inconnue arrête le boot au lieu de retomber
   silencieusement sur un défaut. C'est aussi lui qui détermine
   `SWARM_OS_DEFAULT_MODEL` quand celui-ci n'est pas renseigné : le défaut de
@@ -228,6 +234,7 @@ Optionnel, et utile uniquement si tu utilises un provider autre que Claude (§1)
   rien ne se voie au spawn.
 - `SWARM_OS_OPENROUTER_API_KEY` — repli dev/CI uniquement. Le chemin normal est
   **SETTINGS ▸ OPENROUTER** dans l'UI ; une clé enregistrée là gagne toujours.
+- `SWARM_OS_KILO_API_KEY` — idem, pour **SETTINGS ▸ KILO**.
 
 Comme pour `SWARM_OS_GITHUB_TOKEN`, une variable n'atteint le processus que si
 le service compose la nomme dans `environment:` — ce bloc est une liste blanche
@@ -359,7 +366,7 @@ voie manuelle décrite dans les sections précédentes.
 | 2 | Projet | nom, workspace (le crée, et propose un `git clone` s'il est vide), répertoire d'état, nom du conteneur, port — un port déjà pris est détecté et un port libre proposé ; si `/data` n'appartient pas à l'uid 1000, il propose le `chown` (le conteneur tourne en `node`, uid 1000, et sinon n'écrit pas sa base) |
 | 3 | Image | GHCR ou build local. Il **teste le `docker pull` tout de suite** ; l'image publique ne demande aucun login, et ce n'est que si le pull échoue qu'il propose un `docker login` (utile pour un miroir privé). Un build local exige un `git clone` complet du dépôt : le kit que télécharge `bootstrap.sh` n'a pas de `Dockerfile` |
 | 4 | Transport | `local` ou `ssh` (§3, et [SECURITY.md](../../SECURITY.md)). `ssh` est proposé en premier et marqué recommandé quand un serveur SSH répond sur le port 22 ; `local` est le choix le plus isolé. En `ssh` : génère une clé ed25519 dédiée dans son propre répertoire, l'ajoute à `authorized_keys`, teste la connexion **et** vérifie que `claude` est résolu par le *login shell* — l'agent tourne sous `bash -lc`, donc un CLI qui n'existe que dans la branche interactive de `~/.bashrc` lui est invisible |
-| 5 | Providers | détecte codex / gemini / opencode, propose l'install et le login de chacun, choisit le provider par défaut parmi ceux réellement présents, et épingle `oauth-personal` si le login Google de gemini est détecté |
+| 5 | Providers | détecte codex / gemini / opencode / kilo, propose l'install et le login de chacun, choisit le provider par défaut parmi ceux réellement présents, et épingle `oauth-personal` si le login Google de gemini est détecté |
 | 6 | Accès distant | loopback/tunnel SSH, **Tailscale** (install, `tailscale up`, `tailscale serve`, URL publique déduite du tailnet) ou reverse proxy |
 | 7 | Notifs & MAJ | webhook Discord ; un token GitHub **optionnel** pour la détection des releases (vide, c'est très bien — la détection marche sans, §7.4). Un token fourni est **testé en direct** contre l'API, donc tu sais immédiatement si c'est 200, 401 ou 404 |
 | 8 | Avancé | modèle et effort par défaut, plafonds d'équipes et de workers, niveau de log, éditeur VS Code. Sautable d'une touche |
@@ -625,7 +632,7 @@ tourné. La procédure est dans
   l'authentification** — soit le CLI n'est pas connecté sur l'hôte, soit
   `SWARM_OS_HOST_CODEX_DIR` / `_GEMINI_DIR` n'est pas renseigné et les liens
   d'identifiants par session pointent vers un chemin du conteneur (§3).
-- **Une équipe codex/gemini/opencode semble muette et n'affiche jamais
+- **Une équipe codex/gemini/opencode/kilo semble muette et n'affiche jamais
   `waiting`** — c'est attendu : ces CLI n'ont aucun signal « bloqué sur un
   humain », donc `SWARM_OS_COMPACT_ON_WAITING` est sans effet pour elles. Voir
   [../providers.md](../providers.md).

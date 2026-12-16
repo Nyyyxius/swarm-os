@@ -39,8 +39,8 @@ endpoint réservé aux hooks — et lance chaque agent par elle avec
 
 Limites de cette version :
 
-- **opencode ne peut pas tourner sur un hôte distant** (il y est signalé
-  indisponible) ; `claude`, `codex` et `gemini`, si.
+- **opencode et kilo ne peuvent pas tourner sur un hôte distant** (ils y sont signalés
+  indisponibles) ; `claude`, `codex` et `gemini`, si.
 - Pas de placement automatique, pas de migration à chaud : tu choisis l'hôte, et
   une session reste sur l'hôte où elle a démarré.
 - Codegraph est désactivé pour les arbres sous un montage d'hôte (§7).
@@ -603,7 +603,7 @@ dit rien de `agent-host`. `GET /providers?execHost=agent-host` (et le sélecteur
 de provider de l'UI une fois l'hôte choisi) répond pour cet hôte : une CLI
 introuvable sous `bash -lc` là-bas est indisponible ; les modèles codex
 viennent du cache CLI de cet hôte, tout comme le modèle par défaut d'un agent
-codex là-bas (ce qu'accepte le compte connecté sur cet hôte) ; opencode est toujours indisponible sur un
+codex là-bas (ce qu'accepte le compte connecté sur cet hôte) ; opencode et kilo sont toujours indisponibles sur un
 hôte distant. Installe une CLI sur l'hôte et elle est prise en compte à la
 vérification suivante (sous 60 s, ou tout de suite avec
 `POST /exec-hosts/:id/check`).
@@ -703,8 +703,8 @@ tels quels.
 | `no ~/.claude.json on the host` (degraded) | claude n'a jamais été lancé sous ce compte. | Lance `claude` une fois sous `swarm-agent`. |
 | 503 `HOST_UNAVAILABLE` | La santé de l'hôte est `down` ; la raison est dans le corps. Un hôte trouvé `down` il y a moins de 10 s échoue tout de suite. | Corrige la raison ci-dessus, puis revérifie. |
 | 409 `HOST_AT_CAPACITY` | `maxAgents` sessions vivantes y tournent déjà. | Attends, arrêtes-en, ou augmente `maxAgents`. |
-| 409 `PROVIDER_UNAVAILABLE` (MCP : `PROVIDER_UNAVAILABLE: …`) | Cette CLI n'est pas disponible sur cet hôte (`unavailableReason` dit pourquoi). | §7.3. opencode : fais tourner cette équipe sur l'hôte intégré. |
-| 400 `INVALID_EXEC_HOST` | Hôte inconnu ou désactivé, ou opencode sur un hôte distant. | Vérifie l'id dans `GET /exec-hosts`, `enabled`, et `fileError`. |
+| 409 `PROVIDER_UNAVAILABLE` (MCP : `PROVIDER_UNAVAILABLE: …`) | Cette CLI n'est pas disponible sur cet hôte (`unavailableReason` dit pourquoi). | §7.3. opencode, kilo : fais tourner cette équipe sur l'hôte intégré. |
+| 400 `INVALID_EXEC_HOST` | Hôte inconnu ou désactivé, ou opencode / kilo sur un hôte distant. | Vérifie l'id dans `GET /exec-hosts`, `enabled`, et `fileError`. |
 | `cwd … is not under workspace of exec host '<id>'` | Le répertoire de l'équipe ou du worker n'est pas dans le `workspace/` de cet hôte, ou n'existe pas. | Crée-le sur l'hôte sous `/srv/swarm-exec/workspace/` et passe-le relatif à ce dernier. |
 | 400 `CWD_NOT_ON_HOST` | Le répertoire de la session (souvent hérité du lead) n'est pas sur l'hôte où elle tournerait. | §7.1 : monte l'export sous le workspace du serveur pour une équipe mixte, ou donne au worker un `cwd` sur son hôte. |
 | `PERMISSION_DENIED` de `team.spawn_worker` | Le lead a demandé un hôte hors du sien et de sa liste d'autorisation. | §7.2. |

@@ -10,7 +10,7 @@
 [Français](README.fr.md)
 
 swarm-os is a self-hosted web console. It starts the real agent CLIs (Claude Code, Codex, Gemini CLI,
-OpenCode) in terminals on your server, groups them into teams of one **lead** and several **workers**
+OpenCode, Kilo CLI) in terminals on your server, groups them into teams of one **lead** and several **workers**
 that message each other, and lets you watch, type into and steer every agent from a browser or a phone.
 
 ## Why swarm-os
@@ -113,7 +113,7 @@ clone of this repository.
  └────────┬─────────────────────────────────────────────────────────┘
           │ ssh transport: ssh -tt to the host (MCP port forwarded back)
           ▼
-   host account: claude / codex / gemini / opencode, with your own logins
+   host account: claude / codex / gemini / opencode / kilo, with your own logins
 ```
 
 Each agent talks to its team through MCP tools (`team.send_message`, `team.read_inbox`,
@@ -135,8 +135,9 @@ Each agent talks to its team through MCP tools (`team.send_message`, `team.read_
 | `codex` (OpenAI) | `codex login` on the host | `ssh` transport only. |
 | `gemini` (Google) | Google login or API key on the host | `ssh` only; no effort setting, no context gauge; never tested against a live model. |
 | `opencode` (OpenRouter) | OpenRouter key in SETTINGS ▸ OPENROUTER | `ssh` only; no effort setting; the OpenRouter hop is not proven end to end. |
+| `kilo` (Kilo Gateway) | Kilo API key in SETTINGS ▸ KILO | `ssh` only; no effort setting. |
 
-`codex`, `gemini` and `opencode` never report a "waiting" state. Model lists refresh from
+`codex`, `gemini`, `opencode` and `kilo` never report a "waiting" state. Model lists refresh from
 [models.dev](https://models.dev) every 6 h. Details: [docs/providers.md](docs/providers.md).
 
 ## Configuration
@@ -169,7 +170,7 @@ swarm-os gives AI agents a shell. Read [SECURITY.md](SECURITY.md) before exposin
 - **The access token is full control.** It is one static token with no users or roles; whoever holds it
   can drive agents, install plugins and open the IDE, which amounts to running code on the machine.
 - **Agents run without permission prompts by default** (`bypassPermissions` for Claude; Codex, Gemini
-  and OpenCode only support that mode). Treat every prompt you give them as code you run.
+  OpenCode and Kilo only support that mode). Treat every prompt you give them as code you run.
 - **`local` transport:** agents run inside the container as its non-root user. They can read what the
   server can: the workspace, `/data` (including the tokens) and the server's environment variables.
   The container limits what they reach on the host.

@@ -1095,6 +1095,8 @@ export interface InstanceSettingsView {
    * to replace it, send `null` to delete it.
    */
   openrouterApiKey: string | null;
+  /** Kilo Gateway key of the `kilo` provider — masked, same contract. */
+  kiloApiKey: string | null;
   updatedAt: string;
 }
 
@@ -1113,6 +1115,7 @@ export const INSTANCE_SETTINGS_DEFAULTS: InstanceSettingsView = {
   density: 'regular',
   darkMode: true,
   openrouterApiKey: null,
+  kiloApiKey: null,
   updatedAt: '1970-01-01T00:00:00.000Z',
 };
 
