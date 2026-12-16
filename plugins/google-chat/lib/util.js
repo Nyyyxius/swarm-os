@@ -40,7 +40,7 @@ export function normalizeSpace(v) {
   if (!s) return null;
   if (SPACE_RE.test(s)) return s;
   if (/^[A-Za-z0-9_-]{4,64}$/.test(s)) return `spaces/${s}`;
-  const m = /(?:\/room\/|\/dm\/|\/space\/|\/spaces\/|#chat\/(?:space|dm)\/)([A-Za-z0-9_-]{4,64})(?:[/?#]|$)/.exec(s);
+  const m = /(?:\/room\/|\/dm\/|\/space\/|\/spaces\/|\/app\/chat\/|#chat\/(?:space|dm)\/)([A-Za-z0-9_-]{4,64})(?:[/?#]|$)/.exec(s);
   return m ? `spaces/${m[1]}` : null;
 }
 

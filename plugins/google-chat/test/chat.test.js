@@ -17,8 +17,18 @@ describe('ChatClient', () => {
       url: 'https://chat.googleapis.com/v1/spaces/AAAA1/messages',
       method: 'POST',
       params: { requestId: 'm-1', messageReplyOption: 'REPLY_MESSAGE_OR_FAIL' },
-      data: { text: 'hi', thread: { threadKey: 'k1' } },
+      data: { text: 'hi', markupSyntax: 'MARKUP_SYNTAX_CHAT', thread: { threadKey: 'k1' } },
     });
+  });
+
+  it('always states the Chat syntax for text (new apps default to Markdown), never for a card alone', async () => {
+    const request = vi.fn(async () => ({ data: {} }));
+    const c = new ChatClient(request, fast);
+    await c.createMessage('spaces/AAAA1', { cardsV2: [], fallbackText: 'x' });
+    await c.patchMessage('spaces/AAAA1/messages/m1', { text: 'edited' }, 'text');
+    await c.patchMessage('spaces/AAAA1/messages/m1', { cardsV2: [] }, 'cardsV2');
+    expect(request.mock.calls.map(([r]) => r.data.markupSyntax)).toEqual([undefined, 'MARKUP_SYNTAX_CHAT', undefined]);
+    expect(request.mock.calls[1][0].params).toEqual({ updateMask: 'text' });
   });
 
   it('refuses names that could escape the space path', () => {

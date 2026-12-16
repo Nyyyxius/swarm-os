@@ -123,9 +123,9 @@ Selon la politique du domaine, un administrateur Workspace doit parfois autorise
   *Add apps* › `swarm-os`, ou écrivez `@swarm-os` dans l'espace.
 - **Message direct** : *Nouveau chat* › cherchez `swarm-os`.
 
-L'**id de l'espace** se lit dans l'URL : `https://chat.google.com/room/AAAAxxxxxxx` → l'espace est
-`spaces/AAAAxxxxxxx` (pour un message direct : `…/dm/XXXX` → `spaces/XXXX`). Le champ accepte
-aussi l'URL complète. Si le plugin tourne déjà avec une connexion sur le même abonnement, l'app
+L'**id de l'espace** se lit dans l'URL : `https://chat.google.com/room/AAAAxxxxxxx` ou
+`https://chat.google.com/app/chat/AAAAxxxxxxx` → l'espace est `spaces/AAAAxxxxxxx` (pour un
+message direct : `…/dm/XXXX` → `spaces/XXXX`). Le champ accepte aussi l'URL complète. Si le plugin tourne déjà avec une connexion sur le même abonnement, l'app
 répond à son ajout par un message qui donne l'id de l'espace et votre id Google Chat.
 
 ---
@@ -223,9 +223,13 @@ La clé n'est jamais écrite dans les journaux. Les événements du plugin sont 
 
 ### Limites connues
 
-- **Testé avec des SDK simulés et les vrais serveurs d'authentification Google, pas encore sur un
-  vrai domaine Workspace** : faites le plan de test manuel du compte rendu d'implémentation avant
-  une mise en production.
+- **Testé sur un vrai domaine Workspace le 2026-12-16** (envoi, mise en forme, cartes, clic sur
+  un bouton, réponse dans le fil d'une carte, réception, liste blanche), avec un hôte simulé et
+  une seule connexion. Le partage d'un abonnement entre plusieurs équipes, la reprise après
+  coupure et l'âge maximal des événements ne sont couverts que par les tests automatiques.
+- Le texte des messages est toujours envoyé dans la **syntaxe Chat** (`markupSyntax:
+  MARKUP_SYNTAX_CHAT`), quel que soit le réglage *Markup syntax* de l'app dans la console (une
+  app récente est en Markdown par défaut). Il n'y a rien à régler.
 - Dans un espace, Google Chat ne livre à l'app que les messages qui la mentionnent (et les
   commandes slash). Recevoir tous les messages d'un espace passerait par l'API Workspace Events,
   non prise en charge.

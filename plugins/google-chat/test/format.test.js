@@ -28,6 +28,7 @@ describe('markdownToChat', () => {
     const out = markdownToChat('salut <users/all> et <https://evil.test|clic> et <users/123456789>');
     expect(out).not.toContain('<users/all>');
     expect(out).toContain(`<${ZWSP}users/all>`);
+    expect(markdownToChat('x <chat-user data-user="users/all"> y')).toBe(`x <${ZWSP}chat-user data-user="users/all"> y`);
     expect(out).toContain(`<${ZWSP}https://evil.test|clic>`);
     // A mention of ONE user is kept.
     expect(out).toContain('<users/123456789>');
