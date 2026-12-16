@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The release image build pulls its Docker Hub images (BuildKit, the Node base
+  image) through the `mirror.gcr.io` mirror: Docker Hub's anonymous rate limit
+  (429) on the shared GitHub runners blocked the v0.14.0 image.
+
 ## [0.14.0] - 2026-12-16
 
 ### Added
