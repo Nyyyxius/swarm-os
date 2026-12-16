@@ -114,6 +114,26 @@ describe('ConnectorListEditor', () => {
     expect(screen.getByText(/ANY member of the channel/)).toBeTruthy();
   });
 
+  it('the allow-list example matches the platform id format', () => {
+    const types: ConnectorTypeInfo[] = [
+      ...TYPES,
+      { type: 'google_chat', label: 'Google Chat', builtin: false, apiVersion: 2, schema: { type: 'object', properties: {} } },
+    ];
+    render(
+      <ConnectorListEditor
+        value={toDrafts([
+          { id: 'cn_d', type: 'discord', config: { webhookUrl: 'https://x.test/h' } },
+          { id: 'cn_g', type: 'google_chat', config: {} },
+          { id: 'cn_c', type: 'chat', config: { channel: 'C1' } },
+        ])}
+        onChange={() => {}}
+        types={types}
+      />,
+    );
+    const placeholders = screen.getAllByLabelText('allowed user ids').map((i) => (i as HTMLInputElement).placeholder);
+    expect(placeholders).toEqual(['123456789012345678, …', '112233445566778899000, …', 'user id, …']);
+  });
+
   it('shows why a connection is in error (provider failure reason)', () => {
     render(
       <ConnectorListEditor

@@ -1,0 +1,24 @@
+{
+  "name": "swarm-os-plugin-google-chat",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Official swarm-os Google Chat connector (Pub/Sub pull, connector contract v2).",
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "lib/",
+    "plugin.json",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@google-cloud/pubsub": "^6.5.0",
+    "google-auth-library": "^11.4.0"
+  },
+  "devDependencies": {
+    "@swarm-os/plugin-sdk": "^0.1.0"
+  }
+}

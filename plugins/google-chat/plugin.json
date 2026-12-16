@@ -1,0 +1,56 @@
+{
+  "name": "google-chat",
+  "version": "1.0.0",
+  "displayName": "Google Chat",
+  "description": "Connecteur Google Chat officiel (Pub/Sub, sans URL publique) : relie un espace Google Chat ou un message direct au lead d'une équipe. Plusieurs connexions par rôle, un seul abonné Pub/Sub par abonnement, fils, notifications système et cartes d'approbation à boutons. Google Workspace requis.",
+  "main": "index.js",
+  "apiVersion": 1,
+  "capabilities": ["connectors"],
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "maxBacklogMinutes": {
+        "type": "number",
+        "default": 60,
+        "title": "Âge maximal d'un événement (minutes)",
+        "description": "Un événement resté plus longtemps dans l'abonnement Pub/Sub (serveur arrêté, équipe à l'arrêt) est ignoré au lieu d'être livré en retard. 0 = aucune limite (jusqu'à 10080)."
+      },
+      "unknownUserNotice": {
+        "type": "boolean",
+        "default": true,
+        "title": "Répondre en privé aux auteurs non autorisés",
+        "description": "Un auteur hors liste blanche reçoit (au plus toutes les 6 h) un message privé avec son identifiant Google Chat, à ajouter à la liste blanche."
+      }
+    }
+  },
+  "connectors": [
+    {
+      "type": "google_chat",
+      "label": "Google Chat (Pub/Sub)",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "serviceAccountJson": {
+            "type": "string",
+            "format": "password",
+            "title": "Clé du compte de service (JSON)",
+            "description": "Contenu complet du fichier .json (IAM › Comptes de service › Clés), du projet où l'app Chat est configurée. Plusieurs connexions peuvent partager la même clé.",
+            "x-helpUrl": "https://console.cloud.google.com/iam-admin/serviceaccounts"
+          },
+          "subscription": {
+            "type": "string",
+            "title": "Abonnement Pub/Sub",
+            "description": "Nom complet : projects/<projet>/subscriptions/<nom>. Abonnement pull du topic de l'app Chat ; une seule lecture est ouverte par abonnement, partagée par toutes les connexions qui l'utilisent.",
+            "x-helpUrl": "https://console.cloud.google.com/cloudpubsub/subscription/list"
+          },
+          "space": {
+            "type": "string",
+            "title": "Espace (spaces/… ou URL)",
+            "description": "spaces/AAAA…, ou l'URL de l'espace (chat.google.com/room/AAAA…). L'app doit être membre de l'espace ; dans un espace, elle ne reçoit que les messages qui la @mentionnent."
+          }
+        },
+        "required": ["serviceAccountJson", "subscription", "space"]
+      }
+    }
+  ]
+}

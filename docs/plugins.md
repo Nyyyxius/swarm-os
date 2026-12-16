@@ -696,7 +696,8 @@ approval id they received). In return, a connector MUST:
   otherwise an agent could answer « oui » to its own approval card through
   `connector.send({ reply_to })` and approve itself.
 - **Report a stable, unforgeable `authorId`** — the platform's immutable user
-  id (Discord snowflake, Slack `U…`/`W…`, Telegram numeric id), never a
+  id (Discord snowflake, Slack `U…`/`W…`, Telegram numeric id, the number of a
+  Google Chat `users/<id>`), never a
   display name, nick or e-mail the user can change. The allow-list compares it
   verbatim.
 - **Validate every id an agent hands you** in `send` / `react` /
@@ -806,6 +807,16 @@ every private `plugin_<name'>_*` table so a later reinstall starts clean.
   thread), system notifications, status with a clear `failure()` reason,
   watchdog + catch-up after a reconnection, « TEST » button. Its tests mock the
   Slack SDKs (`plugins/slack/test/`, Vitest project `plugins`).
+- **`plugins/google-chat/`** — the **official Google Chat connector** (contract
+  v2, README in French with the Google Cloud setup). Pub/Sub streaming pull, so
+  no public URL: ONE pull per subscription shared by every connection and team
+  (routing by space, fan-out), at-least-once delivery deduplicated, stale
+  events aged out, Markdown → Chat text with `<users/all>` defused, thread /
+  message names checked against the bound space, Cards v2 approval cards
+  (buttons, reply in the card's own thread), card notifications, a private
+  notice telling an unknown author their Google user id, status with a clear
+  `failure()`, « TEST » button. No `react` (the Chat API only lets users add
+  reactions). Its tests mock the Google SDKs (`plugins/google-chat/test/`).
 - **`examples/plugins/slack-bridge/`** — a minimal Slack channel connector on
   the **v1** contract (one Socket Mode connection per team, so events are
   split between teams sharing an app): inbound channel → lead inbox and an
