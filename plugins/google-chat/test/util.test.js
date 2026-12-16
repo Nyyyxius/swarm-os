@@ -54,6 +54,7 @@ describe('ids', () => {
     expect(normalizeSpace('https://chat.google.com/room/AAAAbcd123?cls=7')).toBe('spaces/AAAAbcd123');
     expect(normalizeSpace('https://chat.google.com/dm/xyzDM12345')).toBe('spaces/xyzDM12345');
     expect(normalizeSpace('https://mail.google.com/chat/u/0/#chat/space/AAAAbcd123')).toBe('spaces/AAAAbcd123');
+    expect(normalizeSpace('https://chat.google.com/app/chat/AAQAWma4eBM')).toBe('spaces/AAQAWma4eBM');
     expect(normalizeSpace('https://evil.test/x y')).toBeNull();
     expect(normalizeSpace('spaces/../x')).toBeNull();
   });

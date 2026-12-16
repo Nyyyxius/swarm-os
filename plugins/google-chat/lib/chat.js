@@ -21,6 +21,20 @@ const MESSAGE_RE = /^spaces\/[A-Za-z0-9_-]{4,64}\/messages\/[A-Za-z0-9_.-]{1,128
 const REQUEST_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 /**
+ * The plugin writes `text` in the Chat syntax (`*bold*`, `_italic_`,
+ * `<url|label>`). A Chat app's default syntax is a console setting, and
+ * newly created apps default to Markdown (where `*x*` is italic, a label
+ * with a space breaks `<url|label>` and single newlines are joined): the
+ * syntax is therefore always stated.
+ */
+export const MARKUP_SYNTAX = 'MARKUP_SYNTAX_CHAT';
+
+/** @param {Record<string, unknown>} body */
+function withSyntax(body) {
+  return typeof body.text === 'string' && body.markupSyntax === undefined ? { ...body, markupSyntax: MARKUP_SYNTAX } : body;
+}
+
+/**
  * @typedef {{ url: string, method: 'GET' | 'POST' | 'PATCH', params?: Record<string, string>, data?: unknown }} RequestOpts
  * @typedef {(opts: RequestOpts) => Promise<{ data?: any }>} RequestFn
  */
@@ -92,7 +106,8 @@ export class ChatClient {
     const params = {};
     if (o.requestId && REQUEST_ID_RE.test(o.requestId)) params.requestId = o.requestId;
     if (o.replyOption) params.messageReplyOption = o.replyOption;
-    const data = o.threadKey ? { ...body, thread: { ...(/** @type {object} */ (body.thread) ?? {}), threadKey: o.threadKey } } : body;
+    const b = withSyntax(body);
+    const data = o.threadKey ? { ...b, thread: { ...(/** @type {object} */ (b.thread) ?? {}), threadKey: o.threadKey } } : b;
     return this.call({ url: `${BASE}${space}/messages`, method: 'POST', params, data });
   }
 
@@ -103,7 +118,8 @@ export class ChatClient {
    */
   patchMessage(name, body, updateMask) {
     if (!MESSAGE_RE.test(name)) throw badName('message', name);
-    return this.call({ url: BASE + name, method: 'PATCH', params: { updateMask: str(updateMask) || 'text' }, data: body });
+    // `markupSyntax` goes in the body with `text`, never in the mask (refused).
+    return this.call({ url: BASE + name, method: 'PATCH', params: { updateMask: str(updateMask) || 'text' }, data: withSyntax(body) });
   }
 }
 

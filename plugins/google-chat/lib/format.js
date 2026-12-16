@@ -46,7 +46,10 @@ export function escapeHtml(s) {
  * @param {string} s
  */
 function defuse(s) {
-  return s.replace(/<(?=(?:users\/|[a-z][a-z0-9+.-]{0,30}:)[^<>\n]{0,500}>)/gi, `<${ZWSP}`);
+  // `chat-` covers the Markdown-syntax tags (`<chat-user data-user="users/all">`):
+  // messages are sent with the Chat syntax, where they are plain text, but an
+  // agent's text must not depend on that.
+  return s.replace(/<(?=(?:users\/|chat-[a-z]|[a-z][a-z0-9+.-]{0,30}:)[^<>\n]{0,500}>)/gi, `<${ZWSP}`);
 }
 
 /** A mention of ONE user (never `users/all`). */

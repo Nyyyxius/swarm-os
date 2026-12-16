@@ -219,3 +219,40 @@ direct A ↔ app.
    « invalid_grant ».
 10. **Désactivation** : désactiver le plugin → connexions `unbound`, flux fermé ; réactiver →
     reliées à chaud.
+
+## 6. Test réel sur un domaine Workspace (2026-12-16)
+
+Domaine `jumine.ca`, salon « Alertes - p22 » (celui des alertes Grafana), app Chat configurée dans
+un projet GCP existant (topic + abonnement pull + compte de service dédiés, préfixe
+`swarm-os-test`). Le plugin a été piloté par un script jouant l'hôte (allow-list, résolveur
+d'approbations, boîte du lead), pas par un serveur swarm-os complet.
+
+| Essai | Résultat |
+|---|---|
+| « Tester » (`validate`) | OK : `space "Alertes - p22" (spaces/…) · subscription …` |
+| Flux Pub/Sub, statut | `ready` en 1 s ; les événements `ADDED_TO_SPACE` antérieurs sont arrivés au démarrage |
+| `send` Markdown | **défaut trouvé** (voir ci-dessous), corrigé et revérifié |
+| `<users/all>` et `<chat-user data-user="users/all">` | texte simple, personne notifié |
+| `send` dans le fil d'un autre espace | refusé `THREAD_NOT_IN_SPACE` |
+| `postApproval` ×3, `notify`, `createThread` | cartes et fil postés |
+| Auteur hors liste blanche | écarté (`google_chat.author_not_allowed`, id donné) |
+| **Clic sur un bouton** | arrive par Pub/Sub (`CARD_CLICKED`), décision transmise, carte réglée : le point que l'analyse jugeait non démontré |
+| Réponse `non` dans le fil d'une carte | décision `via: 'reply'`, carte « Refusé », rien dans la boîte du lead |
+| `settleApproval` (décision « depuis le web ») | carte réglée |
+| Message mentionnant l'app | dans la boîte du lead (mention retirée, `authorId` numérique), réponse `replyTo` dans son fil |
+| Arrêt | `pull_stopping_last_unsubscribed`, statut `unbound` |
+
+**Défaut trouvé : syntaxe de balisage.** Une app Chat récente lit le `text` en **Markdown** par
+défaut (réglage *Markup syntax* de la console ; `MARKUP_SYNTAX_MARKDOWN`), alors que le plugin
+écrit la syntaxe Chat. Effets observés : `*gras*` rendu en italique, `<url|un lien>` coupé à
+l'espace, retours à la ligne simples fusionnés (liste sur une ligne). Correctif : `ChatClient`
+envoie toujours `markupSyntax: MARKUP_SYNTAX_CHAT` avec un `text` (création et `messages.patch`,
+dans le corps, jamais dans `updateMask`). `defuse` neutralise aussi `<chat-…>` (mentions de la
+syntaxe Markdown), par prudence.
+
+**Autre correctif :** le champ Espace accepte les URL `https://chat.google.com/app/chat/<id>`
+(format actuel de l'interface web), refusées auparavant.
+
+Non vérifié en réel : la réponse privée (`privateMessageViewer`) hors d'une interaction (aucune
+erreur côté API, réception non confirmée), plusieurs équipes sur un abonnement, coupure réseau,
+`maxBacklogMinutes`, message direct.
