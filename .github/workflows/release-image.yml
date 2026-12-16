@@ -33,15 +33,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # QEMU lets the amd64 runner build the arm64 leg under emulation.
+      # QEMU lets the amd64 runner build the arm64 leg under emulation. Its
+      # binfmt image comes from the Docker Hub mirror too (see Buildx below).
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
         with:
           platforms: arm64
+          image: mirror.gcr.io/tonistiigi/binfmt:latest
 
       # Docker Hub rate-limits anonymous pulls from the shared runner IPs (429 on
-      # auth.docker.io: the v0.14.0 tag failed three times in a row while
-      # booting BuildKit). Its image and every docker.io pull of the build
+      # auth.docker.io: the v0.14.0 tag failed three times in a row, booting
+      # BuildKit or QEMU). Its image and every docker.io pull of the build
       # (node:24-bookworm-slim) therefore go through Google's Docker Hub
       # mirror; BuildKit falls back to docker.io itself if the mirror fails.
       - name: Set up Docker Buildx
