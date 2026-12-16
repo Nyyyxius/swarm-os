@@ -392,6 +392,7 @@ export function createApp(
       connectorRegistry,
       spawner.providerRegistry,
       crons ? () => crons.store.countsByRole() : undefined,
+      (roleId) => spawner.connectorStatusForRole(roleId),
       spawner.execHosts,
     ),
   );

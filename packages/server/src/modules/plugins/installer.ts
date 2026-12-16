@@ -26,6 +26,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { withModule } from '../../logger.js';
+import { installPluginDeps, readPackageJson } from './deps.js';
 import { PluginStore } from './store.js';
 import {
   makeRunner,
@@ -398,22 +399,19 @@ export class PluginInstaller {
     return coreGitHeadCommit(this._runner, cloneDir);
   }
 
-  /** `npm install --omit=dev …` in `dir` when its package.json declares deps. */
+  /**
+   * Install `dir`'s runtime dependencies when its package.json declares some.
+   * devDependencies are stripped from a TEMPORARY copy first (`deps.ts`): npm
+   * resolves the dev tree even with `--omit=dev`, and an unpublished dev-only
+   * package (`@swarm-os/plugin-sdk`) would fail the whole install with E404.
+   */
   private async npmInstallIfDeps(dir: string): Promise<void> {
-    const pkgPath = path.join(dir, 'package.json');
-    if (!fs.existsSync(pkgPath)) return;
-    let pkg: { dependencies?: Record<string, unknown> };
     try {
-      pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as typeof pkg;
+      readPackageJson(dir);
     } catch (err) {
       throw new InstallValidationError(`invalid package.json: ${String(err)}`);
     }
-    if (!pkg.dependencies || Object.keys(pkg.dependencies).length === 0) return;
-    await this.run(
-      'npm',
-      ['install', '--omit=dev', '--no-audit', '--no-fund', '--ignore-scripts', '--no-package-lock'],
-      dir,
-    );
+    await installPluginDeps(dir, this.stagingRoot, (bin, args, cwd) => this.run(bin, args, cwd));
   }
 
   // ---- exec --------------------------------------------------------------

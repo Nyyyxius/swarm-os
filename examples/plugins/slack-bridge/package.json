@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "swarm-os Slack channel connector (Socket Mode).",
+  "description": "Minimal v1 example of a swarm-os Slack connector (Socket Mode). For production use plugins/slack.",
   "main": "index.js",
   "dependencies": {
     "@slack/socket-mode": "^2.0.2",

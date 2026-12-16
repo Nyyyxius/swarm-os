@@ -59,6 +59,16 @@ export interface Message {
   threadId?: string;
   /** Human-readable thread name, denormalized alongside `threadId`. */
   threadName?: string;
+  /**
+   * Connectors v2 — the role connection the message came in through (stamped
+   * by the host, never by the provider). Lets the lead answer « au bon
+   * endroit » by copying it into `connector.send({ connector_id })`.
+   */
+  connectorId?: string;
+  /** Platform author id of an external message (allow-listed by the host). */
+  authorId?: string;
+  /** Platform author display name of an external message. */
+  authorName?: string;
 }
 
 export interface PushResult {
@@ -226,6 +236,9 @@ export class Mailbox {
       ...(msg.sourceMessageId ? { sourceMessageId: msg.sourceMessageId } : {}),
       ...(msg.threadId ? { threadId: msg.threadId } : {}),
       ...(msg.threadName ? { threadName: msg.threadName } : {}),
+      ...(msg.connectorId ? { connectorId: msg.connectorId } : {}),
+      ...(msg.authorId ? { authorId: msg.authorId } : {}),
+      ...(msg.authorName ? { authorName: msg.authorName } : {}),
     };
     q.push(full);
     if (!opts.silent) {
@@ -311,6 +324,9 @@ export class Mailbox {
         ...(msg.sourceMessageId ? { sourceMessageId: msg.sourceMessageId } : {}),
         ...(msg.threadId ? { threadId: msg.threadId } : {}),
         ...(msg.threadName ? { threadName: msg.threadName } : {}),
+        ...(msg.connectorId ? { connectorId: msg.connectorId } : {}),
+        ...(msg.authorId ? { authorId: msg.authorId } : {}),
+        ...(msg.authorName ? { authorName: msg.authorName } : {}),
       };
       q.push(full);
       this._messagesTotal++;

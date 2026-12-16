@@ -90,6 +90,8 @@ manuelle. La suite du guide vaut dans les deux cas.
   critique, voir ci-dessous.
 - Dimensionnement : environ **2–4 vCPU et 4–8 Go de RAM par équipe active**, plus
   l'espace disque du workspace et du répertoire d'état `/data`.
+- Le répertoire d'état `/data` (volume ou bind mount) doit appartenir à
+  l'utilisateur `node` du conteneur (uid 1000, ou `SWARM_OS_RUN_UID`) : `sudo chown -R 1000:1000 $DATA_PATH`.
 - Accès Internet sortant depuis le conteneur (API Claude, téléchargement initial
   de VS Code, webhook Discord, git/npm lancés par les agents).
 - (Optionnel) Tailscale ou un reverse proxy pour l'accès distant.

@@ -80,6 +80,9 @@ function messageToRow(
     source_message_id: msg.sourceMessageId ?? null,
     thread_id: msg.threadId ?? null,
     thread_name: msg.threadName ?? null,
+    source_connector_id: msg.connectorId ?? null,
+    source_author_id: msg.authorId ?? null,
+    source_author_name: msg.authorName ?? null,
   };
 }
 
@@ -146,10 +149,13 @@ export function rehydrateMailbox(spawner: Spawner, db: SwarmDb): {
           fromOrchestratorId: row.from_orchestrator_id ?? undefined,
           fromOrchestratorName: row.from_orchestrator_name ?? undefined,
           fromSessionName: row.from_session_name ?? undefined,
-          sourceKind: (row.source_kind as 'discord' | null) ?? undefined,
+          sourceKind: row.source_kind ?? undefined,
           sourceMessageId: row.source_message_id ?? undefined,
           threadId: row.thread_id ?? undefined,
           threadName: row.thread_name ?? undefined,
+          connectorId: row.source_connector_id ?? undefined,
+          authorId: row.source_author_id ?? undefined,
+          authorName: row.source_author_name ?? undefined,
         },
         { silent: true },
       );

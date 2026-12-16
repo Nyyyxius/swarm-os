@@ -81,6 +81,7 @@ beforeEach(() => {
     lead: 'lead default', worker: 'worker default',
   });
   vi.spyOn(api, 'listSkills').mockResolvedValue({ skills: [] });
+  vi.spyOn(api, 'listConnectorTypes').mockResolvedValue({ connectorTypes: [] });
   vi.spyOn(api, 'listProviders').mockResolvedValue({
     defaultProvider: 'claude', transport: 'local', providers: [],
   });

@@ -120,7 +120,7 @@ describe('buildRightPanelTeam', () => {
     const role: RoleView = {
       ...baseRole,
       connectors: [
-        { type: 'discord', webhookUrl: 'https://discord.example/hook-1' },
+        { id: 'cn_a', type: 'discord', config: { webhookUrl: 'https://discord.example/hook-1' } },
       ],
     };
     const t = buildRightPanelTeam(baseOrch, role, '/work/atlas');

@@ -692,3 +692,26 @@ describe('Orchestrator wiring — the plugin snapshot reaches every session', ()
     expect(leadText).toContain('`team.read_inbox()`');
   });
 });
+
+describe('connections section (connectors v2)', () => {
+  const CONNS = [
+    { id: 'cn_ops0000001', type: 'slack', label: 'Slack #ops' },
+    { id: 'cn_disc000001', type: 'discord' },
+  ];
+
+  it('lists the connections in the LEAD preamble only', () => {
+    const lead = buildPreamble({ identity: ID, isLead: true, connections: CONNS });
+    const worker = buildPreamble({ identity: ID, isLead: false, connections: CONNS });
+    expect(lead).toContain('## External channels (connectors)');
+    expect(lead).toContain('`cn_ops0000001` — Slack #ops (slack)');
+    expect(lead).toContain('`cn_disc000001` — (discord)');
+    expect(lead).toContain('connector.send');
+    expect(worker).not.toContain('External channels');
+  });
+
+  it('adds nothing when the team has no connection (pre-v2 output unchanged)', () => {
+    expect(buildPreamble({ identity: ID, isLead: true, connections: [] })).toBe(
+      buildPreamble({ identity: ID, isLead: true }),
+    );
+  });
+});

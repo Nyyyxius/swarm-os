@@ -182,6 +182,7 @@ examples/
   docker-compose.*.yml   reference deployments (dist = the one installers use, ssh = transport overlay)
   plugins/               example plugins (echo, slack-bridge, discord-agent, novelai, gemini-api)
   skills/, crons/        an example skill and an example script cron
+plugins/         official plugins, installed like any plugin, not built into the image (slack, google-chat)
 scripts/         CLI probes, model catalogue sync, icon generation, image push, smoke test
 docs/            user and reference docs (index: docs/README.md)
 docs/internal/   historical plans and design notes, mostly in French

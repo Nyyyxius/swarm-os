@@ -24,7 +24,7 @@ interface State {
 
 export function useRoles(refreshMs = 5000): State & {
   refresh: () => Promise<void>;
-  create: (body: Partial<RoleInput> & { label: string }) => Promise<RoleView>;
+  create: (body: Partial<RoleInput> & { label: string; copyConnectorsFrom?: string }) => Promise<RoleView>;
   update: (id: string, body: Partial<RoleInput>) => Promise<RoleView>;
   destroy: (id: string) => Promise<void>;
 } {
@@ -63,7 +63,7 @@ export function useRoles(refreshMs = 5000): State & {
   }, [refresh, refreshMs]);
 
   const create = useCallback(
-    async (body: Partial<RoleInput> & { label: string }) => {
+    async (body: Partial<RoleInput> & { label: string; copyConnectorsFrom?: string }) => {
       const res = await api.createRole(body);
       await refresh();
       return res.role;

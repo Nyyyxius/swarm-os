@@ -1,0 +1,56 @@
+{
+  "name": "slack",
+  "version": "1.0.0",
+  "displayName": "Slack",
+  "description": "Connecteur Slack officiel (Socket Mode, sans URL publique) : relie un canal Slack au lead d'une équipe. Plusieurs connexions par rôle, une seule connexion Socket Mode par app token, fils, réactions, notifications système et cartes d'approbation à boutons.",
+  "main": "index.js",
+  "apiVersion": 1,
+  "capabilities": ["connectors"],
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "ackReaction": {
+        "type": "boolean",
+        "default": true,
+        "title": "Réaction ⏳ à la réception",
+        "description": "Pose ⏳ sur un message dès qu'il est livré au lead (scope reactions:write)."
+      },
+      "catchUpLimit": {
+        "type": "number",
+        "default": 50,
+        "title": "Rattrapage après reconnexion (messages)",
+        "description": "Nombre maximal de messages relus par connexion via conversations.history après une coupure Socket Mode (1 à 200)."
+      }
+    }
+  },
+  "connectors": [
+    {
+      "type": "slack",
+      "label": "Slack (Socket Mode)",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "appToken": {
+            "type": "string",
+            "format": "password",
+            "title": "App-level token (xapp-…)",
+            "description": "Basic Information › App-Level Tokens, scope connections:write. Une seule connexion Socket Mode est ouverte par app token, partagée par toutes les connexions qui l'utilisent.",
+            "x-helpUrl": "https://api.slack.com/apps"
+          },
+          "botToken": {
+            "type": "string",
+            "format": "password",
+            "title": "Bot token (xoxb-…)",
+            "description": "OAuth & Permissions › Bot User OAuth Token, après installation de l'app dans le workspace."
+          },
+          "channelId": {
+            "type": "string",
+            "title": "Channel ID (C… / G…)",
+            "description": "Clic droit sur le canal › Copier le lien : l'id termine l'URL. Invitez le bot dans le canal (/invite @swarm-os)."
+          }
+        },
+        "required": ["appToken", "botToken", "channelId"]
+      }
+    }
+  ]
+}

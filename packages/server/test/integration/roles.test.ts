@@ -81,9 +81,12 @@ describe('REST: /roles CRUD', () => {
     });
     expect(r.status).toBe(201);
     expect(r.body.role.connectors).toHaveLength(1);
-    expect(r.body.role.connectors[0].webhookUrl).toBeUndefined();
-    expect(r.body.role.connectors[0].channelId).toBe('123456789012345678');
-    expect(r.body.role.connectors[0].botToken).toBeDefined();
+    // Connectors v2: the legacy flat body is accepted, the response is the
+    // generic envelope (id + config).
+    expect(r.body.role.connectors[0].id).toMatch(/^cn_/);
+    expect(r.body.role.connectors[0].config.webhookUrl).toBeUndefined();
+    expect(r.body.role.connectors[0].config.channelId).toBe('123456789012345678');
+    expect(r.body.role.connectors[0].config.botToken).toBeDefined();
   });
 
   it('rejects workerCount above the configured cap', async () => {
@@ -225,39 +228,40 @@ describe('REST: /roles connectors (J4 — generic types + secret masking)', () =
     expect(created.status).toBe(201);
     const id = created.body.role.id as string;
     // The create response is already masked.
-    expect(created.body.role.connectors[0].botToken).toBe(PASSWORD_SENTINEL);
+    expect(created.body.role.connectors[0].config.botToken).toBe(PASSWORD_SENTINEL);
+    const connId = created.body.role.connectors[0].id as string;
 
     // GET masks the token too.
     const got = await fetch(`http://127.0.0.1:${stack.mainPort}/roles/${id}`, {
       headers: authHeaders(stack.config.token),
     });
     const gotBody = (await got.json()) as {
-      role: { connectors: Array<{ botToken?: string; channelId?: string }> };
+      role: { connectors: Array<{ config: { botToken?: string; channelId?: string } }> };
     };
-    expect(gotBody.role.connectors[0].botToken).toBe(PASSWORD_SENTINEL);
+    expect(gotBody.role.connectors[0]!.config.botToken).toBe(PASSWORD_SENTINEL);
 
     // The stored token is intact behind the mask.
     const store = new RoleStore(stack.db);
     const stored = store.get(id);
-    const discord = stored?.connectors.find((c) => c.type === 'discord') as
-      | { botToken?: string }
-      | undefined;
-    expect(discord?.botToken).toBe(BOT_TOKEN);
+    const discord = stored?.connectors.find((c) => c.type === 'discord');
+    expect(discord?.config.botToken).toBe(BOT_TOKEN);
 
-    // PATCH echoing the sentinel back keeps the previously stored token.
+    // PATCH echoing the sentinel back (on the SAME connection id) keeps the
+    // previously stored token.
     const patched = await fetch(`http://127.0.0.1:${stack.mainPort}/roles/${id}`, {
       method: 'PATCH',
       headers: authHeaders(stack.config.token),
       body: JSON.stringify({
-        connectors: [{ type: 'discord', channelId: CHANNEL, botToken: PASSWORD_SENTINEL }],
+        connectors: [
+          { id: connId, type: 'discord', config: { channelId: CHANNEL, botToken: PASSWORD_SENTINEL } },
+        ],
       }),
     });
     expect(patched.status).toBe(200);
     const afterPatch = new RoleStore(stack.db).get(id);
-    const discord2 = afterPatch?.connectors.find((c) => c.type === 'discord') as
-      | { botToken?: string }
-      | undefined;
-    expect(discord2?.botToken).toBe(BOT_TOKEN);
+    const discord2 = afterPatch?.connectors.find((c) => c.type === 'discord');
+    expect(discord2?.config.botToken).toBe(BOT_TOKEN);
+    expect(discord2?.id).toBe(connId);
   });
 });
 

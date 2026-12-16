@@ -104,7 +104,9 @@ export interface ConnectorPropSchema {
   default?: string | number | boolean;
   title?: string;
   description?: string;
-  format?: 'password';
+  format?: 'password' | 'url' | 'textarea';
+  /** Optional help link rendered next to the field. */
+  'x-helpUrl'?: string;
 }
 export interface ConnectorSchema {
   type: 'object';
@@ -117,6 +119,17 @@ export interface ConnectorTypeInfo {
   label: string;
   schema: ConnectorSchema | null;
   builtin: boolean;
+  /** 1 = legacy plugin contract (one connection per team), 2 = v2. Absent on old servers. */
+  apiVersion?: 1 | 2;
+  capabilities?: {
+    threads?: boolean;
+    reactions?: boolean;
+    buttons?: boolean;
+    reactionDecisions?: boolean;
+    maxMessageLength: number;
+  };
+  /** The type implements the « Tester » check. */
+  canValidate?: boolean;
 }
 
 /**
@@ -241,40 +254,51 @@ export interface ExecHostsView {
   fileError: string | null;
 }
 
-export interface DiscordConnectorView {
-  type: 'discord';
-  /**
-   * Discord webhook URL for outbound system notifications. Optional — a
-   * role can run bidirectional bot only (botToken + channelId) without any
-   * webhook. At least one of `webhookUrl` or `botToken`+`channelId` must
-   * be set; the server rejects empty connectors.
-   */
-  webhookUrl?: string;
-  /**
-   * Discord channel id (snowflake). Optional — when set AND `botToken` is
-   * also set, the lead reads humans' messages from this channel and posts
-   * replies via the `discord.send_message` MCP tool.
-   */
-  channelId?: string;
-  /**
-   * Per-role Discord bot OAuth token. Optional — when set, swarm-os opens
-   * a dedicated Gateway connection for this role, so each role gets its
-   * own Discord user identity. Replaces the previous `SWARM_OS_DISCORD_BOT_TOKEN`
-   * global env var.
-   */
-  botToken?: string;
+/** System-notification kinds a connection can opt into (connectors v2). */
+export type ConnectorNotifyKind =
+  | 'session.waiting'
+  | 'session.approval_requested'
+  | 'orchestrator.ended'
+  | 'session.exit_anomaly'
+  | 'session.budget_exceeded';
+
+/** Host-enforced author allow-list of a connection (fail-closed). */
+export interface ConnectorAccessView {
+  /** Comma-separated platform user ids. */
+  allowedUserIds?: string;
+  allowAll?: boolean;
 }
-/** A plugin-provided connector (J4): provider-specific fields under `config`. */
-export interface GenericConnectorView {
+
+/**
+ * One role connection (connectors v2) — the same envelope for every type,
+ * Discord included (`config: { webhookUrl?, channelId?, botToken? }`).
+ * `id` is minted by the server: omit it for a NEW connection, echo it back for
+ * an existing one (secrets left as `CONNECTOR_PASSWORD_SENTINEL` are then kept
+ * server-side).
+ */
+export interface ConnectorView {
+  id?: string;
   type: string;
+  label?: string;
+  enabled?: boolean;
   config: Record<string, unknown>;
+  inbound?: boolean;
+  notify?: 'all' | 'none' | ConnectorNotifyKind[];
+  approvals?: boolean;
+  access?: ConnectorAccessView;
 }
 
-export type ConnectorView = DiscordConnectorView | GenericConnectorView;
-
-/** Narrow a connector to the flat built-in Discord shape. */
-export function isDiscordConnectorView(c: ConnectorView): c is DiscordConnectorView {
+/** Is this the built-in Discord connection type? */
+export function isDiscordConnectorView(c: Pick<ConnectorView, 'type'>): boolean {
   return c.type === 'discord';
+}
+
+/** Live status of one connection over a role's running teams. */
+export interface ConnectorLiveStatus {
+  teams: number;
+  statuses: Record<string, number>;
+  /** Distinct reasons of the connections in `error` (provider `failure()`), when any. */
+  errors?: string[];
 }
 
 /** One skill activation entry on a role. */
@@ -434,6 +458,8 @@ export interface RoleView {
   defaultExecHost?: string | null;
   execHostAllow?: string[] | null;
   connectors: ConnectorView[];
+  /** Stored connections unreadable (corrupt data): the role runs without connections. */
+  connectorsUnreadable?: boolean;
   /**
    * How many crons target this role (docs/crons-agents.md). READ-ONLY: computed
    * by `GET /roles` and ignored on write — the cadence itself lives in the
@@ -630,7 +656,8 @@ export interface CronInput {
   paused?: boolean;
 }
 
-export type PluginStatus = 'disabled' | 'enabled' | 'error' | 'crashed' | 'quarantined';
+/** `installing` = the plugin's dependencies are being installed in the background. */
+export type PluginStatus = 'disabled' | 'enabled' | 'error' | 'crashed' | 'quarantined' | 'installing';
 
 /**
  * A UI panel a plugin exposes (feature B.3). Mirror of the server-side
@@ -2039,7 +2066,11 @@ export const api = {
       defaults?: { autoCompactPct: number; workerAutoCompactPct?: number };
     }>('GET', '/roles'),
   getRole: (id: string) => request<{ role: RoleView }>('GET', `/roles/${id}`),
-  createRole: (body: Partial<RoleInput> & { label: string }) =>
+  /**
+   * `copyConnectorsFrom` (duplication): the server restores the source role's
+   * connection secrets and mints new connection ids.
+   */
+  createRole: (body: Partial<RoleInput> & { label: string; copyConnectorsFrom?: string }) =>
     request<{ role: RoleView }>('POST', '/roles', body),
   updateRole: (id: string, body: Partial<RoleInput>) =>
     request<{ role: RoleView }>('PATCH', `/roles/${id}`, body),
@@ -2170,6 +2201,22 @@ export const api = {
   /** J4 — connector types available for role connectors (built-in + plugins). */
   listConnectorTypes: () =>
     request<{ connectorTypes: ConnectorTypeInfo[] }>('GET', '/connector-types'),
+  /** Connectors v2 — « Tester »: check a connection's credentials server-side. */
+  validateConnector: (
+    type: string,
+    body: { config: Record<string, unknown>; roleId?: string; connectorId?: string },
+  ) =>
+    request<{ result: { ok: boolean; identity?: string; error?: string } }>(
+      'POST',
+      `/connector-types/${encodeURIComponent(type)}/validate`,
+      body,
+    ),
+  /** Connectors v2 — live status of a role's connections over its running teams. */
+  connectorStatus: (roleId: string) =>
+    request<{ status: Record<string, ConnectorLiveStatus> }>(
+      'GET',
+      `/roles/${encodeURIComponent(roleId)}/connectors/status`,
+    ),
   /**
    * Multi-provider Lot 2 — the agent-provider catalogue: models, capabilities,
    * server defaults and live availability, per adapter.

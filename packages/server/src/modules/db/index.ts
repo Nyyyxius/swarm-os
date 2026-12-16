@@ -113,6 +113,11 @@ export interface MailboxMessageRow {
   source_message_id: string | null;
   thread_id: string | null;
   thread_name: string | null;
+  /** Connectors v2 — the role connection an external message came through. */
+  source_connector_id?: string | null;
+  /** Connectors v2 — platform author id / display name of an external message. */
+  source_author_id?: string | null;
+  source_author_name?: string | null;
 }
 
 /**
@@ -736,22 +741,26 @@ export class SwarmDb {
       INSERT INTO mailbox_messages (
         id, orchestrator_id, to_session_id, from_id, content, ts,
         from_orchestrator_id, from_orchestrator_name, from_session_name, delivered_at,
-        source_kind, source_message_id, thread_id, thread_name
+        source_kind, source_message_id, thread_id, thread_name,
+        source_connector_id, source_author_id, source_author_name
       ) VALUES (
         @id, @orchestrator_id, @to_session_id, @from_id, @content, @ts,
         @from_orchestrator_id, @from_orchestrator_name, @from_session_name, @delivered_at,
-        @source_kind, @source_message_id, @thread_id, @thread_name
+        @source_kind, @source_message_id, @thread_id, @thread_name,
+        @source_connector_id, @source_author_id, @source_author_name
       )
     `);
     this.insertMessageOrIgnoreStmt = this.db.prepare<MailboxMessageRow>(`
       INSERT OR IGNORE INTO mailbox_messages (
         id, orchestrator_id, to_session_id, from_id, content, ts,
         from_orchestrator_id, from_orchestrator_name, from_session_name, delivered_at,
-        source_kind, source_message_id, thread_id, thread_name
+        source_kind, source_message_id, thread_id, thread_name,
+        source_connector_id, source_author_id, source_author_name
       ) VALUES (
         @id, @orchestrator_id, @to_session_id, @from_id, @content, @ts,
         @from_orchestrator_id, @from_orchestrator_name, @from_session_name, @delivered_at,
-        @source_kind, @source_message_id, @thread_id, @thread_name
+        @source_kind, @source_message_id, @thread_id, @thread_name,
+        @source_connector_id, @source_author_id, @source_author_name
       )
     `);
     this.selectPendingMessagesForOrchStmt = this.db.prepare<[string], MailboxMessageRow>(`
@@ -769,7 +778,7 @@ export class SwarmDb {
     // Batch insert helper — wrapped in a transaction so a 50-recipient
     // broadcast is one fsync instead of fifty (plan §F.2).
     this.insertMessagesBatchFn = this.db.transaction((rows: MailboxMessageRow[]) => {
-      for (const row of rows) this.insertMessageStmt.run(row);
+      for (const row of rows) this.insertMessageStmt.run(SwarmDb.withSourceColumns(row));
     });
 
     // --- Monitoring Lot 12 — the team bill -------------------------------
@@ -1093,6 +1102,20 @@ export class SwarmDb {
    * column on an existing table needs an explicit `ALTER TABLE`. We swallow
    * the duplicate-column error so this stays safe to run on every boot.
    */
+  /**
+   * Default the connectors-v2 mailbox columns to NULL: they are optional on the
+   * row type (callers predating them build rows without the keys) but the
+   * INSERT binds them by name, which better-sqlite3 refuses when missing.
+   */
+  static withSourceColumns(row: MailboxMessageRow): MailboxMessageRow {
+    return {
+      ...row,
+      source_connector_id: row.source_connector_id ?? null,
+      source_author_id: row.source_author_id ?? null,
+      source_author_name: row.source_author_name ?? null,
+    };
+  }
+
   private applyMigrations(): void {
     const additions: Array<{ table: string; column: string; ddl: string }> = [
       // Exec hosts (docs/internal/plans/plan_exec_hosts.md §5). Nullable, no
@@ -1115,6 +1138,12 @@ export class SwarmDb {
       { table: 'mailbox_messages', column: 'source_message_id', ddl: 'ALTER TABLE mailbox_messages ADD COLUMN source_message_id TEXT' },
       { table: 'mailbox_messages', column: 'thread_id',         ddl: 'ALTER TABLE mailbox_messages ADD COLUMN thread_id TEXT' },
       { table: 'mailbox_messages', column: 'thread_name',       ddl: 'ALTER TABLE mailbox_messages ADD COLUMN thread_name TEXT' },
+      // Connectors v2 — generic origin of an external message (which role
+      // connection, which platform author), so `team.read_inbox` can tell the
+      // lead WHERE to answer for every connector type, not only Discord.
+      { table: 'mailbox_messages', column: 'source_connector_id', ddl: 'ALTER TABLE mailbox_messages ADD COLUMN source_connector_id TEXT' },
+      { table: 'mailbox_messages', column: 'source_author_id',    ddl: 'ALTER TABLE mailbox_messages ADD COLUMN source_author_id TEXT' },
+      { table: 'mailbox_messages', column: 'source_author_name',  ddl: 'ALTER TABLE mailbox_messages ADD COLUMN source_author_name TEXT' },
       // LEGACY per-role cadence — additive nullable columns, superseded by the
       // `crons` table (modules/crons). They MUST stay: they are the only path
       // that creates the columns in an image built from tsc output (INLINE_SCHEMA
@@ -1252,6 +1281,25 @@ export class SwarmDb {
   }
 
   // --- Public API --------------------------------------------------------
+
+  /** Is one-shot migration bit `bit` set in `PRAGMA user_version`? Never throws. */
+  hasMigrationBit(bit: number): boolean {
+    try {
+      return ((this.db.pragma('user_version', { simple: true }) as number) & bit) !== 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Set one-shot migration bit `bit` in `PRAGMA user_version`. Never throws. */
+  setMigrationBit(bit: number): void {
+    try {
+      const v = this.db.pragma('user_version', { simple: true }) as number;
+      this.db.pragma(`user_version = ${v | bit}`);
+    } catch {
+      /* best-effort: the migration stays idempotent on its own */
+    }
+  }
 
   /**
    * ONE-SHOT: rewrite stored concrete claude ids to their family alias
@@ -1769,7 +1817,7 @@ export class SwarmDb {
    */
   insertMailboxMessage(row: MailboxMessageRow): void {
     try {
-      this.insertMessageStmt.run(row);
+      this.insertMessageStmt.run(SwarmDb.withSourceColumns(row));
     } catch (err) {
       log.warn({
         event: 'db.write_failed',
@@ -1802,7 +1850,7 @@ export class SwarmDb {
   /** Defensive INSERT OR IGNORE — used only if a row needs to be re-inserted idempotently. */
   insertMailboxMessageOrIgnore(row: MailboxMessageRow): void {
     try {
-      this.insertMessageOrIgnoreStmt.run(row);
+      this.insertMessageOrIgnoreStmt.run(SwarmDb.withSourceColumns(row));
     } catch (err) {
       log.warn({
         event: 'db.write_failed',
@@ -2112,6 +2160,9 @@ CREATE TABLE IF NOT EXISTS mailbox_messages (
   source_message_id TEXT,
   thread_id TEXT,
   thread_name TEXT,
+  source_connector_id TEXT,
+  source_author_id TEXT,
+  source_author_name TEXT,
   FOREIGN KEY (orchestrator_id) REFERENCES orchestrators(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_mailbox_pending_by_orch

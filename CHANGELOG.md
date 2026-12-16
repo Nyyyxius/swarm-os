@@ -18,6 +18,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Connectors v2: a role can hold several connections, each with its own id
+  (`cn_…`), label, enable switch, inbound / notify / approvals toggles and
+  access list. Plugins implement the v2 provider contract (`apiVersion: 2`);
+  v1 plugins keep working with one connection per team. MCP tools
+  `connector.list`, `connector.send`, `connector.react` and
+  `connector.create_thread` (`discord.*` tools stay as deprecated aliases).
+- Approval cards are posted on every connection with approvals on; the first
+  decision wins and the other cards are settled.
+- `SWARM_OS_CONNECTOR_OP_TIMEOUT_MS` (default 60000): cap of one connector
+  subscribe / unsubscribe operation.
+- Plugins dropped into the plugins folder get their dependencies installed in
+  the background (status `installing`); a failed install is retried only when
+  the plugin is enabled again.
+- Official Slack connector plugin (`plugins/slack/`, installed like any plugin:
+  git + `subdir`, `.tgz` upload, or folder + scan). Socket Mode with one
+  connection per app token shared by every team, several Slack connections per
+  role, threads, ⏳ acknowledgement, Markdown → mrkdwn without mass mentions,
+  approval cards with buttons (plus ✅ ♾️ ❌ reactions and replies in the
+  card's thread), system notifications, error reasons, reconnection watchdog
+  and catch-up of the messages missed during a disconnection. README in French
+  with the Slack app manifest.
+- Official Google Chat connector plugin (`plugins/google-chat/`, installed like
+  any plugin). Pub/Sub pull (no public URL) with one pull per subscription
+  shared by every team, several spaces or direct messages per role, threads,
+  Markdown → Chat text without `<users/all>`, approval cards (Cards v2) with
+  buttons and replies in the card's thread, card notifications, error reasons,
+  automatic restart of the pull. README in French with the Google Cloud setup
+  (Workspace account required).
+- The roles page shows an allow-list example in the id format of the
+  connection's platform (Google Chat ids are long numbers).
+- Official plugins under `plugins/` are tested by `pnpm test` (Vitest project
+  `plugins`).
+- Connector providers can report why a connection is in error
+  (`failure()`); the roles page shows the reason next to the status
+  (`GET /roles/:id/connectors/status` → `errors`).
+- A connector plugin can refuse a call on purpose (error marked
+  `connectorRefusal: true`, e.g. `THREAD_NOT_IN_CHANNEL`): the agent gets the
+  message and the refusal is not counted as a plugin crash.
+
+### Changed
+
+- The `examples/plugins/slack-bridge` example is described as a minimal v1
+  teaching example; use `plugins/slack` in production. Both declare the
+  `slack` connector type, so only one can be enabled at a time.
+- Enabling a plugin that declares a connector type already provided by
+  another active plugin now fails (422, the error names that plugin) instead
+  of silently taking the type over; the owner keeps it.
+- Discord messages sent by agents no longer notify `@here`, `@everyone` or
+  roles: only user mentions are kept.
+- A `thread_id` equal to the channel itself (or a thread of another channel)
+  is now refused with `THREAD_NOT_IN_CHANNEL`, for the lead too. It used to
+  post at the channel root.
+- The Discord `webhookUrl` is masked in API responses like other secrets;
+  saving the masked value keeps the stored one.
+- Inbound access list: new connections are closed until users are allowed.
+  Existing Discord connections are migrated once with `allowAll` (the UI warns
+  about it).
+- A stored connector secret is kept on save, duplicate or test only when the
+  connection's URL / host fields are unchanged; otherwise it must be entered
+  again (`SECRET_REENTRY_REQUIRED`).
+
+### Upgrade notes
+
+- Going back to an older version and then upgrading again: a Discord
+  connection edited under the older version has no id and is read back
+  closed (empty access list). Discord then ignores incoming messages until an
+  operator re-opens the connection's access list (log warning
+  `roles.connectors_unidentified_repaired`).
+- The `/data` state directory must be owned by the container's `node` user
+  (uid 1000 by default).
+
+### Fixed
+
+- `session.waiting` notifications post the CLI's sentence ("Claude is waiting
+  for your input") instead of the whole raw hook payload.
+- A notification kind left out of a connection's explicit `notify` list is no
+  longer re-routed to the instance Discord webhook.
+
 ## [0.13.0] - 2026-12-14
 
 ### Added

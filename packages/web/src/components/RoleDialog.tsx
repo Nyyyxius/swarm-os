@@ -2,8 +2,8 @@ import { useEffect, useState, type CSSProperties } from 'react';
 import {
   api,
   apiErrorMessage,
-  isDiscordConnectorView,
   type BudgetAction,
+  type ConnectorTypeInfo,
   type ConnectorView,
   type RoleView,
   type SkillView,
@@ -12,7 +12,12 @@ import {
 import { budgetFieldValue, parseCostBudget, toBudgetAction } from '../lib/budget';
 import { autoCompactFieldValue, parseAutoCompactPct } from '../lib/autoCompact';
 import { parseToolList, toolListFieldValue } from '../lib/toolList';
-import { DiscordOnboarding } from './DiscordOnboarding';
+import {
+  ConnectorListEditor,
+  draftsToConnectors,
+  toDrafts,
+  type ConnectorDraft,
+} from './ConnectorListEditor';
 import { useProviders } from '../hooks/useProviders';
 import { useExecHosts } from '../hooks/useExecHosts';
 import { hasRemoteHosts, resolveHostId } from '../lib/execHosts';
@@ -143,9 +148,9 @@ export function RoleDialog({ open, onClose, onSubmit, initial, containerStyle }:
   const [model, setModel] = useState<string>('');
   const [effort, setEffort] = useState<string>('');
   const [perm, setPerm] = useState<string>('');
-  const [discordUrl, setDiscordUrl] = useState<string>('');
-  const [discordChannelId, setDiscordChannelId] = useState<string>('');
-  const [discordBotToken, setDiscordBotToken] = useState<string>('');
+  // Connectors v2 — any number of connections, any type (shared editor).
+  const [connectorDrafts, setConnectorDrafts] = useState<ConnectorDraft[]>([]);
+  const [connectorTypes, setConnectorTypes] = useState<ConnectorTypeInfo[]>([]);
   const [autoRemoveDead, setAutoRemoveDead] = useState<boolean>(false);
   const [autoRemoveDelayMin, setAutoRemoveDelayMin] = useState<string>('10');
   const [costBudget, setCostBudget] = useState<string>('');
@@ -199,10 +204,7 @@ export function RoleDialog({ open, onClose, onSubmit, initial, containerStyle }:
       setModel(initial.defaultModel ?? '');
       setEffort(initial.defaultEffort ?? '');
       setPerm(initial.defaultPermissionMode ?? '');
-      const discord = initial.connectors.find(isDiscordConnectorView);
-      setDiscordUrl(discord?.webhookUrl ?? '');
-      setDiscordChannelId(discord?.channelId ?? '');
-      setDiscordBotToken(discord?.botToken ?? '');
+      setConnectorDrafts(toDrafts(initial.connectors));
       setAutoRemoveDead(initial.autoRemoveDeadWorkers ?? false);
       setAutoRemoveDelayMin(
         String(Math.round((initial.autoRemoveDeadWorkersDelayMs ?? 600000) / 60000)),
@@ -233,9 +235,7 @@ export function RoleDialog({ open, onClose, onSubmit, initial, containerStyle }:
       setModel('');
       setEffort('');
       setPerm('');
-      setDiscordUrl('');
-      setDiscordChannelId('');
-      setDiscordBotToken('');
+      setConnectorDrafts([]);
       setAutoRemoveDead(false);
       setAutoRemoveDelayMin('10');
       setCostBudget('');
@@ -257,6 +257,17 @@ export function RoleDialog({ open, onClose, onSubmit, initial, containerStyle }:
     void refreshProviders();
   }, [open, refreshProviders]);
 
+  // Connector types available for a new connection (best-effort: Discord, the
+  // built-in, stays offered if the list cannot be fetched).
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void api
+      .listConnectorTypes()
+      .then((r) => { if (!cancelled) setConnectorTypes(r.connectorTypes); })
+      .catch(() => { /* silent — Discord remains available */ });
+    return () => { cancelled = true; };
+  }, [open]);
   useEffect(() => {
     if (!open) return;
     void refreshHosts();
@@ -304,31 +315,9 @@ export function RoleDialog({ open, onClose, onSubmit, initial, containerStyle }:
     setError(null);
     setSubmitting(true);
     try {
-      const connectors: ConnectorView[] = [];
-      const url = discordUrl.trim();
-      const channelId = discordChannelId.trim();
-      const botToken = discordBotToken.trim();
-      if (url && !/^https?:\/\//i.test(url)) {
-        throw new Error('L’URL du webhook Discord doit commencer par http(s)://');
-      }
-      if (channelId && !/^\d{17,20}$/.test(channelId)) {
-        throw new Error('Le channel ID Discord doit être un snowflake (17–20 chiffres).');
-      }
-      if (botToken && !channelId) {
-        throw new Error('Renseigne un channel ID avec le bot token (le bot doit écouter quelque part).');
-      }
-      const hasAny = !!url || !!(botToken && channelId);
-      if (hasAny) {
-        connectors.push({
-          type: 'discord',
-          ...(url ? { webhookUrl: url } : {}),
-          ...(channelId ? { channelId } : {}),
-          ...(botToken ? { botToken } : {}),
-        });
-      } else if (url || channelId || botToken) {
-        // Some fields set but no complete mechanism — e.g. channelId alone.
-        throw new Error('Configure soit un webhook URL, soit un bot token + channel ID (ou les deux).');
-      }
+      const cn = draftsToConnectors(connectorDrafts, connectorTypes);
+      if (!cn.ok) throw new Error(cn.error);
+      const connectors = cn.value;
       let parsedCount: number | null = null;
       if (workerCount.trim()) {
         const n = Number.parseInt(workerCount, 10);
@@ -724,13 +713,14 @@ export function RoleDialog({ open, onClose, onSubmit, initial, containerStyle }:
           </p>
 
           <div className="col-span-2 mt-2">
-            <DiscordOnboarding
-              webhookUrl={discordUrl}
-              setWebhookUrl={setDiscordUrl}
-              channelId={discordChannelId}
-              setChannelId={setDiscordChannelId}
-              botToken={discordBotToken}
-              setBotToken={setDiscordBotToken}
+            <span className="block text-xs uppercase tracking-wide text-slate-400 mb-1">
+              connectors
+            </span>
+            <ConnectorListEditor
+              value={connectorDrafts}
+              onChange={setConnectorDrafts}
+              types={connectorTypes}
+              {...(initial?.id ? { roleId: initial.id } : {})}
               inputClassName={inputCls}
             />
           </div>
