@@ -19,7 +19,7 @@ What differs from install.sh, and why:
     claude.exe and profile, through Win32-OpenSSH -- set up once, elevated, by
     scripts/windows-host-sshd.ps1). On a Windows host the ssh transport runs
     claude only, and one-click updates stay off: update with .\install.ps1.
-    For codex / gemini / opencode, run ./install.sh from WSL 2 instead.
+    For codex / gemini / opencode / kilo, run ./install.sh from WSL 2 instead.
   * Paths in `.env` are written as C:/Users/... (forward slashes), and the file
     is written as UTF-8 without BOM, LF line endings.
 
@@ -755,7 +755,7 @@ function Wiz-TransportSsh {
   Ok "agents run on this host as $user, with $(Cfg 'CLAUDE_DIR') as their claude profile"
   Warn "an administrator's ssh login is ELEVATED on Windows: agents (which skip permission prompts) run as administrator."
   Note 'to avoid it, create a standard (non-admin) account, log claude in as it, and use it as the ssh user'
-  Note 'codex / gemini / opencode are not supported on a Windows host yet: claude only'
+  Note 'codex / gemini / opencode / kilo are not supported on a Windows host yet: claude only'
 }
 
 function Wiz-Transport {
@@ -773,7 +773,7 @@ function Wiz-Transport {
   foreach ($k in 'SWARM_OS_HOST_OS', 'SWARM_OS_SSH_TARGET', 'HOST_SSH_DIR', 'SWARM_OS_SSH_KEY',
                  'SWARM_OS_HOST_DATA_DIR', 'SWARM_OS_HOST_WORKSPACE_ROOT', 'SWARM_OS_HOST_CLAUDE_DIR') { $script:C.Remove($k) }
   Ok 'local -- agents run inside the container, on the image''s own claude CLI'
-  Note 'codex / gemini / opencode will report themselves unavailable -- correct, not a misconfiguration'
+  Note 'codex / gemini / opencode / kilo will report themselves unavailable -- correct, not a misconfiguration'
   Note 'one-click updates need a POSIX ssh host: update with .\install.ps1 instead'
 }
 

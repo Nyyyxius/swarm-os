@@ -1234,6 +1234,8 @@ export class Session extends EventEmitter {
           listRollouts: wiring.listRollouts ?? createLocalRolloutLister(),
         });
       }
+      // Same control plane, same routes, same payloads (verify-kilo.report.md, K8).
+      case 'kilo':
       case 'opencode': {
         // Under SSH the control plane listens on the HOST's loopback, and
         // `SshAgentProcess` only sets up a REVERSE forward (`-R`, for MCP).

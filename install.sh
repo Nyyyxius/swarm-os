@@ -600,7 +600,7 @@ wiz_step_transport() {
 
   if [ "$SWARM_OS_AGENT_TRANSPORT" = local ]; then
     SWARM_OS_SSH_TARGET=""; SWARM_OS_SSH_KEY=""; SWARM_OS_SSH_PORT=""; HOST_SSH_DIR=""
-    note "codex / gemini / opencode will report themselves unavailable — correct, not a misconfiguration"
+    note "codex / gemini / opencode / kilo will report themselves unavailable — correct, not a misconfiguration"
     return 0
   fi
 
@@ -744,7 +744,7 @@ offer_provider() { # offer_provider <bin> <npm pkg> <login cmd or ""> <cred path
 }
 
 wiz_step_providers() {
-  step "Agent providers" "claude is set up; codex / gemini / opencode are optional"
+  step "Agent providers" "claude is set up; codex / gemini / opencode / kilo are optional"
 
   if [ "$SWARM_OS_AGENT_TRANSPORT" != ssh ]; then
     note "transport is \`local\`, so the image's claude CLI is the only agent that can run here"
@@ -758,6 +758,8 @@ wiz_step_providers() {
     offer_provider gemini   "@google/gemini-cli" "gemini"      "$HOME/.gemini/oauth_creds.json"
     offer_provider opencode "opencode-ai"        ""            ""
     note "opencode has no login: its OpenRouter key is entered in the UI under SETTINGS ▸ OPENROUTER"
+    offer_provider kilo     "@kilocode/cli"      ""            ""
+    note "kilo agents use a Kilo API key, entered in the UI under SETTINGS ▸ KILO — signing in with \`kilo\` is not enough"
   fi
 
   # gemini has no "use whatever works" auth mode: unpinned, it opens an auth
@@ -773,6 +775,7 @@ wiz_step_providers() {
   have codex    && opts+=("codex|codex (OpenAI)|installed on this host")
   have gemini   && opts+=("gemini|gemini (Google)|installed on this host")
   have opencode && opts+=("opencode|opencode (OpenRouter)|installed on this host")
+  have kilo     && opts+=("kilo|kilo (Kilo Gateway)|installed on this host")
   if [ "${#opts[@]}" -gt 1 ]; then
     printf '     %sDefault provider — what a team gets when nothing names one:%s\n' "$C_DIM" "$C_RESET"
     choose SWARM_OS_DEFAULT_PROVIDER 1 "${opts[@]}"

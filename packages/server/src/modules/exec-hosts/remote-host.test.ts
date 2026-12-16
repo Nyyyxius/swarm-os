@@ -332,7 +332,7 @@ describe('a team on a user-defined exec host', () => {
     expect(seed.userID).toBe('remote-user');
   });
 
-  it('refuses: a host that is not ok, opencode, a cwd outside the host workspace, an unknown host', () => {
+  it('refuses: a host that is not ok, opencode and kilo, a cwd outside the host workspace, an unknown host', () => {
     const config = makeConfig();
     const registry = new ExecHostRegistry(config);
     // Health unknown: fail fast, nothing spawned, nothing written.
@@ -342,7 +342,11 @@ describe('a team on a user-defined exec host', () => {
 
     registry.setHealth('exec-1', 'ok');
     openOrchs.length = 0;
-    expect(() => newOrch(config, registry, { provider: 'opencode' }).start()).toThrow(/opencode/);
+    for (const provider of ['opencode', 'kilo']) {
+      expect(() => newOrch(config, registry, { provider }).start()).toThrow(
+        `${provider} cannot run on a remote exec host`,
+      );
+    }
 
     const orch = newOrch(config, registry);
     orch.start();

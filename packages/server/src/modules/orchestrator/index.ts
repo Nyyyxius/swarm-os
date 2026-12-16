@@ -47,7 +47,7 @@ import { createLocalRolloutLister, createSshRolloutLister } from './context-usag
 import { CallLedger } from '../metrics/call-usage.js';
 import { createBuiltinProviderRegistry } from '../providers/index.js';
 import { modelContextLimit, modelCostRates, type ModelCatalogue } from '../providers/catalogue.js';
-import { DEFAULT_PROVIDER_ID } from '../providers/ids.js';
+import { canRunOnRemoteExecHost, DEFAULT_PROVIDER_ID } from '../providers/ids.js';
 import type { ProviderRegistry } from '../providers/registry.js';
 import { resolveAgentDefaults } from '../providers/resolve.js';
 import type { AgentProvider } from '../providers/types.js';
@@ -760,8 +760,8 @@ export class Orchestrator {
    * somewhere else. The health check is in memory only (the fail-fast guard,
    * plan §4.2); callers that can await run `HostTunnels.ensureReady` first.
    *
-   * Also refuses what a remote host cannot run: opencode (plan §1 non-goals —
-   * its control plane needs a `-L` forward that does not exist), and a cwd
+   * Also refuses what a remote host cannot run: opencode and kilo (plan §1
+   * non-goals — their control plane needs a `-L` forward that does not exist), and a cwd
    * outside the host's workspace (§4.2: all sessions of a team must see the
    * same tree, and the agent would otherwise `cd` into nothing).
    */
@@ -771,8 +771,8 @@ export class Orchestrator {
   ): ExecHost {
     const host = requireAgentExecHost(this._execHosts.require(hostId ?? BUILTIN_EXEC_HOST_ID));
     if (isRemoteExecHost(host)) {
-      if (check.providerId === 'opencode') {
-        throw new ExecHostConfigError(host.id, 'opencode cannot run on a remote exec host');
+      if (!canRunOnRemoteExecHost(check.providerId)) {
+        throw new ExecHostConfigError(host.id, `${check.providerId} cannot run on a remote exec host`);
       }
       const ws = host.paths.workspaceRoot;
       // The cwd reaching here is a realpath (`resolveCwdForHost`) or a

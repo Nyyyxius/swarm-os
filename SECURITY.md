@@ -65,12 +65,12 @@ files and `.env.example`. Note that `install.sh` offers `ssh` as its first,
 |---|---|---|
 | Where agents run | Inside the container, as child processes of the server (`node-pty`). | On the host, over `ssh -tt <user>@host.docker.internal`, as `bash -lc '… exec <cli> …'`. |
 | As which user | The container user: uid 1000 (`node`) by default, or `SWARM_OS_RUN_UID`. Not root unless you set uid 0 by hand (only `setup.sh` refuses it). | The host account named in `SWARM_OS_SSH_TARGET`, with its normal login environment (`~/.profile`). |
-| Environment the agent gets | The server's **entire** environment plus per-session variables. That includes `SWARM_OS_GITHUB_TOKEN`, `SWARM_OS_OPENROUTER_API_KEY`, `SWARM_OS_DISCORD_WEBHOOK_URL` if you set them in `.env` (and `SWARM_OS_TOKEN`, if you added it to the service's `environment:` yourself; the shipped compose file does not pass it). | The host account's login environment plus per-session variables. The container's environment is not forwarded. |
+| Environment the agent gets | The server's **entire** environment plus per-session variables. That includes `SWARM_OS_GITHUB_TOKEN`, `SWARM_OS_OPENROUTER_API_KEY`, `SWARM_OS_KILO_API_KEY`, `SWARM_OS_DISCORD_WEBHOOK_URL` if you set them in `.env` (and `SWARM_OS_TOKEN`, if you added it to the service's `environment:` yourself; the shipped compose file does not pass it). | The host account's login environment plus per-session variables. The container's environment is not forwarded. |
 | What it can read | Everything mounted in the container: `/workspace` (read-write), `/data` (read-write, incl. `token`, `hook-token`, `ide-token`, the SQLite database, the copy of your Claude credentials in `/data/.claude-runtime`), `/claude-source` (your `~/.claude`, read-only). The image itself. Not the rest of the host filesystem. | Everything that host account can read: its whole home directory (`~/.ssh`, other projects, shell history, cloud CLIs' credentials, browser profiles), plus every file readable by that user elsewhere on the host. When the account also owns `DATA_PATH` (the usual setup, since it is the run-as account) that includes the auth token and the database. |
 | What it can change or destroy | `/workspace` and `/data`. Inside the container's own writable layer, anything uid 1000 can write. | Anything that host account can change: its home, every repository it owns, its crontab and `authorized_keys`. With passwordless `sudo` or membership of the `docker` group, the whole host (both are root-equivalent). |
 | Network | Unrestricted outbound. Reaches whatever the Docker bridge reaches, including host services that listen on a non-loopback interface. | Whatever that host account can reach, including services bound to the host loopback. |
 | What the container isolates | The host filesystem outside the mounts, host processes, host loopback services, other users. The kernel is shared (standard Docker isolation, no extra seccomp/AppArmor profile, no user namespaces). | Nothing for the agents: they are not in the container. And the container now holds a private key that logs into the host (see [The SSH key](#the-ssh-key)), so any code that runs in the container (a plugin, a cron script, a VS Code terminal) can also reach the host as that account. |
-| Features that need it | — | The `codex`, `gemini` and `opencode` providers (the image only ships `claude`); one-click updates (SETTINGS ▸ SYSTEM UPDATE runs `docker` on the host); the plugin `host-exec` capability; the role prompt "improve" helper. |
+| Features that need it | — | The `codex`, `gemini`, `opencode` and `kilo` providers (the image only ships `claude`); one-click updates (SETTINGS ▸ SYSTEM UPDATE runs `docker` on the host); the plugin `host-exec` capability; the role prompt "improve" helper. |
 
 A writable `/workspace` is a path back to the host under either transport:
 anything the agents write there (a git hook, a `Makefile`, a `package.json`
@@ -81,7 +81,7 @@ there. Review agent output before running it outside the container.
 
 - **`local`** when `claude` is enough. It is the only setup where the container
   is a real boundary between the agents and the rest of the machine.
-- **`ssh`** when you need codex, gemini or opencode, or one-click updates. Then
+- **`ssh`** when you need codex, gemini, opencode or kilo, or one-click updates. Then
   the host account *is* the boundary, so give swarm-os its own account (or its
   own VM) and nothing else to protect on it. See
   [Recommendations](#recommendations-for-operators).
@@ -99,11 +99,12 @@ layer off:
 | `codex` | `--dangerously-bypass-approvals-and-sandbox` | No approval prompts **and** codex's own command sandbox is disabled. Every other mode is mapped to this one. |
 | `gemini` | `--yolo` | Every tool call auto-approved. Every other mode is mapped to this one. |
 | `opencode` | `--auto` plus `"permission": "allow"` in its config | Its permission dialog is unreachable. Every other mode is mapped to this one. |
+| `kilo` | Same as `opencode` | Same as `opencode`. Kilo's product telemetry, on by default, is turned off. |
 
 Only `claude` has modes other than bypass (`default`, `plan`, `acceptEdits`,
 `auto`, `dontAsk`). In the ones that ask (`default`, `plan`, `acceptEdits`) a permission prompt blocks the agent until a human answers, and
 the [approvals module](#protections-that-exist) turns it into an actionable
-notification. codex, gemini and opencode always run without prompts.
+notification. codex, gemini, opencode and kilo always run without prompts.
 
 ### Prompt injection, in plain words
 
@@ -239,7 +240,7 @@ host. What the installers do today:
 - **Non-root container** with `tini` as PID 1 (uid 1000 by default); `setup.sh`
   refuses to configure uid 0.
 - **No shell interpolation of arguments**: agent arguments and remote commands
-  are passed as argv or individually shell-quoted. Secrets for opencode are
+  are passed as argv or individually shell-quoted. Secrets for opencode and kilo are
   passed through a 0600 env file, not on the command line, because `ps` on the
   host shows command lines.
 - **Working-directory validation**: a team's `cwd` (and a cron script's path)
@@ -271,7 +272,7 @@ host. What the installers do today:
    variables `SWARM_OS_RUN_USER` / `SWARM_OS_RUN_UID` / `SWARM_OS_RUN_GID`
    install an instance for another account
    ([install.en.md §3](docs/deploy/install.en.md#3-configure)).
-2. **Prefer the `local` transport** unless you need codex, gemini, opencode or
+2. **Prefer the `local` transport** unless you need codex, gemini, opencode, kilo or
    one-click updates. With `ssh`, assume the agents can do anything the SSH
    account can do.
 3. **Keep the UI on loopback.** Use an SSH tunnel or Tailscale for remote
@@ -297,9 +298,9 @@ host. What the installers do today:
    each command waits for your decision.
 7. **Turn off what you do not use.** Disable the VS Code editor from the
    Plugins screen if you do not need it, and do not set `SWARM_OS_TOKEN`,
-   `SWARM_OS_OPENROUTER_API_KEY` or `SWARM_OS_GITHUB_TOKEN` in `.env` unless you
+   `SWARM_OS_OPENROUTER_API_KEY`, `SWARM_OS_KILO_API_KEY` or `SWARM_OS_GITHUB_TOKEN` in `.env` unless you
    need them: under `local`, agents inherit the server's environment. Prefer
-   SETTINGS ▸ OPENROUTER for the OpenRouter key.
+   SETTINGS ▸ OPENROUTER / KILO for the provider keys.
 8. **Install plugins and skills only from sources you trust**, and read what a
    plugin requests before granting `host-exec`.
 9. **Treat the token as a root password for the instance.** Do not paste it in
@@ -319,7 +320,7 @@ recommendations above are the mitigation.
   because they run as the user that owns the state directory. The token does not
   protect the instance from its own agents.
 - Under `local`, agents inherit the server's full environment, including any
-  secret set there (`SWARM_OS_GITHUB_TOKEN`, `SWARM_OS_OPENROUTER_API_KEY`,
+  secret set there (`SWARM_OS_GITHUB_TOKEN`, `SWARM_OS_OPENROUTER_API_KEY`, `SWARM_OS_KILO_API_KEY`,
   `SWARM_OS_TOKEN`). There is no allow-list yet.
 - The token is single, static, unscoped, with no rotation command, no expiry and
   no audit trail of who used it.
@@ -333,7 +334,7 @@ recommendations above are the mitigation.
 - Plugins run in the server process without a sandbox; capabilities restrict
   the plugin API, not Node.js.
 - The VS Code editor is enabled by default and gives a shell in the container.
-- `codex`, `gemini` and `opencode` cannot run in any prompting mode, so the
+- `codex`, `gemini`, `opencode` and `kilo` cannot run in any prompting mode, so the
   approvals module never applies to them.
 - `known_hosts` for the SSH transport lives in `/tmp` and is re-learned after
   every restart (trust on first use each time).

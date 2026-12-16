@@ -19,8 +19,8 @@ they are being translated to English over time.
 
 ## Agents
 
-- [providers.md](providers.md): running agents on `claude`, `codex`, `gemini`
-  and `opencode`, with each CLI's contract, capabilities and host
+- [providers.md](providers.md): running agents on `claude`, `codex`, `gemini`,
+  `opencode` and `kilo`, with each CLI's contract, capabilities and host
   prerequisites.
 - [model-aliases.md](model-aliases.md) *(FR)*: model family aliases, so new
   agents follow the latest Opus / Sonnet / Fable model.

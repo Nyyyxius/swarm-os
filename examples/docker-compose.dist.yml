@@ -95,7 +95,7 @@ services:
       SWARM_OS_PUBLIC_URL: ${SWARM_OS_PUBLIC_URL:-}
       SWARM_OS_DISCORD_WEBHOOK_URL: ${SWARM_OS_DISCORD_WEBHOOK_URL:-}
       # Which CLI a team gets when neither the request nor the role names one.
-      # claude|codex|gemini|opencode — validated at boot, an unknown value stops
+      # claude|codex|gemini|opencode|kilo — validated at boot, an unknown value stops
       # the server rather than silently falling back.
       SWARM_OS_DEFAULT_PROVIDER: ${SWARM_OS_DEFAULT_PROVIDER:-claude}
       # Optional overrides (defaults shown).
@@ -112,6 +112,8 @@ services:
       # `opencode` agents need is SETTINGS ▸ OPENROUTER in the UI, and a key
       # stored there always wins over this one.
       SWARM_OS_OPENROUTER_API_KEY: ${SWARM_OS_OPENROUTER_API_KEY:-}
+      # Same, for the key of `kilo` agents (SETTINGS ▸ KILO).
+      SWARM_OS_KILO_API_KEY: ${SWARM_OS_KILO_API_KEY:-}
     healthcheck:
       # Always the in-container port (8787), independent of the host mapping.
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/health"]

@@ -37,7 +37,7 @@ the server.
 
 Limits of this version:
 
-- **opencode cannot run on a remote host** (it is reported unavailable there);
+- **opencode and kilo cannot run on a remote host** (they are reported unavailable there);
   `claude`, `codex` and `gemini` can.
 - No automatic placement, no live migration: you choose the host, and a session
   stays on the host it started on.
@@ -580,7 +580,7 @@ nothing about `agent-host`. `GET /providers?execHost=agent-host` (and the UI's
 provider selector once a host is chosen) answers for that host: a CLI not found
 under `bash -lc` there is unavailable; codex models come from that host's CLI
 cache, and so does a codex agent's default model there (what the account logged
-in on that host accepts); opencode is always unavailable on a remote host. Install a CLI on the
+in on that host accepts); opencode and kilo are always unavailable on a remote host. Install a CLI on the
 host and it is picked up at the next host check (within 60 s, or at once with
 `POST /exec-hosts/:id/check`).
 
@@ -674,8 +674,8 @@ Start with `POST /exec-hosts/<id>/check` and read `health.reason` and
 | `no ~/.claude.json on the host` (degraded) | The claude account was never run there. | Run `claude` once as `swarm-agent`. |
 | 503 `HOST_UNAVAILABLE` | The host's health is `down`; the reason is in the body. A host found down less than 10 s ago fails at once. | Fix the reason above, then check again. |
 | 409 `HOST_AT_CAPACITY` | `maxAgents` live sessions already run there. | Wait, stop some, or raise `maxAgents`. |
-| 409 `PROVIDER_UNAVAILABLE` (MCP: `PROVIDER_UNAVAILABLE: …`) | That CLI is not available on that host (`unavailableReason` says why). | §7.3. opencode: run that team on the built-in host. |
-| 400 `INVALID_EXEC_HOST` | Unknown or disabled host, or opencode on a remote host. | Check the id in `GET /exec-hosts`, `enabled`, and `fileError`. |
+| 409 `PROVIDER_UNAVAILABLE` (MCP: `PROVIDER_UNAVAILABLE: …`) | That CLI is not available on that host (`unavailableReason` says why). | §7.3. opencode, kilo: run that team on the built-in host. |
+| 400 `INVALID_EXEC_HOST` | Unknown or disabled host, or opencode / kilo on a remote host. | Check the id in `GET /exec-hosts`, `enabled`, and `fileError`. |
 | `cwd … is not under workspace of exec host '<id>'` | The team's or worker's directory is not inside that host's `workspace/`, or does not exist. | Create it on the host under `/srv/swarm-exec/workspace/` and pass it relative to that. |
 | 400 `CWD_NOT_ON_HOST` | The session's directory (often inherited from the lead) is not on the host it would run on. | §7.1: mount the export under the server's workspace for a mixed team, or give the worker a `cwd` on its host. |
 | `PERMISSION_DENIED` from `team.spawn_worker` | The lead asked for a host outside its own and its allow-list. | §7.2. |

@@ -238,6 +238,21 @@ describe('REST: /settings — the OpenRouter key', () => {
     expect(stack.settingsStore.getOpenRouterApiKey()).toBeNull();
   });
 
+  it('carries the Kilo key under the same rules, with room for a JWT', async () => {
+    const jwt = `eyJ${'a'.repeat(900)}`;
+    const r = await patchSettings({ kiloApiKey: jwt });
+    expect(r.status).toBe(200);
+    expect(r.body.settings.kiloApiKey).toBe(PASSWORD_SENTINEL);
+    expect(JSON.stringify(r.body)).not.toContain(jwt);
+    expect(stack.settingsStore.getKiloApiKey()).toBe(jwt);
+
+    const bad = await patchSettings({ kiloApiKey: `${jwt} tail` });
+    expect(bad.status).toBe(400);
+    expect(JSON.stringify(bad.body)).not.toContain(jwt);
+    expect((await patchSettings({ kiloApiKey: 'a'.repeat(4097) })).status).toBe(400);
+    expect(stack.settingsStore.getKiloApiKey()).toBe(jwt);
+  });
+
   it('never echoes a rejected value back in the error message', async () => {
     const r = await patchSettings({ openrouterApiKey: `${OR_KEY} trailing garbage` });
     expect(r.status).toBe(400);

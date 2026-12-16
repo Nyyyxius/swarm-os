@@ -32,6 +32,7 @@ import { formatUptime, formatClockShort } from '../../lib/format';
 import { AppearanceSection } from './AppearanceSection';
 import { MaintenanceSection } from './MaintenanceSection';
 import { ExecHostsSection } from './ExecHostsSection';
+import { KiloKeySection } from './KiloKeySection';
 import { OpenRouterKeySection } from './OpenRouterKeySection';
 import { UpdateSection } from './UpdateSection';
 import { type ShellMode } from '../../hooks/useShellMode';
@@ -199,10 +200,13 @@ export default function SettingsDrawer({
           </div>
 
           {/* ── OPENROUTER ──────────────────────────────── */}
-          {/* Next to AUTHENTICATION because both are credentials, and the two
-              help texts spell out the difference: the token above never leaves
-              this browser, this key is stored server-side for the agents. */}
+          {/* Next to AUTHENTICATION because all are credentials, and the help
+              texts spell out the difference: the token above never leaves this
+              browser, these keys are stored server-side for the agents. */}
           <OpenRouterKeySection />
+
+          {/* ── KILO ────────────────────────────────────── */}
+          <KiloKeySection />
 
           {/* ── ABOUT ───────────────────────────────────── */}
           <div className="drawer-section">

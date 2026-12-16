@@ -11,7 +11,7 @@
 # and becomes a process ON THE HOST, reached over `ssh -tt`. That single move
 # buys three things the `local` transport cannot have:
 #
-#   * all four provider CLIs (claude, codex, gemini, opencode) — the image only
+#   * all five provider CLIs (claude, codex, gemini, opencode, kilo) — the image only
 #     carries claude, but the HOST can carry any of them, with the host's own
 #     logins;
 #   * no OAuth refresh race — host and container never write the same

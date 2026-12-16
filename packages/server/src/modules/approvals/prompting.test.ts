@@ -21,7 +21,7 @@ describe('isPromptingMode', () => {
   });
 
   it('never arms for codex / gemini / opencode today (bypassPermissions-only)', () => {
-    for (const p of ['codex', 'gemini', 'opencode']) {
+    for (const p of ['codex', 'gemini', 'opencode', 'kilo']) {
       expect(isPromptingMode(p, 'default')).toBe(false);
       expect(isPromptingMode(p, 'plan')).toBe(false);
       expect(isPromptingMode(p, 'bypassPermissions')).toBe(false);

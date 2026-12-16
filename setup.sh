@@ -1942,7 +1942,7 @@ screen_transport() {
   ui_gap
   ui_menu t "$def" \
     "ssh|Agents run on this host as $SWARM_OS_RUN_USER|recommended$([ "$sshd_up" = 1 ] || printf '%s' ' — but no sshd is listening on port 22 right now')" \
-    "local|Agents run inside the container|simplest; codex / gemini / opencode will correctly report themselves unavailable"
+    "local|Agents run inside the container|simplest; codex / gemini / opencode / kilo will correctly report themselves unavailable"
   [ "$UI_BACK" = 1 ] && return 0
   SWARM_OS_AGENT_TRANSPORT="$t"
 
@@ -2139,6 +2139,7 @@ setup_ssh() {
   run_user_has codex    && popts+=("codex|codex (OpenAI)|on ${user}'s login-shell PATH")
   run_user_has gemini   && popts+=("gemini|gemini (Google)|on ${user}'s login-shell PATH")
   run_user_has opencode && popts+=("opencode|opencode (OpenRouter)|on ${user}'s login-shell PATH")
+  run_user_has kilo     && popts+=("kilo|kilo (Kilo Gateway)|on ${user}'s login-shell PATH")
   if [ "${#popts[@]}" -gt 1 ]; then
     ui_gap
     ui_dim "Default provider — what a team gets when neither it nor its role names one:"

@@ -145,8 +145,8 @@ export function modelOptionLabel(m: { value: string; label: string }): string {
  * Split a catalogue into `<optgroup>`s by VENDOR, or into one flat run when the
  * ids carry no vendor.
  *
- * Only opencode's ids do (`anthropic/claude-opus-5`), and only opencode needs
- * it: since the catalogue went live it offers ~200 OpenRouter slugs, and 200
+ * Only opencode's and kilo's ids do (`anthropic/claude-opus-5`), and only they
+ * need it: since the catalogue went live each offers ~200 slugs, and 200
  * flat `<option>`s are unusable in a native `<select>` — type-ahead there
  * matches the LABEL, which starts with the display name, so typing "qwen" jumps
  * nowhere. claude / codex / gemini have no `/` in their ids and keep exactly the

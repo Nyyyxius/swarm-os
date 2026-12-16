@@ -251,8 +251,8 @@ export interface InstanceSettingsRow {
   dismissed_update_version: string | null;
   /**
    * OpenRouter API key, IN CLEAR, as the `opencode` provider needs it at spawn
-   * (multi-provider Lot 6b). This is the one row in the database that holds a
-   * third-party credential, and the only legitimate reader is
+   * (multi-provider Lot 6b). This is the one row in the database that holds
+   * third-party provider credentials, and the only legitimate reader is
    * `SettingsStore.getOpenRouterApiKey()`.
    *
    * `SettingsStore.get()` — what every route serves — masks it with the plugin
@@ -260,6 +260,8 @@ export interface InstanceSettingsRow {
    * accident. Anything that reads this field directly is bypassing that.
    */
   openrouter_api_key: string | null;
+  /** Kilo Gateway key, IN CLEAR — same rules, read by `getKiloApiKey()` only. */
+  kilo_api_key: string | null;
   updated_at: string;
 }
 
@@ -1074,10 +1076,10 @@ export class SwarmDb {
     this.upsertInstanceSettingsStmt = this.db.prepare<InstanceSettingsRow>(`
       INSERT INTO instance_settings (
         id, instance_label, accent, bg_tint, font_size, density, dark_mode,
-        dismissed_update_version, openrouter_api_key, updated_at
+        dismissed_update_version, openrouter_api_key, kilo_api_key, updated_at
       ) VALUES (
         @id, @instance_label, @accent, @bg_tint, @font_size, @density, @dark_mode,
-        @dismissed_update_version, @openrouter_api_key, @updated_at
+        @dismissed_update_version, @openrouter_api_key, @kilo_api_key, @updated_at
       )
       ON CONFLICT(id) DO UPDATE SET
         instance_label = excluded.instance_label,
@@ -1092,6 +1094,7 @@ export class SwarmDb {
         -- silently gone after the next restart. settings/index.test.ts upserts
         -- twice on purpose to catch exactly that.
         openrouter_api_key = excluded.openrouter_api_key,
+        kilo_api_key = excluded.kilo_api_key,
         updated_at = excluded.updated_at
     `);
   }
@@ -1163,6 +1166,8 @@ export class SwarmDb {
       // every existing instance is legitimately in, and the provider's probe
       // already reports it as a distinct, actionable reason.
       { table: 'instance_settings', column: 'openrouter_api_key', ddl: 'ALTER TABLE instance_settings ADD COLUMN openrouter_api_key TEXT' },
+      // Same, for the `kilo` provider's gateway key.
+      { table: 'instance_settings', column: 'kilo_api_key', ddl: 'ALTER TABLE instance_settings ADD COLUMN kilo_api_key TEXT' },
       // Multi-provider (plan Lot 2). SQLite backfills a CONSTANT default on
       // ADD COLUMN, so every pre-existing team/session row reads 'claude' —
       // which is exactly what they were. No catch-up UPDATE, and none needed.
@@ -2179,6 +2184,7 @@ CREATE TABLE IF NOT EXISTS instance_settings (
   dark_mode INTEGER NOT NULL DEFAULT 1,
   dismissed_update_version TEXT,
   openrouter_api_key TEXT,
+  kilo_api_key TEXT,
   updated_at TEXT NOT NULL
 );
 

@@ -407,6 +407,29 @@ describe('deriveCatalogue — opencode', () => {
   });
 });
 
+describe('deriveCatalogue — kilo', () => {
+  it('keeps allow-listed text models, without the routers and the free ones', () => {
+    const model = (id: string, output = ['text']) => [
+      id,
+      { id, name: id, release_date: '2026-07-24', tool_call: true, modalities: { input: ['text'], output } },
+    ];
+    const view = deriveCatalogue({
+      kilo: {
+        models: Object.fromEntries([
+          model('anthropic/claude-opus-5'),
+          model('z-ai/glm-5.3'),
+          model('z-ai/glm-5.3:free'),
+          model('kilo-auto/free'),
+          model('kilo-auto/frontier'),
+          model('google/gemini-nano-banana-3', ['text', 'image']),
+        ]),
+      },
+    }).kilo;
+    expect(values(view!.models).sort()).toEqual(['anthropic/claude-opus-5', 'z-ai/glm-5.3']);
+    expect(view!.familyDefault).toBe('anthropic/claude-opus-5');
+  });
+});
+
 describe('deriveCatalogue — degenerate payloads', () => {
   it('answers with nothing rather than throwing on junk', () => {
     for (const junk of [null, undefined, 42, 'nope', [], { anthropic: 7 }]) {

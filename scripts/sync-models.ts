@@ -41,10 +41,11 @@ const PINNED_ARRAYS: Record<BuiltinProviderId, { file: string; symbol: string }>
   codex: { file: 'codex.ts', symbol: 'CODEX_MODELS' },
   gemini: { file: 'gemini.ts', symbol: 'GEMINI_MODELS' },
   opencode: { file: 'opencode.ts', symbol: 'OPENCODE_PINNED_MODELS' },
+  kilo: { file: 'kilo.ts', symbol: 'KILO_PINNED_MODELS' },
 };
 
 /**
- * Cap on the opencode floor, per allow-listed vendor.
+ * Cap on the opencode and kilo floors, per allow-listed vendor.
  *
  * The live list is ~200 OpenRouter slugs; pinning all of them would add 200
  * lines to `opencode.ts` and make every future diff of that file unreadable,
@@ -170,7 +171,9 @@ async function main(): Promise<void> {
   >) {
     const target = PINNED_ARRAYS[id];
     const models =
-      id === 'opencode' ? capPerVendor(view.models, OPENCODE_PINS_PER_VENDOR) : view.models;
+      id === 'opencode' || id === 'kilo'
+        ? capPerVendor(view.models, OPENCODE_PINS_PER_VENDOR)
+        : view.models;
 
     const before = read(target.file);
     const after = replaceArray(before, target.symbol, renderArray(models));

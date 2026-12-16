@@ -90,7 +90,8 @@ export const CODEX_CACHE_READ_TIMEOUT_MS = 10_000;
 export const CODEX_MODELS_CACHE_FILE = 'models_cache.json';
 
 /**
- * Vendors offered under opencode, explicitly. OpenRouter proxies 340 models
+ * Vendors offered under opencode — and under kilo, whose gateway serves the same
+ * slugs — explicitly. OpenRouter proxies 340 models
  * from ~60 vendors; an operator picking a coding agent does not need a
  * roleplay-tuned 7B in the same list as `anthropic/claude-opus-5`, and an
  * unbounded list is also an unbounded surface for "this id took the whole
@@ -410,7 +411,7 @@ function toView(models: LiveModel[], provider: BuiltinProviderId): ProviderCatal
 }
 
 /**
- * models.dev payload → the three provider views it can answer for.
+ * models.dev payload → the four provider views it can answer for.
  *
  * PURE, and exported for `scripts/sync-models.ts`: the offline sync writes the
  * pinned arrays by calling THIS function rather than reimplementing the filters,
@@ -436,10 +437,22 @@ export function deriveCatalogue(
     OPENCODE_VENDOR_ALLOWLIST.includes(m.id.split('/')[0] ?? ''),
   );
 
+  // Narrower than opencode's list in three ways, all reachable through the
+  // free-text field: `kilo-auto/*` (the gateway's routers, no fixed price) falls
+  // to the allow-list; `:free` ids are dropped because the gateway marks every
+  // free model as allowed to train on prompts; image generators are not agents.
+  const kilo = readProviderModels(payload, 'kilo').filter(
+    (m) =>
+      OPENCODE_VENDOR_ALLOWLIST.includes(m.id.split('/')[0] ?? '') &&
+      m.textOnlyOutput &&
+      !m.id.endsWith(':free'),
+  );
+
   const out: Partial<Record<BuiltinProviderId, ProviderCatalogueView>> = {};
   if (claude.length > 0) out.claude = toView(claude, 'claude');
   if (gemini.length > 0) out.gemini = toView(gemini, 'gemini');
   if (opencode.length > 0) out.opencode = toView(opencode, 'opencode');
+  if (kilo.length > 0) out.kilo = toView(kilo, 'kilo');
   return out;
 }
 

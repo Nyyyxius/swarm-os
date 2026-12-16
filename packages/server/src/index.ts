@@ -15,6 +15,7 @@ import {
   claudeFamilyOf,
   createBuiltinProviderRegistry,
   ModelCatalogue,
+  KiloProvider,
   OpencodeProvider,
 } from './modules/providers/index.js';
 import { RoleStore } from './modules/roles/index.js';
@@ -377,8 +378,8 @@ const roleStore = new RoleStore(db);
 }
 const settingsStore = new SettingsStore(db);
 
-// ---- Lot 6b: the opencode adapter's OpenRouter key ------------------------
-// The key lives in `instance_settings` (masked field in the settings drawer),
+// ---- Lot 6b: the opencode adapter's OpenRouter key, and kilo's own ---------
+// The keys live in `instance_settings` (masked field in the settings drawer),
 // not in an env var: this deployment runs 24/7 and is never recreated for a
 // config change, so a credential that can only be rotated by replacing the
 // container is a credential that cannot be rotated.
@@ -391,6 +392,11 @@ const opencodeProvider = providerRegistry.get('opencode');
 if (opencodeProvider instanceof OpencodeProvider) {
   opencodeProvider.useKeySource(settingsStore);
   log.info({ event: 'boot.openrouter_key_source', source: 'instance_settings' });
+}
+const kiloProvider = providerRegistry.get('kilo');
+if (kiloProvider instanceof KiloProvider) {
+  kiloProvider.useKeySource(settingsStore);
+  log.info({ event: 'boot.kilo_key_source', source: 'instance_settings' });
 }
 
 // ---- Live model catalogue -------------------------------------------------

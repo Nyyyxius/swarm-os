@@ -117,6 +117,7 @@ describe('createBuiltinProviderRegistry', () => {
       { id: 'codex', label: 'OpenAI Codex', binary: 'codex', builtin: true },
       { id: 'gemini', label: 'Gemini CLI', binary: 'gemini', builtin: true },
       { id: 'opencode', label: 'OpenCode (OpenRouter)', binary: 'opencode', builtin: true },
+      { id: 'kilo', label: 'Kilo CLI (Kilo Gateway)', binary: 'kilo', builtin: true },
     ]);
     expect(r.get('claude')).toBe(CLAUDE_PROVIDER);
   });
@@ -135,7 +136,7 @@ describe('createBuiltinProviderRegistry', () => {
     // declares its capabilities, refuses to build an argv without a config dir,
     // and maps the context-reset commands to something.
     const r = createBuiltinProviderRegistry();
-    for (const id of ['claude', 'codex', 'gemini', 'opencode'] as BuiltinProviderId[]) {
+    for (const id of ['claude', 'codex', 'gemini', 'opencode', 'kilo'] as BuiltinProviderId[]) {
       const p = r.get(id)!;
       expect(p.id).toBe(id);
       expect(p.binary.length).toBeGreaterThan(0);
@@ -233,6 +234,7 @@ describe('createBuiltinProviderRegistry', () => {
       'codex',
       'gemini',
       'opencode',
+      'kilo',
     ]);
     try {
       await catalogue.resolve(1_000);
@@ -263,7 +265,7 @@ describe('createBuiltinProviderRegistry', () => {
     // running without a per-session config dir (`buildSpawn` still returns an
     // argv), which is why it is excluded rather than forgotten.
     const r = createBuiltinProviderRegistry();
-    for (const id of ['codex', 'gemini', 'opencode']) {
+    for (const id of ['codex', 'gemini', 'opencode', 'kilo']) {
       const p = r.get(id)!;
       expect(() =>
         p.buildSpawn({
