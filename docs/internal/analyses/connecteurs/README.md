@@ -57,7 +57,7 @@ Le rapport Slack chiffre un **sous-ensemble minimal** de ce socle à ≈ 2 j (é
 | WhatsApp Cloud API | **Oui** | S/M 3–4 j | Plugin (même plugin) | Fenêtre de 24 h, Meta interdit depuis le 15/01/2026 les assistants IA généralistes | [whatsapp.md](whatsapp.md) |
 | Signal | Non (daemon signal-cli) | M 6–8 j | Plugin + conteneur annexe | Numéro dédié, JVM, daemon sans authentification | [signal.md](signal.md) |
 | Microsoft Teams | Non en préversion (socket mode), oui en prod | M/L 7–10 j | Plugin officiel | Onboarding le plus lourd (tenant, admin) | [teams.md](teams.md) |
-| Google Chat | Non (Pub/Sub pull) | M 5–7 j | Plugin | Workspace payant et projet GCP avec facturation | [google_chat.md](google_chat.md) |
+| Google Chat | Non (Pub/Sub pull) | M 5–7 j | Plugin (`plugins/google-chat`, fait) | Workspace payant et projet GCP avec facturation | [google_chat.md](google_chat.md), [implémentation](google-chat-implementation.md) |
 | SMS (Twilio) | Non en polling | M 4–6 j | Plugin | Coût, accents → 70 car./segment, 10DLC (US) | [sms.md](sms.md) |
 | LINE | **Oui** | M 4–6 j | Plugin | Push payant, reply token ≈ 60 s | [line.md](line.md) |
 | BlueBubbles (iMessage) | Non, Mac joignable | M 4–6 j | Plugin | Mac allumé, Apple ID dédié, Private API | [bluebubbles.md](bluebubbles.md) |

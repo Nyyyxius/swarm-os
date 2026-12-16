@@ -41,6 +41,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   card's thread), system notifications, error reasons, reconnection watchdog
   and catch-up of the messages missed during a disconnection. README in French
   with the Slack app manifest.
+- Official Google Chat connector plugin (`plugins/google-chat/`, installed like
+  any plugin). Pub/Sub pull (no public URL) with one pull per subscription
+  shared by every team, several spaces or direct messages per role, threads,
+  Markdown → Chat text without `<users/all>`, approval cards (Cards v2) with
+  buttons and replies in the card's thread, card notifications, error reasons,
+  automatic restart of the pull. README in French with the Google Cloud setup
+  (Workspace account required).
+- The roles page shows an allow-list example in the id format of the
+  connection's platform (Google Chat ids are long numbers).
 - Official plugins under `plugins/` are tested by `pnpm test` (Vitest project
   `plugins`).
 - Connector providers can report why a connection is in error
