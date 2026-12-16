@@ -11,6 +11,17 @@ import {
 } from '../api/client';
 import { DiscordOnboarding } from './DiscordOnboarding';
 
+/** Example ids for the allow-list field, in the platform's own id format. */
+const ALLOW_LIST_EXAMPLES: Record<string, string> = {
+  slack: 'U0123ABC, …',
+  google_chat: '112233445566778899000, …',
+};
+
+function allowListPlaceholder(draft: ConnectorView): string {
+  if (isDiscordConnectorView(draft)) return '123456789012345678, …';
+  return ALLOW_LIST_EXAMPLES[draft.type] ?? 'user id, …';
+}
+
 /**
  * Connectors v2 — the list of a role's connections, shared by `RolesPage`
  * (CONNECTORS section) and `RoleDialog` (creation modal).
@@ -452,7 +463,7 @@ function ConnectorCard({
               className={inputClassName}
               value={access.allowedUserIds ?? ''}
               disabled={allowAll}
-              placeholder={isDiscordConnectorView(draft) ? '123456789012345678, …' : 'U0123ABC, …'}
+              placeholder={allowListPlaceholder(draft)}
               onChange={(e) => set({ access: { ...access, allowedUserIds: e.target.value } })}
             />
             <label style={{ display: 'flex', gap: 4, alignItems: 'center', fontSize: 12 }}>
